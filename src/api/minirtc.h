@@ -195,6 +195,8 @@ enum MiniRtcNativeVideoFrameType : uint32_t {
   MiniRtcNativeVideoFrameAndroidMediaCodec = 4,
   /// Immutable D3D11 NV12 texture with a DXGI shared handle (Windows input).
   MiniRtcNativeVideoFrameD3D11Nv12 = 5,
+  /// Decoded NV12 texture on the decoder device (Windows output).
+  MiniRtcNativeVideoFrameD3D11DecodedNv12 = 6,
 };
 
 /// NV12 planes in CPU memory. Strides are bytes per row, including padding.
@@ -246,6 +248,14 @@ typedef union {
     /// Release it through the returned descriptor, including on validation failure.
     const MiniRtcNativeVideoFrame* (*scale)(void* owner, uint32_t width, uint32_t height);
   } d3d11_nv12;
+  /// Immutable ID3D11Texture2D, subresource 0. Use its owning device.
+  /// width/height describe the visible aperture. copy_to_nv12 crops and
+  /// converts to the API's standard BT.601 limited range.
+  struct {
+    void* texture;
+    uint32_t crop_x, crop_y;
+    uint32_t full_range, bt709;
+  } d3d11_decoded_nv12;
   /// NV12 CVPixelBufferRef; use Apple APIs for plane access.
   void* cv_pixel_buffer;
 } MiniRtcNativeVideoFramePayload;

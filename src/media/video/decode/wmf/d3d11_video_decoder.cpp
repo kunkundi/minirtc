@@ -8,6 +8,8 @@
 #include <wmcodecdsp.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -64,6 +66,112 @@ HRESULT CreateVideoDevice(const GUID& profile, ComPtr<ID3D11Device>& device,
   return MF_E_UNSUPPORTED_D3D_TYPE;
 }
 
+// Readback is shared by CPU output and snapshots of a retained native frame.
+HRESULT ReadNv12(ID3D11Texture2D* texture, UINT subresource, UINT x, UINT y,
+                 UINT width, UINT height, SdrColor color,
+                 ComPtr<ID3D11Texture2D>& staging, uint8_t* destination) {
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  texture->GetDevice(&device);
+  device->GetImmediateContext(&context);
+  D3D11_TEXTURE2D_DESC desc{}, staged{};
+  texture->GetDesc(&desc);
+  if (staging) staging->GetDesc(&staged);
+  if (!staging || staged.Width != desc.Width || staged.Height != desc.Height) {
+    staging.Reset();
+    staged = desc;
+    staged.MipLevels = staged.ArraySize = 1;
+    staged.Usage = D3D11_USAGE_STAGING;
+    staged.BindFlags = staged.MiscFlags = 0;
+    staged.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    HRESULT hr = device->CreateTexture2D(&staged, nullptr, &staging);
+    if (FAILED(hr)) return hr;
+  }
+  context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture,
+                                 subresource, nullptr);
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  HRESULT hr = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+  if (FAILED(hr)) return hr;
+  const size_t pitch = mapped.RowPitch;
+  if (pitch < x + width) {
+    context->Unmap(staging.Get(), 0);
+    return MF_E_BUFFERTOOSMALL;
+  }
+  const auto* source = static_cast<const uint8_t*>(mapped.pData);
+  const auto* luma = source + y * pitch + x;
+  const auto* chroma = source + (desc.Height + y / 2) * pitch + x;
+  auto* uv = destination + size_t(width) * height;
+  for (UINT row = 0; row < height; ++row)
+    std::memcpy(destination + size_t(row) * width, luma + row * pitch, width);
+  for (UINT row = 0; row < height / 2; ++row)
+    std::memcpy(uv + size_t(row) * width, chroma + row * pitch, width);
+  context->Unmap(staging.Get(), 0);
+  color.Normalize(destination, width, height);
+  return S_OK;
+}
+
+// Copy out of the MFT pool so the decoder can recycle reference surfaces
+// while a window retains its last decoded frame for repainting.
+class DecodedTexture {
+ public:
+  ULONG AddRef() { return ++refs_; }
+  ULONG Release() {
+    const auto refs = --refs_;
+    if (!refs) delete this;
+    return refs;
+  }
+  bool Available() const { return refs_.load() == 1; }
+
+  NativeVideoFrameRef Store(ID3D11Device* device, ID3D11DeviceContext* context,
+                            ID3D11Texture2D* source, UINT subresource, UINT x,
+                            UINT y, UINT width, UINT height, SdrColor color) {
+    D3D11_TEXTURE2D_DESC desc{}, previous{};
+    source->GetDesc(&desc);
+    if (texture_) texture_->GetDesc(&previous);
+    if (!texture_ || previous.Width != desc.Width ||
+        previous.Height != desc.Height) {
+      texture_.Reset();
+      desc.MipLevels = desc.ArraySize = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = desc.CPUAccessFlags = desc.MiscFlags = 0;
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) return {};
+    }
+    context->CopySubresourceRegion(texture_.Get(), 0, 0, 0, 0, source,
+                                   subresource, nullptr);
+    MiniRtcNativeVideoFrame frame{};
+    frame.struct_size = sizeof(frame);
+    frame.type = MiniRtcNativeVideoFrameD3D11DecodedNv12;
+    frame.width = width_ = width;
+    frame.height = height_ = height;
+    frame.payload.d3d11_decoded_nv12 = {texture_.Get(), x, y, color.full_range,
+                                        color.bt709};
+    x_ = x;
+    y_ = y;
+    color_ = color;
+    frame.owner = this;
+    frame.retain = [](void* p) { static_cast<DecodedTexture*>(p)->AddRef(); };
+    frame.release = [](void* p) { static_cast<DecodedTexture*>(p)->Release(); };
+    frame.copy_to_nv12 = [](void* p, uint8_t* dst, size_t size) {
+      auto& self = *static_cast<DecodedTexture*>(p);
+      if (!dst || size < size_t(self.width_) * self.height_ * 3 / 2) return -1;
+      std::lock_guard lock(self.readback_mutex_);
+      return SUCCEEDED(ReadNv12(self.texture_.Get(), 0, self.x_, self.y_,
+                                self.width_, self.height_, self.color_,
+                                self.staging_, dst))
+                 ? 0
+                 : -1;
+    };
+    return NativeVideoFrameRef(&frame);
+  }
+
+ private:
+  std::atomic<ULONG> refs_{1};
+  ComPtr<ID3D11Texture2D> texture_, staging_;
+  std::mutex readback_mutex_;
+  UINT x_ = 0, y_ = 0, width_ = 0, height_ = 0;
+  SdrColor color_;
+};
+
 struct FrameOutput {
   DecodedFrame frame;
   // Retains pooled pixels until the caller has finished its callback.
@@ -96,6 +204,8 @@ class D3D11VideoDecoder::Impl {
   void Reset() {
     wmf::ShutdownTransform(decoder_);
     staging_.Reset();
+    textures_ = {};
+    native_textures_supported_ = true;
     manager_.Reset();
     context_.Reset();
     device_.Reset();
@@ -244,57 +354,38 @@ class D3D11VideoDecoder::Impl {
         height_ > desc.Height || crop_x_ > desc.Width - width_ ||
         crop_y_ > desc.Height - height_)
       return MF_E_INVALIDMEDIATYPE;
-    D3D11_TEXTURE2D_DESC staged{};
-    if (staging_) staging_->GetDesc(&staged);
-    if (!staging_ || staged.Width != desc.Width ||
-        staged.Height != desc.Height) {
-      staging_.Reset();
-      staged = desc;
-      staged.MipLevels = staged.ArraySize = 1;
-      staged.Usage = D3D11_USAGE_STAGING;
-      staged.BindFlags = staged.MiscFlags = 0;
-      staged.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-      hr = device_->CreateTexture2D(&staged, nullptr, &staging_);
-      if (FAILED(hr)) return hr;
-    }
-    context_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, texture.Get(),
-                                    subresource, nullptr);
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    hr = context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(hr)) return hr;
-    if (mapped.RowPitch < crop_x_ + width_) {
-      context_->Unmap(staging_.Get(), 0);
-      return MF_E_BUFFERTOOSMALL;
-    }
     size_t size = 0;
     GetNv12FrameSize(width_, height_, &size);
-    uint8_t* destination = nullptr;
-    if (native_output_) {
-      auto* native = pool_->Acquire(width_, height_);
-      if (!native) {
-        context_->Unmap(staging_.Get(), 0);
-        return E_OUTOFMEMORY;
+    if (native_output_ && native_textures_supported_) {
+      for (auto& slot : textures_) {
+        if (!slot) slot.Attach(new DecodedTexture);
+        if (!slot->Available()) continue;
+        output.native =
+            slot->Store(device_.Get(), context_.Get(), texture.Get(),
+                        subresource, crop_x_, crop_y_, width_, height_, color_);
+        native_textures_supported_ = bool(output.native);
+        if (!native_textures_supported_)
+          LOG_WARN("D3D11 decoder texture allocation failed; using CPU frames");
+        break;
       }
-      output.native = NativeVideoFrameRef(native->Descriptor());
-      destination = native->YPlane();
-      native->Release();
-      output.frame.SetSize(size);
-    } else {
-      output.frame = DecodedFrame(size, width_, height_);
-      destination = output.frame.MutableBuffer();
     }
-    const auto* source = static_cast<const uint8_t*>(mapped.pData);
-    const size_t pitch = mapped.RowPitch;
-    for (UINT y = 0; y < height_; ++y)
-      std::memcpy(destination + static_cast<size_t>(y) * width_,
-                  source + (crop_y_ + y) * pitch + crop_x_, width_);
-    const size_t pixels = static_cast<size_t>(width_) * height_;
-    for (UINT y = 0; y < height_ / 2; ++y)
-      std::memcpy(destination + pixels + static_cast<size_t>(y) * width_,
-                  source + (desc.Height + crop_y_ / 2 + y) * pitch + crop_x_,
-                  width_);
-    context_->Unmap(staging_.Get(), 0);
-    color_.Normalize(destination, width_, height_);
+    output.frame.SetSize(size);
+    if (!output.native) {
+      uint8_t* destination;
+      if (native_output_) {
+        auto* cpu = pool_->Acquire(width_, height_);
+        if (!cpu) return E_OUTOFMEMORY;
+        output.native = NativeVideoFrameRef(cpu->Descriptor());
+        destination = cpu->YPlane();
+        cpu->Release();
+      } else {
+        output.frame = DecodedFrame(size, width_, height_);
+        destination = output.frame.MutableBuffer();
+      }
+      hr = ReadNv12(texture.Get(), subresource, crop_x_, crop_y_, width_,
+                    height_, color_, staging_, destination);
+      if (FAILED(hr)) return hr;
+    }
     LONGLONG time = 0;
     hr = sample->GetSampleTime(&time);
     if (FAILED(hr)) return hr;
@@ -373,6 +464,8 @@ class D3D11VideoDecoder::Impl {
   ComPtr<IMFDXGIDeviceManager> manager_;
   ComPtr<IMFTransform> decoder_;
   ComPtr<ID3D11Texture2D> staging_;
+  std::array<ComPtr<DecodedTexture>, 4> textures_;
+  bool native_textures_supported_ = true;
   SdrColor color_;
   UINT width_ = 0, height_ = 0, crop_x_ = 0, crop_y_ = 0;
   LONGLONG next_time_ = 0;
