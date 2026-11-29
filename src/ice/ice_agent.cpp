@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
+#include <cstdlib>
+#include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -21,6 +25,28 @@
 namespace minirtc {
 
 namespace {
+
+struct UdpPortRange {
+  uint16_t first;
+  uint16_t last;
+};
+
+std::optional<UdpPortRange> ParseUdpPortRange(std::string_view text) {
+  const auto parse_port = [](std::string_view part, uint16_t& port) {
+    if (part.empty()) return false;
+    const char* end = part.data() + part.size();
+    const auto result = std::from_chars(part.data(), end, port);
+    return result.ec == std::errc{} && result.ptr == end && port != 0;
+  };
+  const auto dash = text.find('-');
+  UdpPortRange ports{};
+  if (!parse_port(text.substr(0, dash), ports.first)) return std::nullopt;
+  ports.last = ports.first;
+  if (dash != text.npos && !parse_port(text.substr(dash + 1), ports.last))
+    return std::nullopt;
+  if (ports.first > ports.last) return std::nullopt;
+  return ports;
+}
 
 void PreferUnscopedLocalAddresses(NiceAgent* agent) {
   // Signaled candidates do not identify the peer's local interface/zone.
@@ -161,6 +187,19 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
     return -1;
   }
 
+  std::optional<UdpPortRange> host_udp_ports;
+  if (direct_policy_.enabled() && !controlling_) {
+    if (const char* value = std::getenv("MINIRTC_DIRECT_UDP_PORT_RANGE")) {
+      host_udp_ports = ParseUdpPortRange(value);
+      if (!host_udp_ports) {
+        LOG_ERROR("Invalid MINIRTC_DIRECT_UDP_PORT_RANGE: expected a port or "
+                  "an inclusive range between 1 and 65535");
+        if (direct_error_) direct_error_(MiniRtcDirectNetworkPolicyFailed);
+        return -1;
+      }
+    }
+  }
+
   {
     std::lock_guard<std::mutex> lk(init_mutex_);
     init_done_ = false;
@@ -210,7 +249,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   g_networking_init();
   exit_nice_thread_ = false;
 
-  nice_thread_ = std::thread([this]() {
+  nice_thread_ = std::thread([this, host_udp_ports]() {
     auto notify_init = [this](int status) {
       {
         std::lock_guard<std::mutex> lk(init_mutex_);
@@ -397,6 +436,13 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       notify_init(-1);
       exit_nice_thread_ = true;
       return;
+    }
+
+    if (host_udp_ports) {
+      nice_agent_set_port_range(agent, stream_id_, NICE_COMPONENT_TYPE_RTP,
+                                host_udp_ports->first, host_udp_ports->last);
+      LOG_INFO("Direct host ICE UDP port range: {}-{}", host_udp_ports->first,
+               host_udp_ports->last);
     }
 
     if (has_video_stream_) {
@@ -1012,6 +1058,8 @@ int IceAgent::GatherCandidates() {
 
   if (!nice_agent_gather_candidates(agent_, stream_id_)) {
     LOG_ERROR("Failed to start candidate gathering");
+    if (direct_policy_.enabled() && direct_error_)
+      direct_error_(MiniRtcDirectNetworkPolicyFailed);
     return -1;
   }
 
@@ -1563,15 +1611,16 @@ void IceAgent::MaybeStartDtls() {
       destroyed_)
     return;
   const auto state = nice_agent_get_component_state(agent_, stream_id_, 1);
-  if (state != NICE_COMPONENT_STATE_CONNECTED &&
-      state != NICE_COMPONENT_STATE_READY)
+  // Completing direct DTLS opens the application session on both peers.
+  // Wait for the local media send path to be ready before replying to DTLS.
+  if (state != NICE_COMPONENT_STATE_READY &&
+      (direct_policy_.enabled() || state != NICE_COMPONENT_STATE_CONNECTED))
     return;
   NiceCandidate *local = nullptr, *remote = nullptr;
   if (!nice_agent_get_selected_pair(agent_, stream_id_, 1, &local, &remote) ||
       !local || !remote)
     return;
-  // The selected pair is already usable in CONNECTED. Authenticate while the
-  // remaining ICE checks finish; punching still requires the READY backend.
+  // Managed sessions can authenticate a selected pair while checks finish.
   if (StartDtls(controlling_) != 0) LOG_ERROR("StartDtls failed");
 }
 
