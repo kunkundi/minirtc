@@ -98,7 +98,7 @@ int PeerConnection::StartDirect(bool offerer) {
     std::lock_guard info_lock(connection_info_mutex_);
     info = connection_info_;
   }
-  if (!ReplaceOrCreatePeerConnection(remote_user_id_, "direct", info))
+  if (!ReplaceOrCreatePeerConnection(remote_user_id_, ConnectionOrigin::Direct, info))
     return -1;
   direct_started_ = true;
   if (offerer) {

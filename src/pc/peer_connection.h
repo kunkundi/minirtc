@@ -176,23 +176,30 @@ class PeerConnection {
   bool IsTerminalConnectionStatus(MiniRtcConnectionStatus status) const;
   std::shared_ptr<ConnectionInterface> CreateManagedPeerConnection(
       const std::string& remote_user_id, const ConnectionInfo& info);
-  bool RetirePeerConnection(
+  void RetirePeerConnection(
       const std::string& remote_user_id,
       const std::shared_ptr<ConnectionInterface>& connection,
       MiniRtcConnectionStatus status);
   bool IsCurrentPeerConnection(
       const std::string& remote_user_id,
       const std::shared_ptr<ConnectionInterface>& connection);
+  enum class ConnectionOrigin { Join, Offer, Direct };
   std::shared_ptr<ConnectionInterface> ReplaceOrCreatePeerConnection(
-      const std::string& remote_user_id, const char* context,
+      const std::string& remote_user_id, ConnectionOrigin origin,
       const ConnectionInfo& info);
+  void QueueTransportCleanup(const std::shared_ptr<ConnectionInterface>& connection);
+  void DrainConnectionStatuses(std::unique_lock<std::shared_mutex>& lock);
   void ClearPeerConnections(const char* reason);
   void ReportSessions(bool replay_routes = false);
 
  private:
   void StartIceWorker();
   void StopIceWorker();
-  void ProcessIceWorkMsg(const IceWorkMsg& msg);
+  struct QueuedIceWork {
+    IceWorkMsg msg;
+    std::weak_ptr<ConnectionInterface> connection;
+  };
+  void ProcessIceWorkMsg(const QueuedIceWork& work);
   void PushIceWorkMsg(const IceWorkMsg& msg);
 
  private:
@@ -304,7 +311,7 @@ class PeerConnection {
  private:
   std::thread ice_worker_;
   std::atomic<bool> ice_worker_running_{true};
-  std::queue<IceWorkMsg> ice_work_msg_queue_;
+  std::queue<QueuedIceWork> ice_work_msg_queue_;
   std::queue<std::shared_ptr<ConnectionInterface>>
       terminal_connection_cleanup_queue_;
   std::condition_variable ice_work_cv_;
@@ -322,6 +329,12 @@ class PeerConnection {
   std::unordered_map<std::string, std::shared_ptr<ConnectionInterface>>
       peer_connection_map_;
   std::shared_mutex peer_connection_map_mutex_;
+  // Ordered with map updates, delivered without holding the map lock.
+  std::deque<std::pair<MiniRtcConnectionStatus, std::string>> pending_statuses_;
+  bool dispatching_statuses_ = false;
+  bool destroying_ = false;
+  // A ticket precedes the join/offer that owns it.
+  std::unordered_map<std::string, nlohmann::json> pending_session_tickets_;
   std::unordered_map<std::string, nlohmann::json> session_tickets_;
   std::unordered_set<std::string> connected_peers_;
   std::unordered_map<std::string, nlohmann::json> session_routes_;
