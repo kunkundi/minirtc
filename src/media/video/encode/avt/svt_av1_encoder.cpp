@@ -10,6 +10,12 @@
 // #define SAVE_ENCODED_AV1_STREAM
 
 namespace minirtc {
+namespace {
+
+constexpr int64_t kMinBitrateKeyFrameIntervalMs = 2000;
+constexpr int kMaxSvtBitrateBps = 100'000'000;
+
+}  // namespace
 
 SvtAv1Encoder::SvtAv1Encoder(std::shared_ptr<SystemClock> clock)
     : clock_(clock) {}
@@ -81,7 +87,8 @@ int SvtAv1Encoder::Init(const MediaCodecConfig& config) {
 
 int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   Release();
-  EbErrorType ret = svt_av1_enc_init_handle(&svt_av1_encoder_, &enc_config_);
+  EbSvtAv1EncConfiguration config{};
+  EbErrorType ret = svt_av1_enc_init_handle(&svt_av1_encoder_, &config);
   if (ret != EB_ErrorNone) {
     LOG_ERROR("Fail to init svt_av1_encoder_");
     return -1;
@@ -90,35 +97,35 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   // Set default config
   frame_width_ = frame_width;
   frame_height_ = frame_height;
-  enc_config_.source_width = frame_width_;
-  enc_config_.source_height = frame_height_;
-  enc_config_.encoder_color_format = EB_YUV420;
-  enc_config_.encoder_bit_depth = 8;
-  enc_config_.frame_rate_numerator = max_fps_;
-  enc_config_.frame_rate_denominator = 1;
-  enc_config_.enc_mode =
+  config.source_width = frame_width_;
+  config.source_height = frame_height_;
+  config.encoder_color_format = EB_YUV420;
+  config.encoder_bit_depth = 8;
+  config.frame_rate_numerator = max_fps_;
+  config.frame_rate_denominator = 1;
+  config.enc_mode =
       video_degradation_preference_ ==
               MiniRtcVideoDegradationPreference::MaintainFrameRate
           ? 10
           : 8;
   // SVT-AV1 3.x rejects AQ=0 with CBR. Keep the library's supported AQ
   // configuration for this single-pass, low-delay encoder under either policy.
-  enc_config_.rate_control_mode = SVT_AV1_RC_MODE_CBR;
-  enc_config_.pred_structure = SVT_AV1_PRED_LOW_DELAY_B;
-  enc_config_.target_bit_rate = target_bitrate_;
-  enc_config_.over_shoot_pct =
+  config.rate_control_mode = SVT_AV1_RC_MODE_CBR;
+  config.pred_structure = SVT_AV1_PRED_LOW_DELAY_B;
+  config.target_bit_rate = target_bitrate_;
+  config.over_shoot_pct =
       EncoderOvershootPercent(target_bitrate_, max_bitrate_);
-  enc_config_.max_qp_allowed = 60;
-  enc_config_.min_qp_allowed = 10;
-  enc_config_.intra_period_length = key_frame_interval_;
-  enc_config_.screen_content_mode =
+  config.max_qp_allowed = 60;
+  config.min_qp_allowed = 10;
+  config.intra_period_length = key_frame_interval_;
+  config.screen_content_mode =
       video_content_type_ == MiniRtcVideoContentType::ScreenContent ? 1 : 0;
-  // enc_config_.intra_refresh_type = SVT_AV1_KF_REFRESH;
-  enc_config_.level = 52;
-  // enc_config_.qp = 63;
-  // enc_config_.sframe_dist = key_frame_interval_;
+  // config.intra_refresh_type = SVT_AV1_KF_REFRESH;
+  config.level = 52;
+  // config.qp = 63;
+  // config.sframe_dist = key_frame_interval_;
 
-  ret = svt_av1_enc_set_parameter(svt_av1_encoder_, &enc_config_);
+  ret = svt_av1_enc_set_parameter(svt_av1_encoder_, &config);
   if (ret != EB_ErrorNone) {
     LOG_ERROR("svt_av1_enc_set_parameter failed, return {}",
               static_cast<int>(ret));
@@ -137,6 +144,7 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
 
   // A reconfigured SVT instance starts a new coded sequence. Make the
   // requirement explicit and restart the periodic key-frame interval.
+  applied_bitrate_ = target_bitrate_;
   force_idr_ = true;
   seq_ = 0;
 
@@ -191,15 +199,33 @@ int SvtAv1Encoder::Encode(
   input.p_buffer = reinterpret_cast<uint8_t*>(&picture);
   input.n_filled_len = static_cast<uint32_t>(frame_size);
   input.pts = raw_frame.CapturedTimestamp();
-  input.pic_type = (seq_++ % key_frame_interval_ == 0 || force_idr_)
-                       ? EB_AV1_KEY_PICTURE
-                       : EB_AV1_INVALID_PICTURE;
+  bool key_frame = force_idr_ ||
+                   (key_frame_interval_ > 0 && seq_ % key_frame_interval_ == 0);
+
+  // SVT 3.0.2 copies RATE_CHANGE_EVENT during send_picture and applies it
+  // only on a key frame. Coalesce requests between key frames.
+  SvtAv1RateInfo rate_info{};
+  EbPrivDataNode rate_event{RATE_CHANGE_EVENT, &rate_info, sizeof(rate_info),
+                            nullptr};
+  if (target_bitrate_ != applied_bitrate_ &&
+      (key_frame || clock_->CurrentTimeMs() - last_key_frame_ms_ >=
+                        kMinBitrateKeyFrameIntervalMs)) {
+    rate_info.target_bit_rate = target_bitrate_;
+    input.p_app_private = &rate_event;
+    key_frame = true;
+  }
+  input.pic_type = key_frame ? EB_AV1_KEY_PICTURE : EB_AV1_INVALID_PICTURE;
   const EbErrorType ret = svt_av1_enc_send_picture(svt_av1_encoder_, &input);
   if (ret != EB_ErrorNone) {
     LOG_ERROR("Failed to send picture");
     return -1;
   }
 
+  if (key_frame) {
+    applied_bitrate_ = target_bitrate_;
+    last_key_frame_ms_ = clock_->CurrentTimeMs();
+  }
+  ++seq_;
   force_idr_ = false;
 
   EbBufferHeaderType* output_packet = nullptr;
@@ -260,20 +286,9 @@ int SvtAv1Encoder::SetTargetBitrate(int bitrate) {
              max_bitrate_);
   }
 
-  EbSvtAv1EncConfiguration updated_config = enc_config_;
-  updated_config.target_bit_rate = target_bitrate;
-  updated_config.over_shoot_pct =
-      EncoderOvershootPercent(target_bitrate, max_bitrate_);
-  const EbErrorType ret =
-      svt_av1_enc_set_parameter(svt_av1_encoder_, &updated_config);
-  if (ret != EB_ErrorNone) {
-    LOG_ERROR("Failed to set SVT-AV1 target bitrate: bitrate={} return={}",
-              target_bitrate, static_cast<int>(ret));
-    return -1;
-  }
-
+  // An invalid rate event makes SVT end the stream. Reject it at the setter.
+  if (target_bitrate <= 0 || target_bitrate > kMaxSvtBitrateBps) return -1;
   target_bitrate_ = target_bitrate;
-  enc_config_ = updated_config;
   return 0;
 }
 

@@ -1,7 +1,7 @@
 /*
  * @Author: DI JUNKUN
  * @Date: 2025-06-06
- * Copyright (c) 2025 by DI JUNKUN, All Rights Reserved.
+ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
  */
 
 #ifndef _SVT_AV1_ENCODER_H_
@@ -44,11 +44,12 @@ class SvtAv1Encoder : public MediaCodec {
  private:
   std::shared_ptr<SystemClock> clock_ = nullptr;
   EbComponentType* svt_av1_encoder_ = nullptr;
-  EbSvtAv1EncConfiguration enc_config_ = {};
   uint32_t frame_width_ = 1280;
   uint32_t frame_height_ = 720;
   int key_frame_interval_ = 3000;
   int target_bitrate_ = MINIRTC_AVERAGE_BITRATE;
+  int applied_bitrate_ = 0;
+  int64_t last_key_frame_ms_ = 0;
   int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   int max_payload_size_ = 1150;
   int max_fps_ = 60;
