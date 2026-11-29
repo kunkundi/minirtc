@@ -802,6 +802,22 @@ bool IceTransportController::CheckStreamContext(
   return true;
 }
 
+bool IceTransportController::IsStreamActive(const StreamContext& context,
+                                           int64_t now_ms, bool include_capture) const {
+  const bool video = context.type == StreamType::kVideo;
+  if (video && video_send_paused_) return false;
+  // A still desktop refreshes around once a second. Allow a missed tick
+  // without removing its encoder and protection budgets between refreshes.
+  const bool screen = video && media_config_.video_content_type ==
+                                   MiniRtcVideoContentType::ScreenContent;
+  const int64_t timeout_ms = screen ? 2500 : 100;
+  const auto recent = [&](const std::optional<int64_t>& time) {
+    return time && now_ms - *time < timeout_ms;
+  };
+  return recent(context.last_active_time) ||
+         (video && include_capture && recent(context.last_capture_time));
+}
+
 int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
                                       const std::string& channel_name) {
   if (!is_running_.load()) {
@@ -974,9 +990,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       for (const auto& [_, sender] : stream_senders_) {
         if (!sender) continue;
         if (sender->type == StreamType::kVideo &&
-            (sender == context ||
-             (sender->last_capture_time &&
-              now_ms - *sender->last_capture_time < 100))) {
+            IsStreamActive(*sender, now_ms)) {
           ++video_count;
         }
       }
@@ -3715,19 +3729,14 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
     std::unique_lock lock(stream_senders_mutex_);
     if (!stream_senders_.empty()) {
       // Resolution decisions use the same media budget as encoder updates.
-      int video_count = 0;
-      for (auto& [_, context] : stream_senders_) {
-        if (context->last_active_time.has_value()) {
-          if (clock_->CurrentTimeMs() - context->last_active_time.value() <
-              100) {
-            if (context->type == StreamType::kVideo) {
-              video_count++;
-            }
-          }
-        }
-      }
+      const int64_t activity_time_ms = clock_->CurrentTimeMs();
+      const auto has_recent_video_output = [&](const std::shared_ptr<StreamContext>& context) {
+        return context && context->type == StreamType::kVideo &&
+               IsStreamActive(*context, activity_time_ms, /*include_capture=*/false);
+      };
       // Allocate bandwidth to video channels
-      if (video_count > 0) {
+      if (std::any_of(stream_senders_.begin(), stream_senders_.end(),
+                      [&](const auto& item) { return has_recent_video_output(item.second); })) {
         const auto& network_estimate = *video_network_estimate_;
         const bool maintain_frame_rate =
             media_config_.video_degradation_preference ==
@@ -3750,9 +3759,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
             VideoAdaptationPolicy::IsStaticContentNetworkCritical(
                 network_estimate.loss_rate_ratio, network_rtt_ms);
         for (auto& [channel_name, context] : stream_senders_) {
-          if (!context->codec || context->type != StreamType::kVideo ||
-              !context->last_active_time ||
-              clock_->CurrentTimeMs() - *context->last_active_time >= 100) {
+          if (!has_recent_video_output(context) || !context->codec) {
             continue;
           }
           const int sub_target_bitrate = static_cast<int>(context->fec_protection.media_bitrate_bps);
@@ -4120,12 +4127,6 @@ void IceTransportController::UpdateFecProtection() {
   {
     std::unique_lock lock(stream_senders_mutex_);
     const uint64_t version = ++fec_config_version_;
-    auto active = [now_ms](const std::shared_ptr<StreamContext> &c) {
-      return c &&
-             ((c->last_active_time && now_ms - *c->last_active_time < 100) ||
-              (c->type == StreamType::kVideo && c->last_capture_time &&
-               now_ms - *c->last_capture_time < 100));
-    };
     int videos = 0, audio = 0, data = 0;
     int64_t sent_media = 0, sent_protection = 0;
     // A common one-second measurement window tracks proportions, not stale
@@ -4140,7 +4141,7 @@ void IceTransportController::UpdateFecProtection() {
         ? double(sent_protection) / (sent_media + sent_protection) : 0;
     for (const auto &item : stream_senders_) {
       const auto &c = item.second;
-      if (!active(c))
+      if (!c || !IsStreamActive(*c, now_ms))
         continue;
       if (c->type == StreamType::kVideo)
         ++videos;
@@ -4173,7 +4174,8 @@ void IceTransportController::UpdateFecProtection() {
       if (feedback != fec_feedback_snapshots_.end())
         network.feedback = feedback->second;
       FecProtectionConfig config;
-      if (active(c)) {
+      const bool active = IsStreamActive(*c, now_ms);
+      if (active) {
         c->fec_last_active_ms = now_ms;
         config = c->fec_controller.Update(mode, network);
         config = AllocateFecBudget(config, share,
@@ -4193,7 +4195,7 @@ void IceTransportController::UpdateFecProtection() {
       }
       config.version = version;
       c->fec_protection = config;
-      if (log && active(c)) {
+      if (log && active) {
         const auto auxiliary = fec_feedback_snapshots_.find(rtx);
         const int64_t sent_repairs =
             auxiliary == fec_feedback_snapshots_.end()
@@ -4349,30 +4351,8 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
   {
     std::unique_lock lock(stream_senders_mutex_);
 
-    auto is_active = [now_ms](const std::shared_ptr<StreamContext>& context) {
-      constexpr int64_t kActiveStreamTimeoutMs = 100;
-      return context && ((context->last_active_time &&
-             now_ms - *context->last_active_time < kActiveStreamTimeoutMs) ||
-             (context->type == StreamType::kVideo && context->last_capture_time &&
-              now_ms - *context->last_capture_time < kActiveStreamTimeoutMs));
-    };
-
-    int active_video_count = 0;
-    for (const auto& [_, context] : stream_senders_) {
-      if (!is_active(context)) {
-        continue;
-      }
-      if (context->type == StreamType::kVideo) {
-        ++active_video_count;
-      }
-    }
-
-    if (active_video_count == 0) {
-      return;
-    }
-
     for (const auto& [channel_name, context] : stream_senders_) {
-      if (!is_active(context) || context->type != StreamType::kVideo) {
+      if (!context || context->type != StreamType::kVideo || !IsStreamActive(*context, now_ms)) {
         continue;
       }
 

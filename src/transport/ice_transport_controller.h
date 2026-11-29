@@ -555,6 +555,8 @@ class IceTransportController
   bool CheckStreamContext(const std::string& channel_name,
                           const std::shared_ptr<StreamContext>& context,
                           StreamType expected);
+  bool IsStreamActive(const StreamContext& context, int64_t now_ms,
+                      bool include_capture = true) const;
   bool PrepareStartupKeyframe(const std::shared_ptr<StreamContext>& context,
                               int64_t frame_bitrate, bool* force_keyframe);
   void NoteKeyframeBudgetFailure(const std::shared_ptr<StreamContext>& context,
