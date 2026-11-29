@@ -14,27 +14,31 @@ constexpr uint32_t kOpusRtpClockRate = 48'000;
 
 }  // namespace
 
-RtpAudioSender::RtpAudioSender() { SetPeriod(std::chrono::milliseconds(5)); }
+RtpAudioSender::RtpAudioSender() = default;
 
 RtpAudioSender::RtpAudioSender(std::shared_ptr<SystemClock> clock,
                                std::shared_ptr<IOStatistics> io_statistics)
     : ssrc_(GenerateUniqueSsrc()),
       clock_(clock),
       io_statistics_(io_statistics) {
-  SetPeriod(std::chrono::milliseconds(5));
   SetThreadName("RtpAudioSender");
 }
 
-RtpAudioSender::~RtpAudioSender() { SSRCManager::Instance().DeleteSsrc(ssrc_); }
+RtpAudioSender::~RtpAudioSender() {
+  Stop();
+  SSRCManager::Instance().DeleteSsrc(ssrc_);
+}
 
 void RtpAudioSender::Enqueue(
     std::vector<std::unique_ptr<RtpPacket>>& rtp_packets,
     int64_t media_time_us) {
   std::lock_guard lock(send_mutex_);
   if (paused_) return;
+  const bool was_empty = rtp_packet_queue_.isEmpty();
   for (auto& rtp_packet : rtp_packets) {
     rtp_packet_queue_.push({std::move(rtp_packet), media_time_us, generation_});
   }
+  if (was_empty && !rtp_packet_queue_.isEmpty()) RequestProcess();
 }
 
 void RtpAudioSender::SetPaused(bool paused) {
@@ -138,10 +142,10 @@ bool RtpAudioSender::Process() {
       std::lock_guard lock(send_mutex_);
       queued_packet = rtp_packet_queue_.pop();
     }
-    if (!queued_packet) break;
+    if (!queued_packet) return true;
     SendRtpPacket(std::move(*queued_packet));
   }
-
+  RequestProcess();
   return true;
 }
 }  // namespace minirtc

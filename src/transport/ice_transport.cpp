@@ -1307,7 +1307,6 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
         audio_abs_recv_time_ext_id_,
         on_receive_video_, on_receive_audio_, on_receive_data_, user_data_,
         on_receive_encoded_video_, first_video_frame_);
-    ice_transport_controller_->Start();
   }
 
   ConfigureMediaSection(local_sdp_, "video", negotiated_video_capability,
@@ -1619,7 +1618,6 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
           audio_abs_recv_time_ext_id_,
           on_receive_video_, on_receive_audio_, on_receive_data_, user_data_,
         on_receive_encoded_video_, first_video_frame_);
-      ice_transport_controller_->Start();
     }
 
     remote_capabilities_got_ = true;

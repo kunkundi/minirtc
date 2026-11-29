@@ -58,8 +58,7 @@ namespace minirtc {
 class ResolutionAdapter;
 
 class IceTransportController
-    : public std::enable_shared_from_this<IceTransportController>,
-      public ThreadBase {
+    : public std::enable_shared_from_this<IceTransportController> {
  public:
   IceTransportController(std::shared_ptr<SystemClock> clock,
                          std::shared_ptr<IceAgent> ice_agent,
@@ -218,7 +217,8 @@ class IceTransportController
                                           uint64_t settings_generation);
 
  private:
-  bool Process() override;
+  void ScheduleCongestionControl();
+  bool cc_tick_scheduled_ = false;  // Accessed on task_queue_cc_.
 
  private:
   enum class StreamType { kAudio, kVideo, kData };
@@ -639,6 +639,7 @@ class IceTransportController
   mutable std::mutex transport_feedback_adapter_mutex_;
   std::unique_ptr<CongestionControl> controller_;
   BitrateProber prober_;
+  TaskQueue data_queue_{"data channels", TaskQueue::Precision::kHigh};
   std::shared_ptr<TaskQueue> task_queue_cc_;
   std::shared_ptr<TaskQueue> task_queue_pacer_;
   std::shared_ptr<TaskQueueLockFree> task_queue_encode_;
@@ -676,7 +677,6 @@ class IceTransportController
   int video_bitrate_limit_bps_ = 0;  // Accessed only on the congestion queue.
   int64_t target_bitrate_ = 0;
   int64_t available_transport_bitrate_ = 0;
-
 };
 }  // namespace minirtc
 

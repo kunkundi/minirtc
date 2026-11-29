@@ -1,7 +1,7 @@
 #include "data_channel_send.h"
 
 #include <chrono>
-#include <thread>
+#include <limits>
 
 #include "log.h"
 
@@ -23,18 +23,19 @@ uint32_t GetCurrentTimeMs() {
 
 namespace minirtc {
 
-DataChannelSend::DataChannelSend() {}
-
 DataChannelSend::~DataChannelSend() { Destroy(); }
 
 DataChannelSend::DataChannelSend(
-    const std::string& channel_name, std::shared_ptr<IceAgent> ice_agent,
+    TaskQueue& data_queue, const std::string& channel_name,
+    std::shared_ptr<IceAgent> ice_agent,
     std::shared_ptr<IOStatistics> ice_io_statistics, bool use_reliable)
-    : channel_name_(channel_name),
+    : data_queue_(data_queue),
+      channel_name_(channel_name),
       ice_agent_(ice_agent),
       ice_io_statistics_(ice_io_statistics),
       use_reliable_(use_reliable),
-      rtp_data_sender_(std::make_unique<RtpDataSender>(ice_io_statistics)) {}
+      rtp_data_sender_(
+          std::make_shared<RtpDataSender>(data_queue, ice_io_statistics)) {}
 
 void DataChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                  std::shared_ptr<PacedSender> packet_sender) {
@@ -43,31 +44,20 @@ void DataChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
       RtpPacketizer::Create(payload_type, rtp_data_sender_->GetSsrc());
 
   rtp_data_sender_->SetSendDataFunc(send_packet_func_);
-
-  rtp_data_sender_->Start();
 }
 
 void DataChannelSend::Destroy() {
-  // Stop KCP update timer first
-  if (kcp_update_timer_) {
-    kcp_update_timer_->Stop();
-    kcp_update_timer_.reset();
-  }
-
-  if (rtp_data_sender_) {
-    rtp_data_sender_->Stop();
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(kcp_mutex_);
-    if (kcp_) {
-      ikcp_release(kcp_);
-      kcp_ = nullptr;
-    }
+  if (rtp_data_sender_) rtp_data_sender_->Stop();
+  std::lock_guard lock(kcp_mutex_);
+  rtp_packetizer_.reset();
+  if (kcp_) {
+    ikcp_release(kcp_);
+    kcp_ = nullptr;
   }
 }
 
 int DataChannelSend::SendData(const char* data, size_t size) {
+  std::lock_guard lock(kcp_mutex_);
   if (!rtp_data_sender_ || !rtp_packetizer_) {
     LOG_ERROR("DataChannelSend not initialized");
     return -1;
@@ -76,49 +66,31 @@ int DataChannelSend::SendData(const char* data, size_t size) {
   std::vector<std::unique_ptr<RtpPacket>> rtp_packets = rtp_packetizer_->Build(
       reinterpret_cast<uint8_t*>(const_cast<char*>(data)),
       static_cast<uint32_t>(size), 0, true);
-  // paced_sender_->EnqueueRtpPackets(rtp_packets, 0);
-  rtp_data_sender_->Enqueue(rtp_packets);
-
-  return 0;
+  return rtp_data_sender_->Enqueue(rtp_packets) ? 0 : -1;
 }
 
 int DataChannelSend::SendReliableData(const char* data, size_t size) {
-  if (!rtp_data_sender_ || !rtp_packetizer_) {
-    LOG_ERROR("DataChannelSend not initialized");
+  std::lock_guard lock(kcp_mutex_);
+  if (!use_reliable_ || !InitKcpLocked() ||
+      size > static_cast<size_t>(std::numeric_limits<int>::max()))
     return -1;
-  }
 
-  if (!use_reliable_) {
-    LOG_ERROR(
-        "DataChannelSend::SendReliableData called but use_reliable_=false");
-    return -1;
-  }
-
-  if (!InitKcp()) {
-    return -1;
-  }
-
-  std::lock_guard<std::mutex> lock(kcp_mutex_);
   int ret = ikcp_send(kcp_, data, static_cast<int>(size));
   if (ret < 0) {
     LOG_ERROR("ikcp_send failed, ret={}", ret);
     return ret;
   }
 
+  const uint32_t now = GetCurrentTimeMs();
+  ikcp_update(kcp_, now);
+  if (kcp_->nsnd_que) ikcp_flush(kcp_);
+  ScheduleUpdateLocked(now);
   return 0;
 }
 
-bool DataChannelSend::InitKcp() {
-  // Double-checked locking pattern
-  if (kcp_) {
-    return true;
-  }
-
-  std::lock_guard<std::mutex> lock(kcp_mutex_);
-  // Check again after acquiring lock
-  if (kcp_) {
-    return true;
-  }
+bool DataChannelSend::InitKcpLocked() {
+  if (kcp_) return true;
+  if (!rtp_packetizer_) return false;
 
   uint32_t conv = GetSsrc();
   if (conv == 0) {
@@ -144,11 +116,6 @@ bool DataChannelSend::InitKcp() {
   }
   kcp_->output = &DataChannelSend::KcpOutputCallback;
 
-  // Create and start periodic update timer for this KCP instance
-  kcp_update_timer_ =
-      std::make_unique<KcpUpdateTimer>(kcp_, kcp_mutex_, channel_name_);
-  kcp_update_timer_->Start();
-
   LOG_DEBUG("KCP initialized for data channel [{}], conv={}, ssrc={}",
            channel_name_, conv, GetSsrc());
   return true;
@@ -170,9 +137,7 @@ int DataChannelSend::OnKcpOutput(const char* data, int len) {
         rtp_packets.size(), len, kcp_->conv);
   }
 
-  rtp_data_sender_->Enqueue(rtp_packets);
-
-  return len;
+  return rtp_data_sender_->Enqueue(rtp_packets) ? len : -1;
 }
 
 int DataChannelSend::KcpOutputCallback(const char* buf, int len, ikcpcb* kcp,
@@ -191,20 +156,13 @@ int DataChannelSend::OnReceiveRtpPacket(const char* data, size_t size) {
     return -1;
   }
 
-  if (!InitKcp()) {
-    LOG_ERROR("InitKcp failed");
-    return -1;
-  }
-
-  if (!kcp_) {
-    LOG_ERROR("kcp_ is nullptr after InitKcp");
-    return -1;
-  }
-
   RtpPacket rtp_packet;
   rtp_packet.Build((uint8_t*)data, (uint32_t)size);
 
-  std::lock_guard<std::mutex> lock(kcp_mutex_);
+  std::lock_guard lock(kcp_mutex_);
+  if (!InitKcpLocked()) return -1;
+  const uint32_t now = GetCurrentTimeMs();
+  kcp_->current = now;  // ikcp_input uses this timestamp for RTT samples.
   int ret = ikcp_input(kcp_, (const char*)rtp_packet.Payload(),
                        static_cast<long>(rtp_packet.PayloadSize()));
   if (ret < 0) {
@@ -213,9 +171,27 @@ int DataChannelSend::OnReceiveRtpPacket(const char* data, size_t size) {
     return -1;
   }
 
-  uint32_t now = GetCurrentTimeMs();
   ikcp_update(kcp_, now);
-
+  if (kcp_->nsnd_que || kcp_->ackcount || kcp_->probe) ikcp_flush(kcp_);
+  ScheduleUpdateLocked(now);
   return 0;
+}
+
+void DataChannelSend::ScheduleUpdateLocked(uint32_t now) {
+  if (update_scheduled_ || ikcp_waitsnd(kcp_) == 0) return;
+  // KCP time is modulo 2^32. Subtract before converting to a signed delay.
+  const int32_t delay = static_cast<int32_t>(ikcp_check(kcp_, now) - now);
+  update_scheduled_ = data_queue_.PostDelayedTask(
+      [weak = weak_from_this()] {
+        auto self = weak.lock();
+        if (!self) return;
+        std::lock_guard lock(self->kcp_mutex_);
+        self->update_scheduled_ = false;
+        if (!self->kcp_ || ikcp_waitsnd(self->kcp_) == 0) return;
+        const uint32_t now = GetCurrentTimeMs();
+        ikcp_update(self->kcp_, now);
+        self->ScheduleUpdateLocked(now);
+      },
+      std::max<int32_t>(delay, 1));
 }
 }  // namespace minirtc

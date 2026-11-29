@@ -316,6 +316,10 @@ class PacedSender : public webrtc::RtpPacketPacer,
   // as parameter.
   // Timestamp::MinusInfinity() indicates no valid pending task.
   webrtc::Timestamp next_process_time_;
+  bool sample_wake_ = false;
+  int wake_samples_ = 0;
+  int64_t total_wake_lateness_us_ = 0;
+  int64_t max_wake_lateness_us_ = 0;
 
   // Indicates if this task queue is started. If not, don't allow
   // posting delayed tasks yet.

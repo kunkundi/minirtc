@@ -153,6 +153,7 @@ class RtpVideoReceiver : public ThreadBase {
 
  private:
   void ProcessPendingNacks();
+  void ScheduleNextNackLocked();
   int SendRtcpRR(ReceiverReport& rtcp_rr);
 
   void SendCombinedRtcpPacket(

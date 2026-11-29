@@ -20,14 +20,13 @@ uint32_t GetCurrentTimeMs() {
 
 namespace minirtc {
 
-DataChannelReceive::DataChannelReceive() {}
-
 DataChannelReceive::DataChannelReceive(
-    const std::string& channel_name, uint32_t ssrc,
+    TaskQueue& data_queue, const std::string& channel_name, uint32_t ssrc,
     std::shared_ptr<IceAgent> ice_agent,
     std::shared_ptr<IOStatistics> ice_io_statistics,
     std::function<void(const char*, size_t)> on_receive_data, bool use_reliable)
-    : channel_name_(channel_name),
+    : data_queue_(data_queue),
+      channel_name_(channel_name),
       ssrc_(ssrc),
       use_reliable_(use_reliable),
       ice_agent_(ice_agent),
@@ -40,12 +39,11 @@ void DataChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
   rtp_data_receiver_ = std::make_unique<RtpDataReceiver>(ice_io_statistics_);
 
   if (use_reliable_) {
-    rtp_data_sender_ = std::make_unique<RtpDataSender>(ice_io_statistics_);
+    rtp_data_sender_ =
+        std::make_shared<RtpDataSender>(data_queue_, ice_io_statistics_);
     rtp_packetizer_ = RtpPacketizer::Create(payload_type, ssrc_);
 
     rtp_data_sender_->SetSendDataFunc(send_packet_func_);
-
-    rtp_data_sender_->Start();
   }
 
   rtp_data_receiver_->SetOnReceiveData(
@@ -57,25 +55,7 @@ void DataChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
           return;
         }
 
-        if (!InitKcp()) {
-          LOG_ERROR("InitKcp failed in KCP frame path");
-          return;
-        }
-
-        {
-          std::lock_guard<std::mutex> lock(kcp_mutex_);
-          int ret = ikcp_input(kcp_, data, static_cast<long>(size));
-          if (ret < 0) {
-            LOG_ERROR("ikcp_input failed, ret={}, size={}, conv={}", ret, size,
-                      kcp_->conv);
-            return;
-          }
-
-          uint32_t now = GetCurrentTimeMs();
-          ikcp_update(kcp_, now);
-        }
-
-        TryReceiveKcpData();
+        ReceiveKcpData(data, size);
       });
 
   rtp_data_receiver_->SetSendDataFunc([this](const char* data,
@@ -98,23 +78,12 @@ void DataChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
 }
 
 void DataChannelReceive::Destroy() {
-  // Stop KCP update timer first
-  if (kcp_update_timer_) {
-    kcp_update_timer_->Stop();
-    kcp_update_timer_.reset();
-  }
-
-  if (rtp_data_sender_) {
-    rtp_data_sender_->Stop();
-    rtp_data_sender_ = nullptr;
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(kcp_mutex_);
-    if (kcp_) {
-      ikcp_release(kcp_);
-      kcp_ = nullptr;
-    }
+  if (rtp_data_sender_) rtp_data_sender_->Stop();
+  std::lock_guard lock(kcp_mutex_);
+  rtp_packetizer_.reset();
+  if (kcp_) {
+    ikcp_release(kcp_);
+    kcp_ = nullptr;
   }
 }
 
@@ -129,17 +98,9 @@ int DataChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
   return 0;
 }
 
-bool DataChannelReceive::InitKcp() {
-  // Double-checked locking pattern
-  if (kcp_) {
-    return true;
-  }
-
-  std::lock_guard<std::mutex> lock(kcp_mutex_);
-  // Check again after acquiring lock
-  if (kcp_) {
-    return true;
-  }
+bool DataChannelReceive::InitKcpLocked() {
+  if (kcp_) return true;
+  if (!rtp_packetizer_) return false;
 
   uint32_t conv = ssrc_;
   if (conv == 0) {
@@ -165,12 +126,6 @@ bool DataChannelReceive::InitKcp() {
   }
   kcp_->output = &DataChannelReceive::KcpOutputCallback;
 
-  // Create and start periodic update timer for this KCP instance
-  // The timer will also trigger TryReceiveKcpData() to continuously read data
-  kcp_update_timer_ = std::make_unique<KcpUpdateTimerReceive>(
-      kcp_, kcp_mutex_, channel_name_, [this]() { this->TryReceiveKcpData(); });
-  kcp_update_timer_->Start();
-
   LOG_DEBUG("KCP initialized for data channel [{}], conv={}, ssrc={}",
            channel_name_, conv, ssrc_);
   return true;
@@ -192,9 +147,7 @@ int DataChannelReceive::OnKcpOutput(const char* data, int len) {
         rtp_packets.size(), len, kcp_->conv, channel_name_);
   }
 
-  rtp_data_sender_->Enqueue(rtp_packets);
-
-  return len;
+  return rtp_data_sender_->Enqueue(rtp_packets) ? len : -1;
 }
 
 int DataChannelReceive::KcpOutputCallback(const char* buf, int len, ikcpcb* kcp,
@@ -208,40 +161,29 @@ int DataChannelReceive::KcpOutputCallback(const char* buf, int len, ikcpcb* kcp,
   return self->OnKcpOutput(buf, len);
 }
 
-void DataChannelReceive::TryReceiveKcpData() {
-  if (!kcp_ || !on_receive_data_) {
-    return;
-  }
-
-  // Collect all received data while holding the lock
+void DataChannelReceive::ReceiveKcpData(const char* data, size_t size) {
   std::vector<std::vector<char>> received_messages;
-  int total_received = 0;
-
   {
-    std::lock_guard<std::mutex> lock(kcp_mutex_);
-    while (true) {
-      // Get next message size
-      int peek_size = ikcp_peeksize(kcp_);
-      if (peek_size < 0) {
-        break;
-      }
-
-      std::vector<char> buffer(static_cast<size_t>(peek_size));
-      int recv_len =
-          ikcp_recv(kcp_, buffer.data(), static_cast<int>(buffer.size()));
-      if (recv_len <= 0) {
-        break;
-      }
-
-      total_received += recv_len;
-      // Resize buffer to actual received size and store for later delivery
-      buffer.resize(static_cast<size_t>(recv_len));
-      received_messages.push_back(std::move(buffer));
+    std::lock_guard lock(kcp_mutex_);
+    if (!InitKcpLocked()) return;
+    const uint32_t now = GetCurrentTimeMs();
+    const int result = ikcp_input(kcp_, data, static_cast<long>(size));
+    if (result < 0) {
+      LOG_ERROR("ikcp_input failed, ret={}, size={}, conv={}", result, size,
+                kcp_->conv);
+      return;
+    }
+    int length;
+    while ((length = ikcp_peeksize(kcp_)) >= 0) {
+      std::vector<char> message(static_cast<size_t>(length));
+      if (ikcp_recv(kcp_, message.data(), length) < 0) break;
+      received_messages.push_back(std::move(message));
     }
 
-    if (total_received > 0) {
-      ikcp_update(kcp_, GetCurrentTimeMs());
-    }
+    // This half only emits ACKs and window advertisements. Flush after
+    // draining so the peer sees the reopened window, including on a probe.
+    ikcp_update(kcp_, now);
+    if (kcp_->ackcount || kcp_->probe) ikcp_flush(kcp_);
   }
 
   // Deliver all received messages outside the lock

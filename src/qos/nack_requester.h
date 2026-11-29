@@ -47,9 +47,11 @@ class NackRequester {
   ~NackRequester();
 
  public:
-  std::vector<uint16_t> OnReceivedPacket(uint16_t seq_num, bool is_recovered);
+  std::vector<uint16_t> OnReceivedPacket(uint16_t seq_num, bool is_recovered,
+                                         bool* missing_changed = nullptr);
 
   std::vector<uint16_t> ProcessNacks();
+  Timestamp NextNackTime() const;
   void OnNackBatchSent(const std::vector<uint16_t>& nack_batch,
                        bool send_successful);
   bool ConsumeKeyFrameRequest();
@@ -69,6 +71,7 @@ class NackRequester {
   // First-NACK delay, scaled by the measured RTT. Called with the requester
   // state consistent (same thread as the packet handlers).
   TimeDelta SendNackDelay() const;
+  Timestamp RetryAt(const NackInfo& info) const;
 
  private:
   std::shared_ptr<Clock> clock_;

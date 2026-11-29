@@ -659,6 +659,19 @@ void PacedSender::MaybeProcessPackets(
     if (scheduled_process_time != next_process_time_) {
       return;
     }
+    if (sample_wake_ && wake_samples_ < 128) {
+      const int64_t late_us = std::max<int64_t>(
+          0, (clock_->CurrentTime() - scheduled_process_time).us());
+      total_wake_lateness_us_ += late_us;
+      max_wake_lateness_us_ = std::max(max_wake_lateness_us_, late_us);
+      if (++wake_samples_ == 128) {
+        LOG_INFO(
+            "Pacer wake lateness (deadlines <= 20 ms): samples={} "
+            "mean_us={} max_us={}",
+            wake_samples_, total_wake_lateness_us_ / wake_samples_,
+            max_wake_lateness_us_);
+      }
+    }
     next_process_time_ = webrtc::Timestamp::MinusInfinity();
   }
 
@@ -725,12 +738,12 @@ void PacedSender::MaybeProcessPackets(
   // schedule a new one. Previous in flight task will be retired.
   if (next_process_time_.IsMinusInfinity() ||
       next_process_time_ > next_send_time) {
+    const auto delay = next_send_time - clock_->CurrentTime();
     if (task_queue_pacer_->PostDelayedHighPrecisionTask(
             [this, next_send_time]() { MaybeProcessPackets(next_send_time); },
-            std::chrono::microseconds(time_to_next_process
-                                          .RoundUpTo(
-                                              webrtc::TimeDelta::Millis(1))
-                                          .us()))) {
+            std::chrono::microseconds(std::max<int64_t>(0, delay.us())))) {
+      sample_wake_ = delay > webrtc::TimeDelta::Zero() &&
+                     delay <= webrtc::TimeDelta::Millis(20);
       next_process_time_ = next_send_time;
     } else {
       LOG_WARN("Pacer process task rejected: task queue is stopped");

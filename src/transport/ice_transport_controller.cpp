@@ -93,14 +93,13 @@ IceTransportController::IceTransportController(
   media_config_.video_content_type = video_content_type;
   media_config_.video_degradation_preference =
       video_degradation_preference;
-  SetPeriod(std::chrono::milliseconds(25));
-  SetThreadName("IceTransportController");
 }
 
 IceTransportController::~IceTransportController() {
   if (paced_sender_) {
     paced_sender_->Shutdown();
   }
+  data_queue_.Stop();
   if (task_queue_cc_) {
     task_queue_cc_->Stop();
   }
@@ -173,7 +172,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   }
 
   task_queue_cc_ = std::make_shared<TaskQueue>("congest control");
-  task_queue_pacer_ = std::make_shared<TaskQueue>("pacer");
+  task_queue_pacer_ =
+      std::make_shared<TaskQueue>("pacer", TaskQueue::Precision::kHigh);
   task_queue_encode_ = std::make_shared<TaskQueueLockFree>("encode");
   task_queue_decode_ = std::make_shared<TaskQueueLockFree>("decode");
   task_queue_trans_fb_ =
@@ -479,6 +479,7 @@ void IceTransportController::Destroy() {
     paced_sender_->Shutdown();
   }
 
+  data_queue_.Stop();
   if (task_queue_cc_) {
     task_queue_cc_->Stop();
   }
@@ -531,8 +532,6 @@ void IceTransportController::Destroy() {
   senders.clear();
   receivers.clear();
   codecs.clear();
-
-  Stop();
 }
 
 uint32_t IceTransportController::AddVideoSendChannel(
@@ -631,7 +630,7 @@ uint32_t IceTransportController::AddDataSendChannel(
   }
   if (!context->transceiver) {
     context->transceiver = std::make_shared<DataChannelSend>(
-        channel_name, ice_agent_, ice_io_statistics_, reliable);
+        data_queue_, channel_name, ice_agent_, ice_io_statistics_, reliable);
     if (!context->transceiver) {
       LOG_ERROR("Data stream sender [{}] create failed", channel_name);
       return -1;
@@ -760,7 +759,7 @@ uint32_t IceTransportController::AddDataReceiveChannel(
   if (!context->transceiver) {
     std::weak_ptr<IceTransportController> weak_self = shared_from_this();
     context->transceiver = std::make_shared<DataChannelReceive>(
-        channel_name, ssrc, ice_agent_, ice_io_statistics_,
+        data_queue_, channel_name, ssrc, ice_agent_, ice_io_statistics_,
         [this, weak_self, channel_name](const char* data, size_t size) {
           if (auto self = weak_self.lock()) {
             OnReceiveCompleteData(data, size, channel_name);
@@ -2573,6 +2572,7 @@ void IceTransportController::UpdateMediaTransportState() {
             msg.network_available = transport_ready;
             PostUpdates(controller_->OnNetworkAvailability(msg));
           }
+          if (transport_ready) ScheduleCongestionControl();
         });
   }
 }
@@ -2580,7 +2580,7 @@ void IceTransportController::UpdateMediaTransportState() {
 std::function<int(const char*, size_t)>
 IceTransportController::CreateUnpacedSendFunction(StreamType type) {
   std::weak_ptr<IceTransportController> weak_self = shared_from_this();
-  // Each channel has its own serialized sender thread and scratch buffer.
+  // The sender serializes access to its channel-specific scratch buffer.
   return [weak_self, type, protected_packet = std::vector<uint8_t>()](
              const char* data, size_t size) mutable -> int {
     auto self = weak_self.lock();
@@ -4501,19 +4501,17 @@ std::optional<bool> IceTransportController::GetCongestedStateUpdate() const {
   return std::nullopt;
 }
 
-bool IceTransportController::Process() {
-  if (!is_running_.load()) {
-    return false;
-  }
-
-  if (task_queue_cc_ && controller_) {
-    task_queue_cc_->PostTask([this]() mutable {
-      webrtc::ProcessInterval msg;
-      msg.at_time = Timestamp::Millis(webrtc_clock_->TimeInMilliseconds());
-      PostUpdates(controller_->OnProcessInterval(msg));
-    });
-  }
-
-  return true;
+void IceTransportController::ScheduleCongestionControl() {
+  if (cc_tick_scheduled_ || !is_running_.load()) return;
+  cc_tick_scheduled_ = task_queue_cc_->PostDelayedTask(
+      [this] {
+        cc_tick_scheduled_ = false;
+        if (!is_running_.load() || !media_transport_ready_.load()) return;
+        webrtc::ProcessInterval msg;
+        msg.at_time = webrtc_clock_->CurrentTime();
+        PostUpdates(controller_->OnProcessInterval(msg));
+        ScheduleCongestionControl();
+      },
+      25);
 }
 }  // namespace minirtc

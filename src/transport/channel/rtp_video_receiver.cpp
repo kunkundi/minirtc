@@ -88,7 +88,6 @@ RtpVideoReceiver::RtpVideoReceiver(std::shared_ptr<SystemClock> clock,
           },
           1200)),
       nack_(std::make_unique<NackRequester>(clock_)) {
-  SetPeriod(std::chrono::milliseconds(5));
   SetThreadName("RtpVideoReceiver");
   last_recovery_stats_log_ms_ = clock_->CurrentTime().ms();
   rtcp_thread_ = std::thread(&RtpVideoReceiver::RtcpThread, this);
@@ -176,6 +175,7 @@ void RtpVideoReceiver::TrackPendingFramePacket(uint32_t timestamp,
   std::lock_guard<std::mutex> lock(pending_frames_mtx_);
   PendingFrame& pending_frame = pending_frames_[timestamp];
   if (!pending_frame.last_sequence_number) {
+    RequestProcess();  // Arm recovery even if no further fragment arrives.
     pending_frame.arrival_time = clock_->CurrentTime().ms();
     pending_frame.request_generation =
         keyframe_request_generation_.load(std::memory_order_relaxed);
@@ -241,8 +241,7 @@ void RtpVideoReceiver::CommitPendingFrame(
                    end_sequence_number};
   pending_frame.request_generation = request_generation;
   lock.unlock();
-  // Deliver complete frames promptly. The periodic pass also runs while
-  // packets are missing or the decoder is applying backpressure.
+  // A completed frame may be ready before its recovery deadline.
   RequestProcess();
 }
 
@@ -350,7 +349,10 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
       // deliberately been abandoned. Retiring the sequence number prevents
       // needless retries without allowing the old frame to be resurrected.
       std::lock_guard<std::mutex> lock(nack_mtx_);
-      nack_->OnReceivedPacket(media_packet->SequenceNumber(), true);
+      bool missing_changed;
+      nack_->OnReceivedPacket(media_packet->SequenceNumber(), true,
+                              &missing_changed);
+      if (missing_changed) RequestProcess();
       if (is_rtx)
         recovery_late_rtx_packets_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -473,8 +475,10 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     bool request_keyframe_for_nack_overflow = false;
     {
       std::lock_guard<std::mutex> lock(nack_mtx_);
+      bool missing_changed;
       nack_batch = nack_->OnReceivedPacket(media_packet->SequenceNumber(),
-                                           is_recovered);
+                                           is_recovered, &missing_changed);
+      if (missing_changed) RequestProcess();
       request_keyframe_for_nack_overflow = nack_->ConsumeKeyFrameRequest();
     }
     SendPreparedNackBatch(std::move(nack_batch));
@@ -845,10 +849,23 @@ void RtpVideoReceiver::ProcessPendingNacks() {
   {
     std::lock_guard<std::mutex> lock(nack_mtx_);
     nack_batch = nack_->ProcessNacks();
+    if (nack_batch.empty()) {
+      ScheduleNextNackLocked();
+      return;
+    }
   }
   // Never execute the transport callback while holding NACK state. This keeps
   // packet ingestion and shutdown independent from a slow RTCP send.
   SendPreparedNackBatch(std::move(nack_batch));
+}
+
+void RtpVideoReceiver::ScheduleNextNackLocked() {
+  const auto next = nack_->NextNackTime();
+  if (next.IsFinite()) {
+    const auto delay = (next - clock_->CurrentTime()).us();
+    RequestProcess(
+        std::chrono::milliseconds(std::max<int64_t>(1, (delay + 999) / 1000)));
+  }
 }
 
 RtpVideoReceiver::FrameRecoveryTiming
@@ -887,8 +904,12 @@ void RtpVideoReceiver::OnRttUpdate(int64_t rtt_ms) {
   if (nack_) {
     nack_->UpdateRtt(rtt_ms);
     if (nack_->HasRttSample()) {
-      recovery_rtt_ms_.store(std::max<int64_t>(nack_->RttMs(), 1),
-                             std::memory_order_relaxed);
+      const auto rtt = std::max<int64_t>(nack_->RttMs(), 1);
+      if (recovery_rtt_ms_.exchange(rtt, std::memory_order_relaxed) != rtt) {
+        std::lock_guard pending_lock(pending_frames_mtx_);
+        if (nack_->HasPendingNacks() || !pending_frames_.empty())
+          RequestProcess();
+      }
     }
   }
 }
@@ -1046,6 +1067,8 @@ void RtpVideoReceiver::MaybeRetryKeyFrameRequest() {
       next_keyframe_request_ms_.load(std::memory_order_relaxed)) {
     SendKeyFrameRequest(false);
   }
+  const auto next = next_keyframe_request_ms_.load(std::memory_order_relaxed);
+  if (next > now_ms) RequestProcess(std::chrono::milliseconds(next - now_ms));
 }
 
 void RtpVideoReceiver::OnCompleteRecoveryFrame(uint32_t timestamp,
@@ -1154,10 +1177,6 @@ void RtpVideoReceiver::MarkFrameDiscardedLocked(uint32_t timestamp) {
 }
 
 bool RtpVideoReceiver::Process() {
-  {
-    std::lock_guard<std::mutex> lock(fec_mtx_);
-    if (fec_receiver_) fec_receiver_->Expire(clock_->CurrentTime().ms());
-  }
   if (!is_running_.load()) {
     return false;
   }
@@ -1248,6 +1267,9 @@ bool RtpVideoReceiver::Process() {
                  (it->second.is_keyframe || frame_age_ms <= kMaxFrameAssemblyMs)) {
         if (frame_admission_ && !frame_admission_(it->second.is_keyframe)) {
           recovery_admission_stalls_.fetch_add(1, std::memory_order_relaxed);
+          // Decoder admission has no readiness callback. Retry only while a
+          // complete frame is actually waiting for decoder capacity.
+          RequestProcess(std::chrono::milliseconds(5));
           if (!it->second.is_keyframe) break;
           // A complete IDR can recover a stalled decoder when its output
           // timeout expires. Start its wait at the first admission refusal.
@@ -1289,6 +1311,17 @@ bool RtpVideoReceiver::Process() {
                   log_context_, it->first, it->second.is_keyframe, frame_age_ms,
                   recovery_age_ms, has_blocking_nacks);
       } else {
+        int64_t threshold = recovery_timing.hard_deadline_ms;
+        if (!it->second.recovery_escalated) {
+          threshold = recovery_timing.soft_deadline_ms;
+        } else if (!it->second.soft_fir_requested) {
+          threshold = recovery_timing.soft_deadline_ms +
+                      recovery_timing.soft_fir_confirmation_delay_ms;
+        }
+        const auto delay = std::min(kMaxFrameAssemblyMs - frame_age_ms,
+                                    threshold - recovery_age_ms);
+        RequestProcess(
+            std::chrono::milliseconds(std::max<int64_t>(1, delay + 1)));
         break;
       }
 
@@ -1336,11 +1369,13 @@ bool RtpVideoReceiver::Process() {
               next_keyframe_request_ms_.load(std::memory_order_relaxed)) {
         SendKeyFrameRequest(false, failed_keyframe);
       }
+      RequestProcess();
       return false;
     }
 
     if (soft_stall_started) {
       recovery_soft_stalls_.fetch_add(1, std::memory_order_relaxed);
+      RequestProcess();
       return false;
     }
 
@@ -1352,6 +1387,7 @@ bool RtpVideoReceiver::Process() {
                                              std::memory_order_relaxed);
         }
       }
+      RequestProcess();
       return false;
     }
 
@@ -1482,6 +1518,10 @@ void RtpVideoReceiver::RtcpThread() {
     }
     lock.unlock();
 
+    {
+      std::lock_guard fec_lock(fec_mtx_);
+      if (fec_receiver_) fec_receiver_->Expire(clock_->CurrentTime().ms());
+    }
     // Flush the last packets of a short probe even if no more RTP arrives.
     // Keep receiver reports on their existing cadence while honoring the
     // congestion feedback generator's earlier deadline.
@@ -1536,6 +1576,7 @@ void RtpVideoReceiver::SendPreparedNackBatch(
       std::lock_guard<std::mutex> lock(nack_mtx_);
       if (nack_) {
         nack_->OnNackBatchSent(datagram_batch, send_successful);
+        ScheduleNextNackLocked();
       }
     }
     if (!send_successful && !rtcp_stop_.load()) {
@@ -1644,7 +1685,10 @@ bool RtpVideoReceiver::SendKeyFrameRequest(
   return true;
 }
 
-void RtpVideoReceiver::RequestKeyFrame() { SendKeyFrameRequest(true); }
+void RtpVideoReceiver::RequestKeyFrame() {
+  SendKeyFrameRequest(true);
+  RequestProcess();
+}
 
 void RtpVideoReceiver::OnSenderReport(const SenderReport& sender_report) {
   if (!system_clock_ || sender_report.SenderSsrc() != remote_ssrc_.load() ||

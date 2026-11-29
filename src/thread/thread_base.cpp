@@ -1,13 +1,13 @@
 #include "thread_base.h"
 
-#include "log.h"
+#include <algorithm>
 
 namespace minirtc {
 
 ThreadBase::ThreadBase()
     : running_(false),
       pause_(false),
-      period_(std::chrono::milliseconds(100)),
+      period_(std::chrono::milliseconds::max()),
       thread_name_("UnnamedThread") {}
 
 ThreadBase::~ThreadBase() { Stop(); }
@@ -59,21 +59,31 @@ std::string ThreadBase::GetThreadName() {
   return thread_name_;
 }
 
-void ThreadBase::RequestProcess() {
+void ThreadBase::RequestProcess(std::chrono::milliseconds delay) {
+  const auto deadline = Clock::now() + delay;
   {
-    std::lock_guard<std::mutex> lock(cv_mtx_);
-    process_requested_ = true;
+    std::lock_guard lock(cv_mtx_);
+    if (requested_at_ <= deadline) return;
+    requested_at_ = deadline;
   }
   cv_.notify_one();
 }
 
 void ThreadBase::Run() {
-  std::unique_lock<std::mutex> lock(cv_mtx_);
+  std::unique_lock lock(cv_mtx_);
   while (running_) {
-    cv_.wait_for(lock, period_,
-                 [this] { return !running_ || process_requested_; });
+    if (period_ != std::chrono::milliseconds::max())
+      requested_at_ = std::min(requested_at_, Clock::now() + period_);
+    while (running_ && Clock::now() < requested_at_) {
+      if (requested_at_ == Clock::time_point::max()) {
+        cv_.wait(lock);
+      } else {
+        const auto deadline = requested_at_;
+        cv_.wait_until(lock, deadline);
+      }
+    }
     if (!running_) break;
-    process_requested_ = false;
+    requested_at_ = Clock::time_point::max();
     lock.unlock();
     Process();
     lock.lock();

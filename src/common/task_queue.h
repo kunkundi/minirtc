@@ -14,6 +14,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include "rtc_base/win32.h"
+#endif
+
 #include "any_invocable.h"
 #include "log.h"
 
@@ -21,17 +25,36 @@ namespace minirtc {
 
 class TaskQueue {
  public:
+  enum class Precision { kDefault, kHigh };
+
+  TaskQueue(std::string name, Precision precision)
+      : TaskQueue(std::move(name), false, 1, precision) {}
+
   TaskQueue(std::string task_name, bool log_enabled = false,
-            size_t numThreads = 1)
+            size_t numThreads = 1, Precision precision = Precision::kDefault)
       : task_name_(std::move(task_name)),
         log_enabled_(log_enabled),
         stop_(false) {
+#if defined(_WIN32)
+    if (precision == Precision::kHigh && numThreads == 1) {
+      constexpr DWORD kHighResolution = 0x00000002;
+      timer_ = CreateWaitableTimerExW(nullptr, nullptr, kHighResolution,
+                                      TIMER_MODIFY_STATE | SYNCHRONIZE);
+      if (timer_) wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+#endif
     for (size_t i = 0; i < numThreads; ++i) {
       workers_.emplace_back([this]() { this->WorkerThread(); });
     }
   }
 
-  ~TaskQueue() { Stop(); }
+  ~TaskQueue() {
+    Stop();
+#if defined(_WIN32)
+    if (wake_event_) CloseHandle(wake_event_);
+    if (timer_) CloseHandle(timer_);
+#endif
+  }
 
   bool PostTask(AnyInvocable<void()> task) {
     return PostDelayedTask(std::move(task), 0);
@@ -59,6 +82,7 @@ class TaskQueue {
     {
       std::unique_lock<std::mutex> lock(mutex_);
       taskQueue_.swap(cleared_tasks);
+      InterruptDeadlineWait();
     }
     cond_var_.notify_all();
   }
@@ -67,6 +91,7 @@ class TaskQueue {
     {
       std::unique_lock<std::mutex> lock(mutex_);
       stop_ = true;
+      InterruptDeadlineWait();
     }
     cond_var_.notify_all();
     for (std::thread& worker : workers_) {
@@ -89,6 +114,7 @@ class TaskQueue {
       }
       if (taskQueue_.empty() || execute_time < taskQueue_.top().execute_time) {
         notify = true;
+        InterruptDeadlineWait();
       }
       taskQueue_.emplace(execute_time, next_sequence_id_++, std::move(task));
     }
@@ -96,6 +122,43 @@ class TaskQueue {
       cond_var_.notify_one();
     }
     return true;
+  }
+
+  // Called with mutex_ held. A new head, ClearTasks or Stop must interrupt
+  // the Windows timer just as it interrupts a condition-variable wait.
+  void InterruptDeadlineWait() {
+#if defined(_WIN32)
+    if (waiting_on_timer_) SetEvent(wake_event_);
+#endif
+  }
+
+  void WaitUntil(std::unique_lock<std::mutex>& lock,
+                 std::chrono::steady_clock::time_point deadline) {
+#if defined(_WIN32)
+    if (wake_event_) {
+      const auto remaining = deadline - std::chrono::steady_clock::now();
+      if (remaining <= decltype(remaining)::zero()) return;
+      using TimerTick = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
+      LARGE_INTEGER due;
+      due.QuadPart = -std::chrono::ceil<TimerTick>(remaining).count();
+      if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+        ResetEvent(wake_event_);
+        waiting_on_timer_ = true;
+        lock.unlock();
+        const HANDLE handles[] = {wake_event_, timer_};
+        const DWORD result =
+            WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        lock.lock();
+        waiting_on_timer_ = false;
+        if (result == WAIT_FAILED) {
+          CloseHandle(wake_event_);
+          wake_event_ = nullptr;
+        }
+        return;  // Recheck the head and stop flag after unlocking.
+      }
+    }
+#endif
+    cond_var_.wait_until(lock, deadline);
   }
 
   struct TaskItem {
@@ -149,7 +212,8 @@ class TaskQueue {
           auto execute_time = top.execute_time;
 
           if (execute_time > now) {
-            cond_var_.wait_until(lock, execute_time);
+            if (stop_) return;
+            WaitUntil(lock, execute_time);
             if (stop_) return;
             continue;
           }
@@ -195,6 +259,11 @@ class TaskQueue {
       taskQueue_;
   std::mutex mutex_;
   std::condition_variable cond_var_;
+#if defined(_WIN32)
+  HANDLE timer_ = nullptr;
+  HANDLE wake_event_ = nullptr;
+  bool waiting_on_timer_ = false;
+#endif
   bool stop_;
   uint64_t next_sequence_id_ = 0;
 
