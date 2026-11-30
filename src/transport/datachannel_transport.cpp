@@ -2,6 +2,7 @@
 #include "video_frame_rate.h"
 
 #include <algorithm>
+#include <cctype>
 #include <future>
 #include <sstream>
 #include <vector>
@@ -12,19 +13,10 @@
 #include "resolution_adapter.h"
 #include "video_frame_wrapper.h"
 
-#if defined(__APPLE__)
-#if USE_CUDA
-#pragma message("Warning: CUDA is ignored on macOS.")
-#endif
-#elif USE_CUDA && !defined(__aarch64__) && !defined(__arm__)
-#include "nvcodec_api.h"
-#endif
-
 namespace minirtc {
 
-Stream::Stream(std::shared_ptr<::rtc::Track> track,
-               std::shared_ptr<::rtc::RtcpSrReporter> sender)
-    : track_(std::move(track)), ssrc_(sender->rtpConfig->ssrc) {}
+Stream::Stream(std::shared_ptr<::rtc::Track> track, uint32_t ssrc)
+    : track_(std::move(track)), ssrc_(ssrc) {}
 
 DataChannelTransport::DataChannelTransport(
     std::shared_ptr<SystemClock> clock,
@@ -38,8 +30,6 @@ DataChannelTransport::DataChannelTransport(
       offer_peer_(offer_peer),
       on_selected_route_(std::move(on_selected_route)),
       b_force_i_frame_(true),
-      video_codec_inited_(false),
-      audio_codec_inited_(false),
       hardware_acceleration_(false) {
   task_queue_encode_ = std::make_shared<TaskQueueLockFree>("encode");
   task_queue_decode_ = std::make_shared<TaskQueueLockFree>("decode");
@@ -63,9 +53,6 @@ DataChannelTransport::~DataChannelTransport() {
     std::unique_lock lock_data(data_streams_mutex_);
     data_streams_.clear();
   }
-
-  video_codec_inited_ = false;
-  audio_codec_inited_ = false;
 }
 
 void DataChannelTransport::SetVideoConfig(
@@ -135,9 +122,10 @@ int DataChannelTransport::UpdateVideoSettings(
               }
               encoder_config.init_bitrate = encoder_config.average_bitrate =
                   self->media_handler_->Budget(stream->ssrc_).video_bps;
+              stream->video_limits_.ApplyTo(encoder_config);
               codec = VideoEncoderFactory::CreateInitializedVideoEncoder(
                   self->clock_, encoder_config, self->hardware_acceleration_,
-                  self->video_codec_type_);
+                  stream->video_codec_type_);
               if (!codec) return -1;
             }
             encoders.emplace_back(stream, std::move(codec));
@@ -236,10 +224,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     track = stream->track_;
   }
 
-  if (!codec) {
-    LOG_ERROR("[{}] Codec not found", stream_id);
-    return -1;
-  }
+  if (!codec) return -1;  // The browser may have declined this video track.
   if (!track) {
     LOG_ERROR("[{}] Track not found", stream_id);
     return -1;
@@ -260,9 +245,8 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
       return 0;
     }
   }
-  if (task_queue_encode_->PendingTasks() > 0) {
-    return 0;
-  }
+  // Bound the backlog per screen so simultaneous captures can both progress.
+  if (stream->video_encode_pending_.exchange(true)) return 0;
 
   RawFrame raw_frame = native_frame
                            ? RawFrame(*native_frame)
@@ -294,6 +278,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   task_queue_encode_->PostTask([weak_self, weak_track, codec,
                                 raw_frame = std::move(raw_frame), stream_id,
                                 stream, should_force_i_frame]() mutable {
+    stream->video_encode_pending_ = false;
     auto self = weak_self.lock();
     if (!self) return -1;
     // A settings transaction may replace the encoder after frame admission.
@@ -304,7 +289,8 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
       return -1;
     }
 
-    const auto budget = self->media_handler_->Budget(stream->ssrc_);
+    auto budget = self->media_handler_->Budget(stream->ssrc_);
+    budget.video_bps = std::min(budget.video_bps, stream->video_limits_.max_bitrate);
     if (stream->applied_bitrate_ != budget.video_bps &&
         codec->SetTargetBitrate(budget.video_bps) == 0) {
       stream->applied_bitrate_ = budget.video_bps;
@@ -313,8 +299,9 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     const bool keep_resolution =
         self->media_config_.video_degradation_preference ==
         MiniRtcVideoDegradationPreference::MaintainResolution;
-    const int fps_limit =
-        std::min(self->media_config_.max_frame_rate, budget.max_fps);
+    const int fps_limit = stream->video_limits_.FrameRate(
+        std::min(self->media_config_.max_frame_rate, budget.max_fps),
+        raw_frame.Width(), raw_frame.Height(), keep_resolution);
     // Match native quality priority: reduce temporal load under decoder/pacer
     // pressure instead of mapping a conservative bitrate to tiny desktop pixels.
     const int effective_fps = keep_resolution
@@ -333,8 +320,8 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     self->resolution_adapter_->SetPreferences(
         self->video_quality_, effective_fps,
         self->media_config_.video_degradation_preference);
-    const auto [source_width, source_height] = FitVideoResolution(
-        raw_frame.Width(), raw_frame.Height(), 0, 0,
+    const auto [source_width, source_height] = stream->video_limits_.Resolution(
+        raw_frame.Width(), raw_frame.Height(), effective_fps,
         codec->GetEncoderResolutionLimits(),
         self->resolution_adapter_->GetMaxPixelsForQuality());
     int target_width = source_width, target_height = source_height;
@@ -708,6 +695,12 @@ void DataChannelTransport::RequestAllVideoKeyFrames() {
 
 void DataChannelTransport::AddAudioStream(std::string stream_id,
                                           std::shared_ptr<Stream> stream) {
+  auto encoder = std::make_shared<AudioEncoder>(48000, 1, 480);
+  if (encoder->Init(media_config_) == 0) {
+    stream->codec_ = std::move(encoder);
+  } else {
+    LOG_ERROR("Audio encoder [{}] init failed", stream_id);
+  }
   std::unique_lock lock(audio_streams_mutex_);
   audio_streams_.emplace(stream_id, stream);
 }
@@ -724,98 +717,78 @@ bool DataChannelTransport::IsControlChannelOpen() {
   return it != data_streams_.end() && it->second && it->second->isOpen();
 }
 
-int DataChannelTransport::CreateCodecs(std::shared_ptr<SystemClock> clock,
-                                       rtp::PAYLOAD_TYPE video_pt,
-                                       bool hardware_acceleration) {
-  if (video_codec_inited_) {
-    return 0;
-  }
-
+void DataChannelTransport::ConfigureVideoFromAnswer(
+    const ::rtc::Description& answer, bool hardware_acceleration) {
+  using Direction = ::rtc::Description::Direction;
+  std::unique_lock lock(video_streams_mutex_);
+#if defined(_WIN32) || defined(__APPLE__) || \
+    (USE_CUDA && !defined(__aarch64__) && !defined(__arm__))
   hardware_acceleration_ = hardware_acceleration;
-
-  int ret = -1;
-
-  if (rtp::PAYLOAD_TYPE::AV1 == video_pt) {
-    if (hardware_acceleration_) {
-      hardware_acceleration_ = false;
-      LOG_WARN("Only support software codec for AV1");
-    }
-    ret = CreateStreamCodecs(clock, false, VideoCodecType::AV1);
-  } else if (rtp::PAYLOAD_TYPE::H264 == video_pt) {
-#if defined(_WIN32) || defined(__APPLE__)
-    ret = CreateStreamCodecs(clock, hardware_acceleration_,
-                             VideoCodecType::H264);
-#elif USE_CUDA && !defined(__aarch64__) && !defined(__arm__)
-    ret = CreateStreamCodecs(clock, hardware_acceleration_, VideoCodecType::H264);
-#else
-    ret = CreateStreamCodecs(clock, false, VideoCodecType::H264);
 #endif
-  }
-
-  if (ret == 0) {
-    video_codec_inited_ = true;
-  }
-
-  return ret;
-}
-
-int DataChannelTransport::CreateStreamCodecs(std::shared_ptr<SystemClock> clock,
-                                             bool hardware_acceleration,
-                                             VideoCodecType codec_type) {
-  video_codec_type_ = codec_type;
-  hardware_acceleration_ = hardware_acceleration;
-  bool video_streams_init_first_time = true;
-  bool audio_streams_init_first_time = true;
-
-  {
-    std::shared_lock video_lock(video_streams_mutex_);
-    for (auto& [stream_id, stream] : video_streams_) {
-      if (!stream) {
-        LOG_ERROR("Failed to find video stream [{}]", stream_id);
-        return -1;
+  for (int i = 0; i < answer.mediaCount(); ++i) {
+    const auto entry = answer.media(i);
+    const auto media = std::get_if<const ::rtc::Description::Media*>(&entry);
+    if (!media || (*media)->type() != "video") continue;
+    const auto& remote = **media;
+    if (remote.isRemoved() || remote.direction() == Direction::Inactive ||
+        remote.direction() == Direction::SendOnly)
+      continue;
+    const auto it = video_streams_.find(remote.mid());
+    if (it == video_streams_.end()) continue;
+    auto& stream = *it->second;
+    const auto offer = stream.track_->description();
+    // Each screen has its own MID. Try our preferred format first, and only
+    // fall back to H.264 if the browser accepted it on this track too.
+    for (int pt : offer.payloadTypes()) {
+      if (!remote.hasPayloadType(pt)) continue;
+      const auto* accepted = remote.rtpMap(pt);
+      const auto* offered = offer.rtpMap(pt);
+      if (accepted->clockRate != offered->clockRate ||
+          !std::equal(offered->format.begin(), offered->format.end(),
+                      accepted->format.begin(), accepted->format.end(),
+                      [](unsigned char a, unsigned char b) {
+                        return std::tolower(a) == std::tolower(b);
+                      }))
+        continue;
+      const bool hevc = pt == rtp::H265;
+      const auto type = hevc ? VideoCodecType::H265 : VideoCodecType::H264;
+      WebVideoLimits limits;
+      if (hevc) {
+        const auto negotiated = WebVideoLimits::FromHevcAnswer(accepted->fmtps);
+        if (!negotiated) continue;
+        limits = *negotiated;
       }
+      auto encoder_config = media_config_;
+      limits.ApplyTo(encoder_config);
+      auto encoder = VideoEncoderFactory::CreateInitializedVideoEncoder(
+          clock_, encoder_config, hardware_acceleration_, type);
+      if (!encoder) continue;
 
-      if (!stream->codec_) {
-        stream->codec_ = VideoEncoderFactory::CreateInitializedVideoEncoder(
-            clock, media_config_, hardware_acceleration, codec_type);
-        if (!stream->codec_) {
-          LOG_ERROR("Create and initialize encoder for [{}] failed", stream_id);
-          return -1;
-        }
-        if (video_streams_init_first_time) {
-          if (!video_streams_.empty()) {
-            LOG_INFO("Use video encoder [{}]",
-                     stream->codec_->GetEncoderName());
-            video_streams_init_first_time = false;
-          }
-        }
-      }
+      auto config = std::make_shared<::rtc::RtpPacketizationConfig>(
+          stream.ssrc_, remote.mid(), pt, ::rtc::RtpPacketizer::VideoClockRate);
+      constexpr auto separator = ::rtc::NalUnit::Separator::StartSequence;
+      std::shared_ptr<::rtc::RtpPacketizer> packetizer;
+      if (hevc)
+        packetizer =
+            std::make_shared<::rtc::H265RtpPacketizer>(separator, config, 1150);
+      else
+        packetizer =
+            std::make_shared<::rtc::H264RtpPacketizer>(separator, config, 1150);
+      media_handler_->RegisterStream(
+          stream.ssrc_, std::make_shared<::rtc::RtcpSrReporter>(config));
+      packetizer->addToChain(media_handler_);
+      stream.track_->setMediaHandler(packetizer);
+      stream.video_codec_type_ = type;
+      stream.video_limits_ = limits;
+      stream.codec_ = std::move(encoder);
+      LOG_INFO("Web video [{}] negotiated {} (PT {}) using {}", remote.mid(),
+               accepted->format, pt, stream.codec_->GetEncoderName());
+      break;
     }
+    if (!stream.codec_)
+      LOG_WARN("No usable negotiated video encoder for Web track [{}]",
+               remote.mid());
   }
-
-  {
-    std::shared_lock audio_lock(audio_streams_mutex_);
-    for (auto& [stream_id, stream] : audio_streams_) {
-      if (!stream) {
-        LOG_ERROR("Failed to find audio stream [{}]", stream_id);
-        return -1;
-      }
-
-      if (!stream->codec_) {
-        stream->codec_ = std::make_shared<AudioEncoder>(48000, 1, 480);
-        if (!stream->codec_ || 0 != stream->codec_->Init(media_config_)) {
-          LOG_ERROR("Audio encoder [{}] init failed", stream_id);
-          return -1;
-        }
-        if (audio_streams_init_first_time) {
-          LOG_INFO("Use audio encoder [{}]", stream->codec_->GetEncoderName());
-          audio_streams_init_first_time = false;
-        }
-      }
-    }
-  }
-
-  return 0;
 }
 
 }  // namespace minirtc

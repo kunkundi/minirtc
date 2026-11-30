@@ -30,6 +30,7 @@
 #include "video_encoder_factory.h"
 #include "video_frame_cadence.h"
 #include "web/web_media_handler.h"
+#include "web_video_limits.h"
 
 namespace minirtc {
 
@@ -37,11 +38,13 @@ class ResolutionAdapter;
 
 class Stream {
  public:
-  Stream(std::shared_ptr<::rtc::Track> track,
-         std::shared_ptr<::rtc::RtcpSrReporter> sender);
+  Stream(std::shared_ptr<::rtc::Track> track, uint32_t ssrc);
 
   std::shared_ptr<::rtc::Track> track_;
   std::shared_ptr<MediaCodec> codec_;
+  VideoCodecType video_codec_type_ = VideoCodecType::H264;
+  WebVideoLimits video_limits_;
+  std::atomic_bool video_encode_pending_{false};
   std::mutex audio_encode_mutex_;
   std::mutex video_admission_mutex_;
   VideoFrameCadence video_frame_cadence_;
@@ -82,9 +85,6 @@ class DataChannelTransport
       bool desktop_realtime_rate_control);
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference);
-  std::shared_ptr<WebMediaHandler> MediaHandler() const {
-    return media_handler_;
-  }
   void ReportSelectedRoute();
   void ProcessBrowserFeedback(const std::string& message);
   bool IsControlChannelOpen();
@@ -116,8 +116,8 @@ class DataChannelTransport
   void AddDataStream(std::string stream_id,
                      std::shared_ptr<::rtc::DataChannel> stream);
 
-  int CreateCodecs(std::shared_ptr<SystemClock> clock,
-                   rtp::PAYLOAD_TYPE video_pt, bool hardware_acceleration);
+  void ConfigureVideoFromAnswer(const ::rtc::Description& answer,
+                                bool hardware_acceleration);
 
  public:
   void setState(State state) { state_ = state; }
@@ -131,9 +131,6 @@ class DataChannelTransport
  private:
   void ReportSelectedRoute(const ::rtc::Candidate& local,
                            const ::rtc::Candidate& remote);
-  int CreateStreamCodecs(std::shared_ptr<SystemClock> clock,
-                         bool hardware_acceleration,
-                         VideoCodecType codec_type);
 
  private:
   std::unordered_map<std::string, std::shared_ptr<Stream>> video_streams_;
@@ -147,7 +144,6 @@ class DataChannelTransport
 
   MediaCodecConfig media_config_;
   MiniRtcVideoQuality video_quality_ = MiniRtcVideoQuality::MiniRtcVideoQualityHigh;
-  VideoCodecType video_codec_type_ = VideoCodecType::H264;
   std::atomic<int> video_frame_rate_limit_{30};
   std::mutex video_settings_mutex_;
 
@@ -161,8 +157,6 @@ class DataChannelTransport
   std::atomic<bool> b_force_i_frame_;
   std::mutex force_i_frame_streams_mutex_;
   std::unordered_set<std::string> force_i_frame_streams_;
-  bool video_codec_inited_;
-  bool audio_codec_inited_;
   bool hardware_acceleration_;
 
   uint32_t rtpStartTimestamp = 0;

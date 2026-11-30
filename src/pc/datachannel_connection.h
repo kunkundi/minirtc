@@ -57,7 +57,7 @@ class DataChannelConnection : public ConnectionInterface {
   std::shared_ptr<Stream> AddVideo(
       const std::shared_ptr<::rtc::PeerConnection> peer_connection,
       const uint32_t ssrc, const std::string cname, const std::string msid,
-      const std::shared_ptr<WebMediaHandler>& media_handler,
+      bool offer_hevc,
       const std::function<void(void)> onOpen);
 
   std::shared_ptr<Stream> AddAudio(
@@ -93,10 +93,6 @@ class DataChannelConnection : public ConnectionInterface {
   ::rtc::Configuration peer_connection_config_;
   std::vector<IceWorkMsg> pending_ice_candidates_;
   std::string active_transmission_id_;
-
-  std::vector<int> video_payload_types_ = {rtp::PAYLOAD_TYPE::H264,
-                                           rtp::PAYLOAD_TYPE::AV1};
-  std::vector<int> audio_payload_types_ = {rtp::PAYLOAD_TYPE::OPUS};
 
   bool offer_peer_ = false;
   std::string user_id_ = "";

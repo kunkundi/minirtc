@@ -4,6 +4,7 @@
 #include <chrono>
 
 #include "log.h"
+#include "rtp_defines.h"
 
 namespace minirtc {
 namespace {
@@ -60,16 +61,28 @@ bool IsKeyFrame(const ::rtc::Message& packet) {
     offset += 4 + Read16(p + offset + 2) * 4;
   }
   if (offset >= packet.size()) return false;
-  const int type = p[offset] & 31;
-  if (type == 5) return true;
-  if (type == 28 && offset + 1 < packet.size())
-    return (p[offset + 1] & 0x9f) == 0x85;  // IDR FU-A start.
-  if (type == 24) {
-    for (++offset; offset + 2 < packet.size();) {
+  const bool hevc = (p[1] & 0x7f) == rtp::H265;
+  const size_t header_size = hevc ? 2 : 1;
+  const auto nal_type = [hevc](uint8_t first) {
+    return hevc ? (first >> 1) & 0x3f : first & 0x1f;
+  };
+  const auto is_random_access = [hevc](int type) {
+    return hevc ? type >= 16 && type <= 21 : type == 5;
+  };
+  if (packet.size() - offset < header_size) return false;
+  const int type = nal_type(p[offset]);
+  if (is_random_access(type)) return true;
+  offset += header_size;
+  if (type == (hevc ? 49 : 28) && offset < packet.size()) {
+    const uint8_t fu = p[offset];
+    return (fu & 0x80) && is_random_access(fu & (hevc ? 0x3f : 0x1f));
+  }
+  if (type == (hevc ? 48 : 24)) {
+    while (offset + 2 <= packet.size()) {
       const size_t size = Read16(p + offset);
       offset += 2;
-      if (!size || size > packet.size() - offset) break;
-      if ((p[offset] & 31) == 5) return true;
+      if (size < header_size || size > packet.size() - offset) break;
+      if (is_random_access(nal_type(p[offset]))) return true;
       offset += size;
     }
   }
