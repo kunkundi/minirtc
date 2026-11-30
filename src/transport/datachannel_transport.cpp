@@ -750,16 +750,27 @@ void DataChannelTransport::ConfigureVideoFromAnswer(
                         return std::tolower(a) == std::tolower(b);
                       }))
         continue;
-      const bool hevc = pt == rtp::H265;
-      const auto type = hevc ? VideoCodecType::H265 : VideoCodecType::H264;
-      WebVideoLimits limits;
-      if (hevc) {
-        const auto negotiated = WebVideoLimits::FromHevcAnswer(accepted->fmtps);
-        if (!negotiated) continue;
-        limits = *negotiated;
+      VideoCodecType type;
+      std::optional<WebVideoLimits> limits;
+      switch (pt) {
+        case rtp::AV1:
+          type = VideoCodecType::AV1;
+          limits = WebVideoLimits::FromAv1Answer(accepted->fmtps);
+          break;
+        case rtp::H265:
+          type = VideoCodecType::H265;
+          limits = WebVideoLimits::FromHevcAnswer(accepted->fmtps);
+          break;
+        case rtp::H264:
+          type = VideoCodecType::H264;
+          limits.emplace();
+          break;
+        default:
+          continue;
       }
+      if (!limits) continue;
       auto encoder_config = media_config_;
-      limits.ApplyTo(encoder_config);
+      limits->ApplyTo(encoder_config);
       auto encoder = VideoEncoderFactory::CreateInitializedVideoEncoder(
           clock_, encoder_config, hardware_acceleration_, type);
       if (!encoder) continue;
@@ -768,7 +779,10 @@ void DataChannelTransport::ConfigureVideoFromAnswer(
           stream.ssrc_, remote.mid(), pt, ::rtc::RtpPacketizer::VideoClockRate);
       constexpr auto separator = ::rtc::NalUnit::Separator::StartSequence;
       std::shared_ptr<::rtc::RtpPacketizer> packetizer;
-      if (hevc)
+      if (type == VideoCodecType::AV1)
+        packetizer = std::make_shared<::rtc::AV1RtpPacketizer>(
+            ::rtc::AV1RtpPacketizer::Packetization::TemporalUnit, config, 1150);
+      else if (type == VideoCodecType::H265)
         packetizer =
             std::make_shared<::rtc::H265RtpPacketizer>(separator, config, 1150);
       else
@@ -779,7 +793,7 @@ void DataChannelTransport::ConfigureVideoFromAnswer(
       packetizer->addToChain(media_handler_);
       stream.track_->setMediaHandler(packetizer);
       stream.video_codec_type_ = type;
-      stream.video_limits_ = limits;
+      stream.video_limits_ = *limits;
       stream.codec_ = std::move(encoder);
       LOG_INFO("Web video [{}] negotiated {} (PT {}) using {}", remote.mid(),
                accepted->format, pt, stream.codec_->GetEncoderName());

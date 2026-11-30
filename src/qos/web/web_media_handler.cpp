@@ -61,7 +61,12 @@ bool IsKeyFrame(const ::rtc::Message& packet) {
     offset += 4 + Read16(p + offset + 2) * 4;
   }
   if (offset >= packet.size()) return false;
-  const bool hevc = (p[1] & 0x7f) == rtp::H265;
+  const auto pt = p[1] & 0x7f;
+  if (pt == rtp::AV1) {
+    // The first RTP packet of a new coded video sequence has N=1 and Z=0.
+    return packet.size() - offset > 1 && (p[offset] & 0x88) == 0x08;
+  }
+  const bool hevc = pt == rtp::H265;
   const size_t header_size = hevc ? 2 : 1;
   const auto nal_type = [hevc](uint8_t first) {
     return hevc ? (first >> 1) & 0x3f : first & 0x1f;

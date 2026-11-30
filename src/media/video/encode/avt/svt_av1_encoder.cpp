@@ -1,5 +1,6 @@
 #include "svt_av1_encoder.h"
 
+#include <algorithm>
 #include <limits>
 #include <new>
 
@@ -60,6 +61,7 @@ int SvtAv1Encoder::Init(const MediaCodecConfig& config) {
   target_bitrate_ =
       ClampEncoderTargetBitrate(config.average_bitrate, max_bitrate_);
   max_fps_ = config.max_frame_rate;
+  level_ = config.av1_level;
   key_frame_interval_ = config.key_frame_interval;
   max_payload_size_ = config.max_payload_size;
   video_content_type_ = config.video_content_type;
@@ -121,7 +123,14 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   config.screen_content_mode =
       video_content_type_ == MiniRtcVideoContentType::ScreenContent ? 1 : 0;
   // config.intra_refresh_type = SVT_AV1_KF_REFRESH;
-  config.level = max_fps_ > 60 ? 0 : 52;
+  if (level_.number) {
+    config.level = level_.number;
+    const auto pixels = int64_t(frame_width_) * frame_height_;
+    config.frame_rate_numerator = std::clamp<int64_t>(
+        level_.max_display_rate / pixels, 1, max_fps_);
+  } else {
+    config.level = max_fps_ > 60 ? 0 : 52;
+  }
   // config.qp = 63;
   // config.sframe_dist = key_frame_interval_;
 

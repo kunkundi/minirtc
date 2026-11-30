@@ -53,6 +53,7 @@ class SvtAv1Encoder : public MediaCodec {
   int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   int max_payload_size_ = 1150;
   int max_fps_ = 60;
+  Av1EncoderLevel level_;
   MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentType::ScreenContent;
   MiniRtcVideoDegradationPreference video_degradation_preference_ =
       MiniRtcVideoDegradationPreference::MaintainFrameRate;

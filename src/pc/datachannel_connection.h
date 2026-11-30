@@ -57,7 +57,7 @@ class DataChannelConnection : public ConnectionInterface {
   std::shared_ptr<Stream> AddVideo(
       const std::shared_ptr<::rtc::PeerConnection> peer_connection,
       const uint32_t ssrc, const std::string cname, const std::string msid,
-      bool offer_hevc,
+      MiniRtcVideoCodec preferred_codec,
       const std::function<void(void)> onOpen);
 
   std::shared_ptr<Stream> AddAudio(

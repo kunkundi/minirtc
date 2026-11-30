@@ -59,6 +59,11 @@ inline const char* VideoCodecMime(VideoCodecType type) {
   return nullptr;
 }
 
+struct Av1EncoderLevel {
+  int number = 0;  // SVT uses 31 for level 3.1. Zero keeps the encoder default.
+  int max_display_rate = 0;
+};
+
 class MediaCodecConfig {
  public:
   MediaCodecConfig()
@@ -84,6 +89,7 @@ class MediaCodecConfig {
 
   bool desktop_realtime_rate_control = true;
   bool audio_fec_enabled = false;
+  Av1EncoderLevel av1_level;
   int init_width;
   int init_height;
   int init_bitrate;

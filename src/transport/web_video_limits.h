@@ -17,6 +17,8 @@
 namespace minirtc {
 
 struct WebVideoLimits {
+  static std::optional<WebVideoLimits> FromAv1Answer(
+      const std::vector<std::string>& fmtps);
   static std::optional<WebVideoLimits> FromHevcAnswer(
       const std::vector<std::string>& fmtps);
 
@@ -29,6 +31,8 @@ struct WebVideoLimits {
   int max_pixels = std::numeric_limits<int>::max();
   int pixels_per_second = std::numeric_limits<int>::max();
   int max_bitrate = std::numeric_limits<int>::max();
+  VideoResolutionLimits dimensions{};
+  int av1_level = 0;
 };
 
 }  // namespace minirtc

@@ -541,17 +541,18 @@ DataChannelConnection::CreateDataChannelConnection(
       });
 
   if (offer_peer_) {
-    const bool offer_hevc =
-        !media_stream_ids_.video.empty() &&
-        info_.video_codec == MiniRtcVideoCodec::H265 &&
-        info_.hardware_acceleration &&
-        VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
-            VideoCodecType::H265);
+    auto preferred_codec = info_.video_codec;
+    if (preferred_codec == MiniRtcVideoCodec::H265 &&
+        (!info_.hardware_acceleration || media_stream_ids_.video.empty() ||
+         !VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
+             VideoCodecType::H265))) {
+      preferred_codec = MiniRtcVideoCodec::H264;
+    }
     for (auto& video_stream_id : media_stream_ids_.video) {
       dc_transport->AddVideoStream(
           video_stream_id,
           AddVideo(peer_connection, GenerateUniqueSsrc(), video_stream_id,
-                   video_stream_id, offer_hevc, [video_stream_id]() {
+                   video_stream_id, preferred_codec, [video_stream_id]() {
                      LOG_INFO("Video stream {} opened", video_stream_id);
                    }));
     }
@@ -651,10 +652,12 @@ DataChannelConnection::CreateDataChannelConnection(
 std::shared_ptr<Stream> DataChannelConnection::AddVideo(
     const std::shared_ptr<::rtc::PeerConnection> peer_connection,
     const uint32_t ssrc, const std::string cname, const std::string msid,
-    bool offer_hevc,
+    MiniRtcVideoCodec preferred_codec,
     const std::function<void(void)> onOpen) {
   auto video = ::rtc::Description::Video(cname);
-  if (offer_hevc)
+  if (preferred_codec == MiniRtcVideoCodec::AV1)
+    video.addAV1Codec(rtp::AV1, "profile=0;level-idx=14;tier=0");
+  else if (preferred_codec == MiniRtcVideoCodec::H265)
     video.addH265Codec(rtp::H265,
                        "profile-id=1;tier-flag=0;level-id=153;tx-mode=SRST");
   video.addH264Codec(rtp::H264);
