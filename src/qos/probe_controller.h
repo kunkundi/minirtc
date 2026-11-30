@@ -157,6 +157,8 @@ class ProbeController {
   DataRate estimated_bitrate_ = DataRate::Zero();
   DataRate start_bitrate_ = DataRate::Zero();
   DataRate max_bitrate_ = DataRate::PlusInfinity();
+  DataRate rate_before_allocation_limit_ = DataRate::Zero();
+  bool probe_after_allocation_increase_ = false;
   DataRate max_total_allocated_bitrate_ = DataRate::Zero();
   Timestamp last_bwe_drop_probing_time_ = Timestamp::Zero();
   std::optional<Timestamp> alr_start_time_;

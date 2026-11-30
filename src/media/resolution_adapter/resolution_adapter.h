@@ -34,6 +34,8 @@ class ResolutionAdapter {
   int GetStartupResolution(int source_width, int source_height,
                            int* target_width, int* target_height) const;
 
+  static std::pair<int, int> MinimumResolution(int source_width, int source_height);
+
   int ResolutionDowngrade(const MiniRtcVideoFrame* video_frame, int target_width,
                           int target_height, MiniRtcVideoFrame* scaled_frame);
 

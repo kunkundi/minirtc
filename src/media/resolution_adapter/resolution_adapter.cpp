@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <tuple>
 
 #include "libyuv.h"
 #include "log.h"
@@ -254,6 +255,11 @@ std::vector<ResolutionBitrateLimits> ResolutionAdapter::GetBitrateLimits()
   return limits;
 }
 
+std::pair<int, int> ResolutionAdapter::MinimumResolution(int width, int height) {
+  const auto [w, h] = kResolutionSteps[0];
+  return FitVideoResolution(width, height, 0, 0, {}, w * h);
+}
+
 int ResolutionAdapter::GetStartupResolution(int source_width, int source_height,
                                             int* target_width,
                                             int* target_height) const {
@@ -280,8 +286,8 @@ int ResolutionAdapter::GetStartupResolution(int source_width, int source_height,
 int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
                                      int current_height, int* target_width,
                                      int* target_height) {
-  if (!target_width || !target_height || current_width <= 0 ||
-      current_height <= 0 || target_bitrate <= 0) {
+  if (!target_width || !target_height || current_width < 2 ||
+      current_height < 2 || target_bitrate <= 0) {
     return -1;
   }
 
@@ -308,6 +314,11 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
       std::max(static_cast<float>(min_pixels),
                std::min(estimated_pixels_f, static_cast<float>(max_pixels)))));
 
+  if (estimated_pixels == min_pixels) {
+    std::tie(*target_width, *target_height) =
+        MinimumResolution(current_width, current_height);
+    return 0;
+  }
   if (!BuildStrictAspectResolution(current_width, current_height,
                                    estimated_pixels, min_pixels, max_pixels,
                                    target_width, target_height)) {

@@ -75,7 +75,8 @@ class VideoChannelSend : public MediaChannel {
 
   uint32_t GetRtxSsrc() override { return rtx_ssrc_; }
 
-  int SendVideo(const EncodedFrame& encoded_frame) override;
+  int SendVideo(const EncodedFrame& encoded_frame,
+                uint32_t* timestamp = nullptr) override;
 
   void OnReceiverReport(const ReceiverReport& receiver_report) override {
     std::vector<RtcpReportBlock> reports = receiver_report.GetReportBlocks();

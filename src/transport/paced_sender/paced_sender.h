@@ -188,7 +188,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
 
   // Adds the packet to the queue and calls
   // PacingController::PacedSender::SendPacket() when it's time to send.
-  void EnqueuePackets(
+  bool EnqueuePackets(
       std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> packets);
   void EnqueuePacket(std::unique_ptr<webrtc::RtpPacketToSend> packet);
   // Remove any pending packets matching this SSRC from the packet queue.
@@ -259,7 +259,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
   void OnStatsUpdated(const Stats& stats);
 
  private:
-  void RunOrPost(AnyInvocable<void()> task);
+  bool RunOrPost(AnyInvocable<void()> task);
   void EnqueuePacketsOnQueue(
       std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> packets);
   void EnqueuePacketOnQueue(

@@ -94,17 +94,15 @@ void PacedSender::SetRtxBudget(int64_t bps, uint64_t version) {
   });
 }
 
-void PacedSender::RunOrPost(AnyInvocable<void()> task) {
-  if (is_shutdown_.load()) {
-    return;
-  }
+bool PacedSender::RunOrPost(AnyInvocable<void()> task) {
+  if (is_shutdown_.load()) return false;
   if (task_queue_pacer_->IsCurrent()) {
     task();
-    return;
+    return true;
   }
-  if (!task_queue_pacer_->PostTask(std::move(task))) {
-    LOG_WARN("PacedSender task rejected: pacer task queue is stopped");
-  }
+  if (task_queue_pacer_->PostTask(std::move(task))) return true;
+  LOG_WARN("PacedSender task rejected: pacer task queue is stopped");
+  return false;
 }
 
 void PacedSender::SetOnSentPacketFunc(
@@ -490,9 +488,10 @@ void PacedSender::SetPacingRates(webrtc::DataRate pacing_rate,
   });
 }
 
-void PacedSender::EnqueuePackets(
+bool PacedSender::EnqueuePackets(
     std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> packets) {
-  RunOrPost([this, packets = std::move(packets)]() mutable {
+  if (packets.empty()) return false;
+  return RunOrPost([this, packets = std::move(packets)]() mutable {
     EnqueuePacketsOnQueue(std::move(packets));
   });
 }
@@ -807,14 +806,12 @@ int PacedSender::EnqueueRtpPackets(
     to_send_rtp_packets.push_back(std::move(rtp_packet_to_send));
   }
 
-  EnqueuePackets(std::move(to_send_rtp_packets));
-  return 0;
+  return EnqueuePackets(std::move(to_send_rtp_packets)) ? 0 : -1;
 }
 
 int PacedSender::EnqueueRtpPackets(
     std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> &rtp_packets) {
-  EnqueuePackets(std::move(rtp_packets));
-  return 0;
+  return EnqueuePackets(std::move(rtp_packets)) ? 0 : -1;
 }
 
 int PacedSender::EnqueueRtpPacket(

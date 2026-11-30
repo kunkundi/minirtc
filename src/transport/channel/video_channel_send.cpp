@@ -389,34 +389,33 @@ void VideoChannelSend::Destroy() {
   }
 }
 
-int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame) {
-  if (rtp_packetizer_ && paced_sender_) {
-    const bool is_key_frame =
-        encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey;
-    rtp_packetizer_->SetIsKeyFrame(is_key_frame);
-    const uint32_t rtp_timestamp =
-        rtp_timestamp_generator_.TimestampForCaptureTimeUs(
-            encoded_frame.CapturedTimestamp());
-    std::vector<std::unique_ptr<RtpPacket>> rtp_packets =
-        rtp_packetizer_->Build((uint8_t*)encoded_frame.Buffer(),
-                               (uint32_t)encoded_frame.Size(), rtp_timestamp,
-                               true);
-    for (size_t index = 0; index < rtp_packets.size(); ++index) {
-      auto* packet_to_send =
-          static_cast<webrtc::RtpPacketToSend*>(rtp_packets[index].get());
-      packet_to_send->set_is_key_frame(is_key_frame);
-      packet_to_send->set_first_packet_of_frame(index == 0);
-    }
-
-#ifdef SAVE_RTP_SENT_STREAM
-    fwrite((unsigned char*)encoded_frame.Buffer(), 1, encoded_frame.Size(),
-           file_rtp_sent_);
-#endif
-    paced_sender_->EnqueueRtpPackets(
-        rtp_packets, encoded_frame.CapturedTimestamp(), channel_name_);
+int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
+                                uint32_t* timestamp) {
+  if (!rtp_packetizer_ || !paced_sender_) return -1;
+  const bool is_key_frame =
+      encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey;
+  rtp_packetizer_->SetIsKeyFrame(is_key_frame);
+  const uint32_t rtp_timestamp =
+      rtp_timestamp_generator_.TimestampForCaptureTimeUs(
+          encoded_frame.CapturedTimestamp());
+  std::vector<std::unique_ptr<RtpPacket>> rtp_packets =
+      rtp_packetizer_->Build((uint8_t*)encoded_frame.Buffer(),
+                             (uint32_t)encoded_frame.Size(), rtp_timestamp,
+                             true);
+  for (size_t index = 0; index < rtp_packets.size(); ++index) {
+    auto* packet_to_send =
+        static_cast<webrtc::RtpPacketToSend*>(rtp_packets[index].get());
+    packet_to_send->set_is_key_frame(is_key_frame);
+    packet_to_send->set_first_packet_of_frame(index == 0);
   }
 
-  return 0;
+#ifdef SAVE_RTP_SENT_STREAM
+  fwrite((unsigned char*)encoded_frame.Buffer(), 1, encoded_frame.Size(),
+         file_rtp_sent_);
+#endif
+  if (timestamp) *timestamp = rtp_timestamp;
+  return paced_sender_->EnqueueRtpPackets(
+      rtp_packets, encoded_frame.CapturedTimestamp(), channel_name_);
 }
 
 int32_t VideoChannelSend::ReSendPacket(uint16_t packet_id) {

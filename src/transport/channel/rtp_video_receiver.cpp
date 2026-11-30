@@ -1126,9 +1126,13 @@ void RtpVideoReceiver::OnCompleteRecoveryFrame(uint32_t timestamp,
          !max_ms.compare_exchange_weak(
              previous_max, response_ms, std::memory_order_relaxed)) {
   }
-  LOG_DEBUG("Video recovery completed: channel={} outcome={} "
+  if (is_keyframe && response_ms >= 500) {
+    LOG_INFO("Delayed recovery keyframe: channel={} ssrc={} rtp_ts={} first_fir_age_ms={}",
+             log_context_, remote_ssrc_.load(), timestamp, response_ms);
+  }
+  LOG_DEBUG("Video recovery completed: channel={} ssrc={} rtp_ts={} outcome={} "
             "first_fir_age_ms={} last_fir_age_ms={}",
-            log_context_, is_keyframe ? "keyframe" : "repaired_without_keyframe",
+            log_context_, remote_ssrc_.load(), timestamp, is_keyframe ? "keyframe" : "repaired_without_keyframe",
             response_ms, now_ms - last_keyframe_request_ms_);
 }
 

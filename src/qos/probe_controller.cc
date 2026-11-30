@@ -400,7 +400,13 @@ void ProbeController::EnablePeriodicAlrProbing(bool enable) {
 }
 
 void ProbeController::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
-  max_total_allocated_bitrate_ = std::max(bitrate, DataRate::Zero());
+  bitrate = std::max(bitrate, DataRate::Zero());
+  if (bitrate == max_total_allocated_bitrate_) return;
+  const bool raising = max_total_allocated_bitrate_ > DataRate::Zero() &&
+                       (bitrate.IsZero() || bitrate > max_total_allocated_bitrate_);
+  if (!raising) rate_before_allocation_limit_ = estimated_bitrate_;
+  probe_after_allocation_increase_ = raising;
+  max_total_allocated_bitrate_ = bitrate;
 }
 
 void ProbeController::SetAlrStartTime(std::optional<Timestamp> alr_start_time) {
@@ -457,6 +463,8 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
 }
 
 void ProbeController::Reset(Timestamp at_time) {
+  rate_before_allocation_limit_ = DataRate::Zero();
+  probe_after_allocation_increase_ = false;
   min_valid_probe_id_ = next_probe_cluster_id_;
   current_probe_start_id_ = next_probe_cluster_id_;
   last_probe_result_id_ = -1;
@@ -529,6 +537,23 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time) {
   }
   if (estimated_bitrate_.IsZero() || state_ != State::kProbingComplete) {
     return {};
+  }
+  if (probe_after_allocation_increase_ &&
+      at_time - last_feedback_time_ <= TimeDelta::Seconds(1) &&
+      at_time - time_last_probing_initiated_ >= ProbeResultWaitTime()) {
+    probe_after_allocation_increase_ = false;
+    // Removing an application cap makes a previously usable rate worth
+    // measuring again. It is not an estimate: normal loss, RTT and relay
+    // backoff constraints still govern the probe and its adoption.
+    const DataRate target = std::min(rate_before_allocation_limit_,
+                                     start_bitrate_ * config_.first_exponential_probe_scale);
+    if (target > estimated_bitrate_ && !IsRecoveringProbeRisk() &&
+        bandwidth_limited_cause_ != BandwidthLimitedCause::kRttBasedBackOffHighRtt &&
+        bandwidth_limited_cause_ != BandwidthLimitedCause::kDelayBasedLimitedDelayIncreased &&
+        bandwidth_limited_cause_ != BandwidthLimitedCause::kLossLimitedBwe) {
+      auto probe = InitiateProbing(at_time, {target}, true);
+      if (!probe.empty()) return probe;
+    }
   }
   if (at_time < initial_retry_deadline_ &&
       initial_retry_count_ < relay_config_.initial_retry_limit &&

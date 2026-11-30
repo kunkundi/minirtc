@@ -274,6 +274,9 @@ class IceTransportController
     int64_t startup_keyframe_started_ms = 0;
     size_t regular_keyframe_size_budget_bytes = 0;
     size_t keyframe_size_budget_bytes = 0;
+    int64_t next_keyframe_retry_log_ms = 0;
+    int64_t keyframe_retry_after_ms = 0;
+    size_t recovery_keyframe_budget_bytes = 0;
     bool awaiting_budget_keyframe = false;
     int keyframe_budget_retry_count = 0;
     int64_t discarded_keyframe_capture_us = 0;
@@ -288,6 +291,7 @@ class IceTransportController
       int64_t expires_ms;
       double projected_bytes = 0;
     };
+    std::optional<KeyframeResolutionRecovery> last_sent_keyframe;
     std::optional<KeyframeResolutionRecovery> keyframe_resolution_recovery;
     uint64_t video_settings_generation = 0;
     bool initial_resolution_recovery = true;
@@ -418,6 +422,8 @@ class IceTransportController
     // still reports success, so this count is the only observable signal. The
     // decode task increments it; output delivery, which may run on a decoder
     // thread, clears it.
+    std::atomic<int64_t> max_decode_gap_us{0};
+    std::atomic<int64_t> last_decode_us{0};
     std::atomic<bool> first_decoded_frame_seen{false};
     std::atomic<int> decode_inputs_without_output{0};
     int64_t last_decode_stall_request_ms = 0;
