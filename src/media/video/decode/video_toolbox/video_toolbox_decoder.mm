@@ -12,6 +12,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "av1_temporal_unit.h"
+#include "dav1d/dav1d_av1_decoder.h"
 #include "minirtc.h"
 #include "native_video_frame.h"
 #include "cv_pixel_buffer_frame.h"
@@ -53,6 +55,29 @@ std::vector<NaluUnit> ExtractNalUnits(const uint8_t* buffer, size_t size) {
   return nalus;
 }
 
+OSStatus CreateAv1Description(const Av1Sequence& sequence,
+                              CMVideoFormatDescriptionRef* description) {
+  const auto record = sequence.ConfigurationRecord();
+  CFDataRef data = CFDataCreate(nullptr, record.data(), record.size());
+  if (!data) return kVTAllocationFailedErr;
+  const void* atom_key = CFSTR("av1C");
+  const void* atom_value = data;
+  CFDictionaryRef atoms = CFDictionaryCreate(nullptr, &atom_key, &atom_value, 1,
+      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  CFRelease(data);
+  if (!atoms) return kVTAllocationFailedErr;
+  const void* key = kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms;
+  const void* value = atoms;
+  CFDictionaryRef extensions = CFDictionaryCreate(nullptr, &key, &value, 1,
+      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  CFRelease(atoms);
+  if (!extensions) return kVTAllocationFailedErr;
+  OSStatus status = CMVideoFormatDescriptionCreate(nullptr, kCMVideoCodecType_AV1,
+      sequence.width, sequence.height, extensions, description);
+  CFRelease(extensions);
+  return status;
+}
+
 }  // namespace
 
 class VideoToolboxDecoder::Impl {
@@ -67,7 +92,12 @@ class VideoToolboxDecoder::Impl {
   std::string GetDecoderName() const;
 
  private:
+  void CloseSession();
   bool CreateSession();
+  bool PrepareNalus(const uint8_t* data, size_t size,
+                    std::vector<uint8_t>& sample_data, bool& is_keyframe);
+  int UseSoftware(std::unique_ptr<ReceivedFrame> frame,
+                  std::function<void(const DecodedFrame*)> callback, bool key);
   static void DecodeCallback(void* decompression_output_ref_con, void* source_frame_ref_con,
                              OSStatus status, VTDecodeInfoFlags info_flags,
                              CVImageBufferRef image_buffer, CMTime pts, CMTime duration);
@@ -76,6 +106,10 @@ class VideoToolboxDecoder::Impl {
   std::shared_ptr<SystemClock> clock_;
   const bool native_video_output_;
   const bool hevc_;
+  const bool av1_;
+  Av1Sequence av1_sequence_;
+  std::shared_ptr<Dav1dAv1Decoder> fallback_;
+  std::atomic<bool> decode_failed_{false};
   std::atomic<uint64_t> submitted_frame_count_{0};
   std::atomic<uint64_t> decoded_frame_count_{0};
   std::atomic<bool> session_needs_recovery_{false};
@@ -105,18 +139,12 @@ VideoToolboxDecoder::Impl::Impl(std::shared_ptr<SystemClock> clock,
     : clock_(std::move(clock)),
       native_video_output_(native_video_output),
       hevc_(codec == VideoCodecType::H265),
+      av1_(codec == VideoCodecType::AV1),
       decompression_session_(nullptr),
       format_desc_(nullptr) {}
 
 VideoToolboxDecoder::Impl::~Impl() {
-  if (decompression_session_) {
-    VTDecompressionSessionWaitForAsynchronousFrames(decompression_session_);
-    VTDecompressionSessionInvalidate(decompression_session_);
-    CFRelease(decompression_session_);
-  }
-  if (format_desc_) {
-    CFRelease(format_desc_);
-  }
+  CloseSession();
 
 #ifdef SAVE_DECODED_NV12_STREAM
   if (file_nv12_) {
@@ -155,7 +183,7 @@ int VideoToolboxDecoder::Impl::Init() {
 #endif
 
 #ifdef SAVE_RECEIVED_H264_STREAM
-  if (!hevc_) {
+  if (!hevc_ && !av1_) {
     h264_file_name_ =
         log_dir + "received_h264_stream_" + std::to_string(reinterpret_cast<uintptr_t>(this)) + ".h264";
     file_h264_ = fopen(h264_file_name_.c_str(), "w+b");
@@ -186,62 +214,44 @@ int VideoToolboxDecoder::Impl::Decode(
 
   if (!data || !size) return -1;
   bool is_keyframe = false;
-  bool has_picture = false;
-  std::vector<uint8_t> sample_data;
-  sample_data.reserve(size);
-  for (const auto& nalu : ExtractNalUnits(data, size)) {
-    if (nalu.size > UINT32_MAX ||
-        (hevc_ && (nalu.size < 2 || (nalu.data[0] & 0x80) || !(nalu.data[1] & 7)))) {
-      return -1;
-    }
-    const unsigned type = hevc_ ? (nalu.data[0] >> 1) & 0x3f : nalu.data[0] & 0x1f;
-    std::vector<uint8_t>* parameter_set = nullptr;
-    if (hevc_ && type == 32) {
-      parameter_set = &last_vps_;
-    } else if (type == (hevc_ ? 33 : 7)) {
-      parameter_set = &last_sps_;
-    } else if (type == (hevc_ ? 34 : 8)) {
-      parameter_set = &last_pps_;
-    }
-    if (parameter_set) {
-      if (!std::equal(nalu.data, nalu.data + nalu.size,
-                      parameter_set->begin(), parameter_set->end())) {
-        parameter_set->assign(nalu.data, nalu.data + nalu.size);
-        session_needs_recovery_.store(true);
-      }
-      continue;
-    }
-
-    // HEVC random access pictures include BLA, IDR and CRA.
-    is_keyframe |= hevc_ ? (type >= 16 && type <= 21) : type == 5;
-    has_picture |= hevc_ ? type <= 31 : (type >= 1 && type <= 5);
-    const uint32_t length = htonl(static_cast<uint32_t>(nalu.size));
-    const auto* field = reinterpret_cast<const uint8_t*>(&length);
-    sample_data.insert(sample_data.end(), field, field + sizeof(length));
-    sample_data.insert(sample_data.end(), nalu.data, nalu.data + nalu.size);
+  std::vector<uint8_t> nal_sample;
+  if (av1_) {
+    if (auto fallback = std::atomic_load(&fallback_))
+      return fallback->Decode(std::move(received_frame), std::move(on_receive_decoded_frame));
+    Av1TemporalUnit unit;
+    if (!ReadAv1TemporalUnit(data, size, av1_sequence_, unit)) return -1;
+    if (unit.sequence_changed) session_needs_recovery_.store(true);
+    if (!unit.has_picture) return 0;
+    is_keyframe = unit.key_frame;
+    if (decode_failed_.load())
+      return UseSoftware(std::move(received_frame), std::move(on_receive_decoded_frame), is_keyframe);
+  } else {
+    if (!PrepareNalus(data, size, nal_sample, is_keyframe)) return -1;
+    data = nal_sample.data();
+    size = nal_sample.size();
   }
-  if (!has_picture) return -1;
 
   if (!decompression_session_ || session_needs_recovery_.load()) {
     // A replacement session cannot use pictures referenced by the old one.
-    if (!is_keyframe || (hevc_ && last_vps_.empty()) ||
-        last_sps_.empty() || last_pps_.empty()) {
+    const bool configured = av1_ ? !av1_sequence_.obu.empty()
+        : (!hevc_ || !last_vps_.empty()) && !last_sps_.empty() && !last_pps_.empty();
+    if (!is_keyframe || !configured) return -1;
+    LOG_INFO("Creating/recovering {} decompression session at keyframe", GetDecoderName());
+    if (!CreateSession()) {
+      if (av1_) return UseSoftware(std::move(received_frame), std::move(on_receive_decoded_frame), true);
       return -1;
     }
-    LOG_INFO("Creating/recovering {} decompression session at keyframe", GetDecoderName());
-    if (!CreateSession()) return -1;
   }
 
   CMBlockBufferRef block_buffer = nullptr;
   OSStatus status = CMBlockBufferCreateWithMemoryBlock(
-      kCFAllocatorDefault, nullptr, sample_data.size(), kCFAllocatorDefault,
-      nullptr, 0, sample_data.size(), 0, &block_buffer);
+      kCFAllocatorDefault, nullptr, size, kCFAllocatorDefault,
+      nullptr, 0, size, 0, &block_buffer);
   if (status != kCMBlockBufferNoErr) {
     LOG_ERROR("Failed to create block buffer, status: {}", status);
     return -1;
   }
-  status = CMBlockBufferReplaceDataBytes(sample_data.data(), block_buffer, 0,
-                                         sample_data.size());
+  status = CMBlockBufferReplaceDataBytes(data, block_buffer, 0, size);
   if (status != kCMBlockBufferNoErr) {
     LOG_ERROR("Failed to copy sample data into block buffer, status: {}", status);
     CFRelease(block_buffer);
@@ -256,7 +266,7 @@ int VideoToolboxDecoder::Impl::Decode(
   // A compressed video access unit is one sample. Supplying zero sample-size
   // entries creates a formally valid CMSampleBuffer whose sample size can be
   // reported as zero, which VideoToolbox accepts without producing output.
-  const size_t sample_size = sample_data.size();
+  const size_t sample_size = size;
   status = CMSampleBufferCreateReady(nullptr, block_buffer, format_desc_, 1, 1,
                                      &timing, 1, &sample_size, &sample_buffer);
   CFRelease(block_buffer);
@@ -295,6 +305,7 @@ int VideoToolboxDecoder::Impl::Decode(
   CFRelease(sample_buffer);
   if (status != noErr) {
     session_needs_recovery_.store(true);
+    if (av1_) decode_failed_.store(true);
     LOG_ERROR("VTDecompressionSessionDecodeFrame failed, status: {}", status);
   } else {
     const uint64_t frame_count = ++submitted_frame_count_;
@@ -306,11 +317,61 @@ int VideoToolboxDecoder::Impl::Decode(
   return (status == noErr) ? 0 : -1;
 }
 
+bool VideoToolboxDecoder::Impl::PrepareNalus(const uint8_t* data, size_t size,
+    std::vector<uint8_t>& sample_data, bool& is_keyframe) {
+  bool has_picture = false;
+  sample_data.reserve(size);
+  for (const auto& nalu : ExtractNalUnits(data, size)) {
+    if (nalu.size > UINT32_MAX ||
+        (hevc_ && (nalu.size < 2 || (nalu.data[0] & 0x80) || !(nalu.data[1] & 7)))) {
+      return false;
+    }
+    const unsigned type = hevc_ ? (nalu.data[0] >> 1) & 0x3f : nalu.data[0] & 0x1f;
+    std::vector<uint8_t>* parameter_set = nullptr;
+    if (hevc_ && type == 32) {
+      parameter_set = &last_vps_;
+    } else if (type == (hevc_ ? 33 : 7)) {
+      parameter_set = &last_sps_;
+    } else if (type == (hevc_ ? 34 : 8)) {
+      parameter_set = &last_pps_;
+    }
+    if (parameter_set) {
+      if (!std::equal(nalu.data, nalu.data + nalu.size,
+                      parameter_set->begin(), parameter_set->end())) {
+        parameter_set->assign(nalu.data, nalu.data + nalu.size);
+        session_needs_recovery_.store(true);
+      }
+      continue;
+    }
+
+    // HEVC random access pictures include BLA, IDR and CRA.
+    is_keyframe |= hevc_ ? (type >= 16 && type <= 21) : type == 5;
+    has_picture |= hevc_ ? type <= 31 : (type >= 1 && type <= 5);
+    const uint32_t length = htonl(static_cast<uint32_t>(nalu.size));
+    const auto* field = reinterpret_cast<const uint8_t*>(&length);
+    sample_data.insert(sample_data.end(), field, field + sizeof(length));
+    sample_data.insert(sample_data.end(), nalu.data, nalu.data + nalu.size);
+  }
+  return has_picture;
+}
+
+int VideoToolboxDecoder::Impl::UseSoftware(std::unique_ptr<ReceivedFrame> frame,
+    std::function<void(const DecodedFrame*)> callback, bool key) {
+  CloseSession();
+  auto decoder = std::make_shared<Dav1dAv1Decoder>(clock_, native_video_output_);
+  if (decoder->Init() != 0) return -1;
+  std::atomic_store(&fallback_, decoder);
+  LOG_WARN("VideoToolbox AV1 decode failed; switching to dav1d");
+  return key ? decoder->Decode(std::move(frame), std::move(callback)) : -1;
+}
+
 std::string VideoToolboxDecoder::Impl::GetDecoderName() const {
+  if (auto decoder = std::atomic_load(&fallback_)) return decoder->GetDecoderName();
+  if (av1_) return "VideoToolbox (AV1)";
   return hevc_ ? "VideoToolbox (H.265)" : "VideoToolbox (H.264)";
 }
 
-bool VideoToolboxDecoder::Impl::CreateSession() {
+void VideoToolboxDecoder::Impl::CloseSession() {
   if (decompression_session_) {
     VTDecompressionSessionWaitForAsynchronousFrames(decompression_session_);
     VTDecompressionSessionInvalidate(decompression_session_);
@@ -325,16 +386,25 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
     CFRelease(format_desc_);
     format_desc_ = nullptr;
   }
+}
+
+bool VideoToolboxDecoder::Impl::CreateSession() {
+  CloseSession();
   // WaitForAsynchronousFrames above can deliver errors from the old session.
   // Clear them only after it has drained; callbacks never recreate a session.
   session_needs_recovery_.store(false);
   const uint8_t* sets[] = {last_vps_.data(), last_sps_.data(), last_pps_.data()};
   const size_t sizes[] = {last_vps_.size(), last_sps_.size(), last_pps_.size()};
-  OSStatus status = hevc_
-      ? CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-            nullptr, 3, sets, sizes, 4, nullptr, &format_desc_)
-      : CMVideoFormatDescriptionCreateFromH264ParameterSets(
-            nullptr, 2, sets + 1, sizes + 1, 4, &format_desc_);
+  OSStatus status;
+  if (av1_) {
+    status = CreateAv1Description(av1_sequence_, &format_desc_);
+  } else if (hevc_) {
+    status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        nullptr, 3, sets, sizes, 4, nullptr, &format_desc_);
+  } else {
+    status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        nullptr, 2, sets + 1, sizes + 1, 4, &format_desc_);
+  }
   if (status != noErr) {
     LOG_ERROR("Failed to create {} format description: {}", GetDecoderName(), status);
     return false;
@@ -351,13 +421,13 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   if (@available(iOS 17.0, *)) {
     CFDictionarySetValue(
         decoder_spec,
-        hevc_ ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+        (hevc_ || av1_) ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
               : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
         kCFBooleanTrue);
   }
 #elif !TARGET_OS_IOS
   CFDictionarySetValue(
-      decoder_spec, hevc_ ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+      decoder_spec, (hevc_ || av1_) ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
                           : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
       kCFBooleanTrue);
 #endif
@@ -415,6 +485,7 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
   }
 
   if (status != noErr) {
+    if (impl->av1_) impl->decode_failed_.store(true);
     impl->session_needs_recovery_.store(true);
     LOG_ERROR("Decode callback received error status: {}", status);
     return;

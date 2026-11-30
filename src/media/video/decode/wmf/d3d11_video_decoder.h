@@ -11,7 +11,7 @@
 
 namespace minirtc {
 
-// H.264/HEVC MFT with an IMFDXGIDeviceManager and optional native NV12 output.
+// H.264/HEVC/AV1 MFT with an IMFDXGIDeviceManager and optional native NV12 output.
 class D3D11VideoDecoder final : public MediaCodec {
  public:
   D3D11VideoDecoder(std::shared_ptr<SystemClock> clock,

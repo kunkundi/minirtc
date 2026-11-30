@@ -1,4 +1,6 @@
 #include "nvidia_video_decoder.h"
+
+#include "dav1d/dav1d_av1_decoder.h"
 #include "sdr_color.h"
 
 #include <atomic>
@@ -187,7 +189,7 @@ int NvidiaVideoDecoder::Init() {
 
   state_->decoder = std::make_unique<NvDecoder>(
       state_->cuda_context, native_video_output_,
-      codec_ == VideoCodecType::H265 ? cudaVideoCodec_HEVC : cudaVideoCodec_H264, true,
+      CudaDecoderCodec(codec_), true,
       false, nullptr, nullptr, 4096, 4096, 1000, false);
 
   if (!decoded_frame_ && !native_video_output_) {
@@ -248,26 +250,30 @@ int NvidiaVideoDecoder::Decode(
   } catch (const NVDECException& error) {
     LOG_WARN("NVDEC runtime failure, code={}: {}",
              static_cast<int>(error.getErrorCode()), error.what());
-    if (codec_ != VideoCodecType::H264) return -1;
-    auto software = std::make_unique<OpenH264Decoder>(clock_, native_video_output_);
+    if (codec_ == VideoCodecType::H265) return -1;
+    std::unique_ptr<MediaCodec> software;
+    if (codec_ == VideoCodecType::AV1)
+      software = std::make_unique<Dav1dAv1Decoder>(clock_, native_video_output_);
+    else
+      software = std::make_unique<OpenH264Decoder>(clock_, native_video_output_);
     if (software->Init() != 0) {
-      LOG_ERROR("OpenH264 runtime fallback initialization failed");
+      LOG_ERROR("{} initialization failed", software->GetDecoderName());
       return -1;
     }
     software_decoder_ = std::move(software);
     using_software_decoder_.store(true, std::memory_order_release);
     // Native frames already delivered to the renderer retain their own state.
     state_.reset();
-    LOG_WARN("Use video decoder [OpenH264 (H.264)] after NVDEC runtime failure; "
-             "requesting a new key frame");
+    LOG_WARN("Using {} after NVDEC runtime failure; requesting a key frame",
+             software_decoder_->GetDecoderName());
     // The transport requests a key frame on a negative Decode result. The
     // failed input may be a P frame: do not feed it into the fresh decoder.
     return -1;
   }
   for (size_t i = 0; i < num_frame_returned; ++i) {
     cudaVideoSurfaceFormat format = state_->decoder->GetOutputFormat();
-    if (codec_ == VideoCodecType::H265 && format != cudaVideoSurfaceFormat_NV12) {
-      LOG_ERROR("NVDEC H.265 stream does not use 8-bit NV12");
+    if (codec_ != VideoCodecType::H264 && format != cudaVideoSurfaceFormat_NV12) {
+      LOG_ERROR("NVDEC stream does not use 8-bit NV12");
       return -1;
     }
     if (format == cudaVideoSurfaceFormat_NV12) {

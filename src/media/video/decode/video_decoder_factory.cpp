@@ -76,10 +76,10 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
                                                  native_video_output);
   }
 #endif
-  if (codec_type == VideoCodecType::H265) {
-    if (!hardware_acceleration) return nullptr;
+  if ((codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) &&
+      hardware_acceleration) {
 #if MINIRTC_HAS_CUDA_DECODER
-    if (CheckIsCudaDecodeSupported(cudaVideoCodec_HEVC))
+    if (CheckIsCudaDecodeSupported(CudaDecoderCodec(codec_type)))
       return std::make_unique<NvidiaVideoDecoder>(clock, native_video_output,
                                                   codec_type);
 #endif
@@ -92,15 +92,9 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
       return std::make_unique<VideoToolboxDecoder>(clock, native_video_output,
                                                    codec_type);
 #endif
-    return nullptr;
   }
+  if (codec_type == VideoCodecType::H265) return nullptr;
   if (codec_type == VideoCodecType::AV1) {
-    if (hardware_acceleration) {
-      LOG_INFO(
-          "Hardware AV1 decoding is not supported; using the dav1d "
-          "decoder");
-    }
-    // Software decoders disable native output on unsupported platforms.
     return std::make_unique<Dav1dAv1Decoder>(clock, native_video_output);
   }
 
@@ -152,12 +146,10 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
     VideoCodecType codec_type, bool native_video_output) {
 #if defined(_WIN32) || defined(_WIN64)
   if (codec_type == VideoCodecType::H264 ||
-      codec_type == VideoCodecType::H265) {
+      codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
     if (hardware_acceleration) {
 #if MINIRTC_HAS_CUDA_DECODER
-      if (codec_type == VideoCodecType::H265
-              ? CheckIsCudaDecodeSupported(cudaVideoCodec_HEVC)
-              : CheckIsCudaDecodeSupported()) {
+      if (CheckIsCudaDecodeSupported(CudaDecoderCodec(codec_type))) {
         if (auto decoder = TryInitDecoder(std::make_unique<NvidiaVideoDecoder>(
                 clock, native_video_output, codec_type))) {
           return decoder;
@@ -170,13 +162,14 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
       }
     }
     if (codec_type == VideoCodecType::H265) return nullptr;
-    return TryInitDecoder(
-        std::make_unique<OpenH264Decoder>(clock, native_video_output));
+    return TryInitDecoder(CreateVideoDecoder(clock, false, codec_type, native_video_output));
   }
 #endif
   auto decoder = TryInitDecoder(CreateVideoDecoder(
       clock, hardware_acceleration, codec_type, native_video_output));
   if (decoder) return decoder;
+  if (hardware_acceleration && codec_type == VideoCodecType::AV1)
+    return TryInitDecoder(std::make_unique<Dav1dAv1Decoder>(clock, native_video_output));
 #if !defined(MINIRTC_IOS)
   if (hardware_acceleration && codec_type == VideoCodecType::H264) {
     return TryInitDecoder(
@@ -188,13 +181,22 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
 
 bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
     VideoCodecType codec_type) {
-  if (codec_type == VideoCodecType::H265) {
+  if (codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
 #if MINIRTC_HAS_CUDA_DECODER
-    if (CheckIsCudaDecodeSupported(cudaVideoCodec_HEVC)) return true;
+    if (CheckIsCudaDecodeSupported(CudaDecoderCodec(codec_type))) return true;
 #endif
 #if defined(_WIN32) || defined(_WIN64)
     return D3D11VideoDecoder::IsSupported(codec_type);
 #elif defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IOS)
+    if (codec_type == VideoCodecType::AV1) {
+#if TARGET_OS_SIMULATOR
+      return false;
+#else
+      if (__builtin_available(macOS 14.0, iOS 17.0, *))
+        return VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
+      return false;
+#endif
+    }
     return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
 #elif defined(__ANDROID__)
     return !FindAndroidCodecs(codec_type, false).empty();

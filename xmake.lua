@@ -11,7 +11,7 @@ option_end()
 option("MINIRTC_ENABLE_AOM")
     set_default(false)
     set_showmenu(true)
-    set_description("Build the optional libaom codec backends (AV1 uses SVT-AV1 and dav1d by default)")
+    set_description("Build the optional libaom codec backends (AV1 software fallback uses SVT-AV1 and dav1d)")
 option_end()
 
 option("CUDA_DIR")

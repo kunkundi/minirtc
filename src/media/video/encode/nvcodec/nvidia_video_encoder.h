@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "NvEncoderCuda.h"
+#include "av1_temporal_unit.h"
 #include "log.h"
 #include "media_codec.h"
 #include "nvcodec_common.h"
@@ -61,9 +62,7 @@ class NvidiaVideoEncoder : public MediaCodec {
 #endif
 
   int GetResolution(int* width, int* height) const override {
-#ifdef _WIN32
     if (auto fallback = std::atomic_load(&fallback_)) return fallback->GetResolution(width, height);
-#endif
     if (!encoder_ || seq_ == 0) {
       return -1;
     }
@@ -74,23 +73,18 @@ class NvidiaVideoEncoder : public MediaCodec {
   }
 
   VideoResolutionLimits GetEncoderResolutionLimits() const override {
-#ifdef _WIN32
     if (fallback_) return fallback_->GetEncoderResolutionLimits();
-#endif
     return resolution_limits_;
   }
 
   std::pair<int, int> PrepareEncodeResolution(int width, int height) override {
-#ifdef _WIN32
     if (fallback_) return fallback_->PrepareEncodeResolution(width, height);
-#endif
     return MediaCodec::PrepareEncodeResolution(width, height);
   }
 
   std::string GetEncoderName() const override {
-#ifdef _WIN32
     if (auto fallback = std::atomic_load(&fallback_)) return fallback->GetEncoderName();
-#endif
+    if (codec_ == VideoCodecType::AV1) return "NVENC (AV1)";
     return codec_guid_ == NV_ENC_CODEC_HEVC_GUID ? "NVENC (H.265)"
                                                  : "NVENC (H.264)";
   }
@@ -114,7 +108,9 @@ class NvidiaVideoEncoder : public MediaCodec {
   std::atomic<int64_t> last_submit_us_{0};
 #endif
 
+  const VideoCodecType codec_;
   const GUID codec_guid_;
+  Av1Sequence av1_sequence_;
   GUID preset_guid_ = NV_ENC_PRESET_P7_GUID;
   NV_ENC_TUNING_INFO tuning_info_ =
       NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
@@ -137,8 +133,8 @@ class NvidiaVideoEncoder : public MediaCodec {
   uint32_t max_fps_ = 60;
   MediaCodecConfig initial_config_;
   NvEncoder* encoder_ = nullptr;
-#ifdef _WIN32
   std::shared_ptr<MediaCodec> fallback_;  // Published to the stats thread.
+#ifdef _WIN32
   int64_t retry_backend_at_ms_ = 0;
   NvEncoderD3D11* directx_ = nullptr;  // Owned by encoder_.
 #endif

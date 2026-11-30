@@ -138,8 +138,27 @@ bool CheckIsCudaEncodeSupported() {
   return true;
 }
 
-bool CheckIsCudaHevcEncodeSupported() {
-  static const bool supported = [] {
+GUID NvEncoderGuid(MiniRtcVideoCodec codec) {
+  switch (codec) {
+    case MiniRtcVideoCodec::AV1: return NV_ENC_CODEC_AV1_GUID;
+    case MiniRtcVideoCodec::H265: return NV_ENC_CODEC_HEVC_GUID;
+    case MiniRtcVideoCodec::H264: return NV_ENC_CODEC_H264_GUID;
+  }
+  return {};
+}
+
+cudaVideoCodec CudaDecoderCodec(MiniRtcVideoCodec codec) {
+  switch (codec) {
+    case MiniRtcVideoCodec::AV1: return cudaVideoCodec_AV1;
+    case MiniRtcVideoCodec::H265: return cudaVideoCodec_HEVC;
+    case MiniRtcVideoCodec::H264: return cudaVideoCodec_H264;
+  }
+  return cudaVideoCodec_NumCodecs;
+}
+
+bool CheckIsCudaEncodeSupported(MiniRtcVideoCodec codec) {
+  if (codec == MiniRtcVideoCodec::H264) return CheckIsCudaEncodeSupported();
+  const auto probe = [](GUID guid) {
     if (!CheckIsCudaEncodeSupported()) return false;
     CUdevice device;
     CUcontext context;
@@ -149,23 +168,33 @@ bool CheckIsCudaHevcEncodeSupported() {
     bool available = false;
     try {
       NvEncoderCuda encoder(context, 1920, 1080, NV_ENC_BUFFER_FORMAT_NV12, 0);
-      available = encoder.GetCapabilityValue(NV_ENC_CODEC_HEVC_GUID,
+      available = encoder.SupportsCodec(guid, NV_ENC_BUFFER_FORMAT_NV12) &&
+                  encoder.GetCapabilityValue(guid,
                                              NV_ENC_CAPS_WIDTH_MAX) >= 1920 &&
-                  encoder.GetCapabilityValue(NV_ENC_CODEC_HEVC_GUID,
+                  encoder.GetCapabilityValue(guid,
                                              NV_ENC_CAPS_HEIGHT_MAX) >= 1080;
     } catch (const std::exception& error) {
-      LOG_WARN("HEVC encode capability query failed: {}", error.what());
+      LOG_WARN("NVENC codec capability query failed: {}", error.what());
     }
     cuCtxDestroy_ld(context);
     return available;
-  }();
-  return supported;
+  };
+  if (codec == MiniRtcVideoCodec::AV1) {
+    static const bool av1 = probe(NV_ENC_CODEC_AV1_GUID);
+    return av1;
+  }
+  if (codec == MiniRtcVideoCodec::H265) {
+    static const bool hevc = probe(NV_ENC_CODEC_HEVC_GUID);
+    return hevc;
+  }
+  return false;
 }
 
 bool CheckIsCudaDecodeSupported(cudaVideoCodec codec) {
-  if (codec != cudaVideoCodec_H264 && codec != cudaVideoCodec_HEVC) return false;
-  static std::optional<bool> h264, hevc;
-  auto& cached_result = codec == cudaVideoCodec_HEVC ? hevc : h264;
+  if (codec != cudaVideoCodec_H264 && codec != cudaVideoCodec_HEVC &&
+      codec != cudaVideoCodec_AV1) return false;
+  static std::optional<bool> h264, hevc, av1;
+  auto& cached_result = codec == cudaVideoCodec_AV1 ? av1 : codec == cudaVideoCodec_HEVC ? hevc : h264;
   static std::mutex mtx_decoder;
 
   std::lock_guard<std::mutex> lock(mtx_decoder);
@@ -215,6 +244,8 @@ bool CheckIsCudaDecodeSupported(cudaVideoCodec codec) {
   const CUresult pop_result = cuCtxPopCurrent_ld(&popped);
   const CUresult destroy_result = cuCtxDestroy_ld(context);
   cached_result = capability_result == CUDA_SUCCESS && caps.bIsSupported &&
+                  (codec != cudaVideoCodec_AV1 ||
+                   (caps.nOutputFormatMask & (1U << cudaVideoSurfaceFormat_NV12))) &&
                   pop_result == CUDA_SUCCESS && destroy_result == CUDA_SUCCESS;
   return cached_result.value();
 }

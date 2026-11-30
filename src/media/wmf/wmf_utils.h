@@ -23,8 +23,19 @@
 #include <type_traits>
 #include <vector>
 
+#include "minirtc.h"
+
 namespace minirtc::wmf {
 using Microsoft::WRL::ComPtr;
+
+inline const GUID& VideoSubtype(MiniRtcVideoCodec codec) {
+  switch (codec) {
+    case MiniRtcVideoCodec::AV1: return MFVideoFormat_AV1;
+    case MiniRtcVideoCodec::H265: return MFVideoFormat_HEVC;
+    case MiniRtcVideoCodec::H264: return MFVideoFormat_H264;
+  }
+  return GUID_NULL;
+}
 
 // All COM objects are created, used and released in the same MTA. Callbacks
 // remain on the caller's thread, outside this worker and its internal locks.

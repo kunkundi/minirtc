@@ -125,9 +125,7 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   // config.intra_refresh_type = SVT_AV1_KF_REFRESH;
   if (level_.number) {
     config.level = level_.number;
-    const auto pixels = int64_t(frame_width_) * frame_height_;
-    config.frame_rate_numerator = std::clamp<int64_t>(
-        level_.max_display_rate / pixels, 1, max_fps_);
+    config.frame_rate_numerator = level_.FrameRate(frame_width_, frame_height_, max_fps_);
   } else {
     config.level = max_fps_ > 60 ? 0 : 52;
   }

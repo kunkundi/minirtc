@@ -16,8 +16,7 @@ namespace minirtc {
 NvidiaVideoEncoder::NvidiaVideoEncoder(std::shared_ptr<SystemClock> clock,
                                      VideoCodecType codec)
     : clock_(std::move(clock)),
-      codec_guid_(codec == VideoCodecType::H265 ? NV_ENC_CODEC_HEVC_GUID
-                                                : NV_ENC_CODEC_H264_GUID) {}
+      codec_(codec), codec_guid_(NvEncoderGuid(codec)) {}
 NvidiaVideoEncoder::~NvidiaVideoEncoder() {
 #ifdef SAVE_RECEIVED_NV12_STREAM
   if (file_nv12_) {
@@ -200,7 +199,27 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     // use the default VBV initial delay
     encodeConfig.rcParams.vbvInitialDelay = 0;
     encodeConfig.rcParams.enableLookahead = 0;
-    if (codec_guid_ == NV_ENC_CODEC_HEVC_GUID) {
+    if (codec_ == VideoCodecType::AV1) {
+      // Bound the sequence's advertised maximum dimensions and level to this
+      // stream. A resize creates a new sequence and starts with a key frame.
+      init_params.maxEncodeWidth = frame_width_;
+      init_params.maxEncodeHeight = frame_height_;
+      const auto& level = config.av1_level;
+      max_fps_ = level.FrameRate(frame_width_, frame_height_, max_fps_);
+      init_params.frameRateNum = max_fps_;
+      auto& av1 = encodeConfig.encodeCodecConfig.av1Config;
+      encodeConfig.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+      av1.chromaFormatIDC = 1;
+      av1.inputPixelBitDepthMinus8 = av1.pixelBitDepthMinus8 = 0;
+      av1.outputAnnexBFormat = 0;
+      av1.disableSeqHdr = 0;
+      av1.repeatSeqHdr = 1;
+      av1.idrPeriod = encodeConfig.gopLength;
+      av1.tier = NV_ENC_TIER_AV1_0;
+      av1.level = level.number ? level.Index() : NV_ENC_LEVEL_AV1_AUTOSELECT;
+      encodeConfig.rcParams.enableMinQP = encodeConfig.rcParams.enableMaxQP = 0;
+      av1_sequence_ = {};
+    } else if (codec_ == VideoCodecType::H265) {
       auto& hevc = encodeConfig.encodeCodecConfig.hevcConfig;
       encodeConfig.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
       hevc.chromaFormatIDC = 1;
@@ -288,18 +307,17 @@ int NvidiaVideoEncoder::Encode(
       if (was_directx && InitBackend(config, false) == 0)
         return Encode(raw_frame, std::move(on_encoded_image));
 #else
-      return -1;
+      if (codec_ != VideoCodecType::AV1) return -1;
+      ReleaseEncoderResources();
 #endif
     }
   }
-#ifdef _WIN32
   if (!fallback_) {
-    if (clock_->CurrentTimeMs() < retry_backend_at_ms_) return -1;
     const auto config = CurrentConfig(raw_frame.Width(), raw_frame.Height());
-    const auto codec = codec_guid_ == NV_ENC_CODEC_HEVC_GUID ? VideoCodecType::H265
-                                                             : VideoCodecType::H264;
+#ifdef _WIN32
+    if (clock_->CurrentTimeMs() < retry_backend_at_ms_) return -1;
     std::shared_ptr<MediaCodec> replacement =
-        VideoEncoderFactory::CreateWindowsFallbackEncoder(clock_, config, codec);
+        VideoEncoderFactory::CreateWindowsFallbackEncoder(clock_, config, codec_);
     if (!replacement) {
       // A device reset can temporarily take down both NVENC and Media Foundation.
       const bool retry_hardware = retry_backend_at_ms_ != 0;
@@ -308,6 +326,12 @@ int NvidiaVideoEncoder::Encode(
         return Encode(raw_frame, std::move(on_encoded_image));
       return -1;
     }
+#else
+    if (codec_ != VideoCodecType::AV1) return -1;
+    std::shared_ptr<MediaCodec> replacement =
+        VideoEncoderFactory::CreateInitializedVideoEncoder(clock_, config, false, codec_);
+    if (!replacement) return -1;
+#endif
     LOG_WARN("NVENC unavailable; continuing with {}",
              replacement->GetEncoderName());
     std::atomic_store(&fallback_, std::move(replacement));
@@ -318,9 +342,6 @@ int NvidiaVideoEncoder::Encode(
     return Encode(raw_frame, std::move(on_encoded_image));
   }
   return fallback_->Encode(raw_frame, std::move(on_encoded_image));
-#else
-  return -1;
-#endif
 }
 
 int NvidiaVideoEncoder::EncodeHardware(
@@ -414,17 +435,28 @@ int NvidiaVideoEncoder::EncodeHardware(
   for (size_t packet_index = 0; packet_index < encoded_packets_.size();
        ++packet_index) {
     const auto& packet = encoded_packets_[packet_index];
+    auto packet_type = frame_type;
+    if (codec_ == VideoCodecType::AV1) {
+      Av1TemporalUnit unit;
+      if (!ReadAv1TemporalUnit(packet.data(), packet.size(), av1_sequence_, unit) ||
+          !unit.has_picture || (key_frame && !unit.key_frame) ||
+          (unit.key_frame && !unit.has_sequence) ||
+          (unit.has_sequence && !initial_config_.av1_level.Allows(
+              av1_sequence_.level_index, av1_sequence_.high_tier)))
+        NVENC_THROW_ERROR("Invalid AV1 temporal unit or level", NV_ENC_ERR_GENERIC);
+      packet_type = unit.key_frame ? kVideoFrameKey : kVideoFrameDelta;
+    }
     if (on_encoded_image) {
       EncodedFrame encoded_frame(packet.data(), packet.size(),
                                  encoder_->GetEncodeWidth(),
                                  encoder_->GetEncodeHeight());
 
-      encoded_frame.SetFrameType(frame_type);
+      encoded_frame.SetFrameType(packet_type);
       encoded_frame.SetEncodedWidth(encoder_->GetEncodeWidth());
       encoded_frame.SetEncodedHeight(encoder_->GetEncodeHeight());
       encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
       encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
-      if (packet_index < encoded_packet_qps_.size()) {
+      if (codec_ != VideoCodecType::AV1 && packet_index < encoded_packet_qps_.size()) {
         encoded_frame.SetQp(static_cast<int>(encoded_packet_qps_[packet_index]),
                             0, 51, true);
       }
@@ -446,18 +478,14 @@ int NvidiaVideoEncoder::EncodeHardware(
 }
 
 int NvidiaVideoEncoder::ForceIdr() {
-#ifdef _WIN32
   if (fallback_) return fallback_->ForceIdr();
-#endif
   next_frame_is_key_ = true;
 
   return 0;
 }
 
 int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
-#ifdef _WIN32
   if (fallback_) return fallback_->SetTargetBitrate(bitrate);
-#endif
   if (!encoder_ || bitrate <= 0) {
     return -1;
   }
@@ -527,6 +555,15 @@ int NvidiaVideoEncoder::ResetEncodeResolution(unsigned int width,
                       NV_ENC_ERR_UNSUPPORTED_PARAM);
   }
 
+  if (codec_ == VideoCodecType::AV1) {
+    auto config = CurrentConfig(width, height);
+    ReleaseEncoderResources();
+    if (Init(config) != 0)
+      NVENC_THROW_ERROR("Could not restart AV1 encoder after resize", NV_ENC_ERR_ENCODER_NOT_INITIALIZED);
+    seq_ = 0;
+    next_frame_is_key_ = true;
+    return 0;
+  }
 #ifdef _WIN32
   if (directx_ && (!support_dynamic_resolution_ || !directx_->Fits(width, height))) {
     auto config = CurrentConfig(width, height);

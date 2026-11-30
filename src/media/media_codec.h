@@ -62,6 +62,18 @@ inline const char* VideoCodecMime(VideoCodecType type) {
 struct Av1EncoderLevel {
   int number = 0;  // SVT uses 31 for level 3.1. Zero keeps the encoder default.
   int max_display_rate = 0;
+
+  int FrameRate(int width, int height, int ceiling) const {
+    if (!number) return ceiling;
+    const int64_t pixels = int64_t(width) * height;
+    return std::clamp<int64_t>(max_display_rate / pixels, 1, ceiling);
+  }
+
+  // AV1 signals level 2.0 as index 0, with four indices per major level.
+  int Index() const { return (number / 10 - 2) * 4 + number % 10; }
+  bool Allows(int index, bool high_tier) const {
+    return !number || (!high_tier && index <= Index());
+  }
 };
 
 class MediaCodecConfig {

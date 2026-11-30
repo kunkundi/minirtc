@@ -35,10 +35,11 @@ class NvidiaVideoDecoder : public MediaCodec {
       override;
 
   std::string GetDecoderName() const override {
+    if (using_software_decoder_.load(std::memory_order_acquire))
+      return software_decoder_->GetDecoderName();
+    if (codec_ == VideoCodecType::AV1) return "NVDEC (AV1)";
     if (codec_ == VideoCodecType::H265) return "NVDEC (H.265)";
-    return using_software_decoder_.load(std::memory_order_acquire)
-               ? "OpenH264 (H.264)"
-               : "NVDEC (H.264)";
+    return "NVDEC (H.264)";
   }
 
  private:

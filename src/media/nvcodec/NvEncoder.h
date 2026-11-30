@@ -145,6 +145,7 @@ class NvEncoder {
    *  Applications can call this function to query capabilities like maximum
    * encode dimensions, support for lookahead or the ME-only mode etc.
    */
+  bool SupportsCodec(GUID codec, NV_ENC_BUFFER_FORMAT format);
   int GetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery);
 
   /**
@@ -319,8 +320,7 @@ class NvEncoder {
       void* pBuffer, NV_ENC_INPUT_RESOURCE_TYPE eResourceType, int width,
       int height, int pitch, NV_ENC_BUFFER_FORMAT bufferFormat,
       NV_ENC_BUFFER_USAGE bufferUsage = NV_ENC_INPUT_IMAGE,
-      NV_ENC_FENCE_POINT_D3D12* pInputFencePoint = NULL,
-      NV_ENC_FENCE_POINT_D3D12* pOutputFencePoint = NULL);
+      NV_ENC_FENCE_POINT_D3D12* pInputFencePoint = NULL);
 
   /**
    *  @brief This function returns maximum width used to open the encoder

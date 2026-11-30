@@ -200,7 +200,8 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS *pEncoderParams) {
   }
 
   if (pEncoderParams->encodeGUID != NV_ENC_CODEC_H264_GUID &&
-      pEncoderParams->encodeGUID != NV_ENC_CODEC_HEVC_GUID) {
+      pEncoderParams->encodeGUID != NV_ENC_CODEC_HEVC_GUID &&
+      pEncoderParams->encodeGUID != NV_ENC_CODEC_AV1_GUID) {
     NVENC_THROW_ERROR("Invalid codec guid", NV_ENC_ERR_INVALID_PARAM);
   }
 
@@ -557,8 +558,7 @@ bool NvEncoder::Reconfigure(
 NV_ENC_REGISTERED_PTR NvEncoder::RegisterResource(
     void *pBuffer, NV_ENC_INPUT_RESOURCE_TYPE eResourceType, int width,
     int height, int pitch, NV_ENC_BUFFER_FORMAT bufferFormat,
-    NV_ENC_BUFFER_USAGE bufferUsage, NV_ENC_FENCE_POINT_D3D12 *pInputFencePoint,
-    NV_ENC_FENCE_POINT_D3D12 *pOutputFencePoint) {
+    NV_ENC_BUFFER_USAGE bufferUsage, NV_ENC_FENCE_POINT_D3D12 *pInputFencePoint) {
   NV_ENC_REGISTER_RESOURCE registerResource = {NV_ENC_REGISTER_RESOURCE_VER};
   registerResource.resourceType = eResourceType;
   registerResource.resourceToRegister = pBuffer;
@@ -568,7 +568,6 @@ NV_ENC_REGISTERED_PTR NvEncoder::RegisterResource(
   registerResource.bufferFormat = bufferFormat;
   registerResource.bufferUsage = bufferUsage;
   registerResource.pInputFencePoint = pInputFencePoint;
-  registerResource.pOutputFencePoint = pOutputFencePoint;
   NVENC_API_CALL(m_nvenc.nvEncRegisterResource(m_hEncoder, &registerResource));
 
   return registerResource.registeredResource;
@@ -825,6 +824,25 @@ uint32_t NvEncoder::GetChromaWidthInBytes(
       NVENC_THROW_ERROR("Invalid Buffer format", NV_ENC_ERR_INVALID_PARAM);
       return 0;
   }
+}
+
+bool NvEncoder::SupportsCodec(GUID codec, NV_ENC_BUFFER_FORMAT format) {
+  uint32_t count = 0;
+  NVENC_API_CALL(m_nvenc.nvEncGetEncodeGUIDCount(m_hEncoder, &count));
+  if (!count) return false;
+  std::vector<GUID> codecs(count);
+  NVENC_API_CALL(m_nvenc.nvEncGetEncodeGUIDs(m_hEncoder, codecs.data(), codecs.size(), &count));
+  bool supported = false;
+  for (size_t i = 0; i < count; ++i) supported |= codecs[i] == codec;
+  if (!supported) return false;
+
+  NVENC_API_CALL(m_nvenc.nvEncGetInputFormatCount(m_hEncoder, codec, &count));
+  if (!count) return false;
+  std::vector<NV_ENC_BUFFER_FORMAT> formats(count);
+  NVENC_API_CALL(m_nvenc.nvEncGetInputFormats(m_hEncoder, codec, formats.data(), count, &count));
+  for (size_t i = 0; i < count; ++i)
+    if (formats[i] == format) return true;
+  return false;
 }
 
 int NvEncoder::GetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery) {

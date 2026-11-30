@@ -58,21 +58,21 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
     return std::make_unique<AndroidVideoEncoder>(clock, codec_type);
   }
 #endif
-  if (codec_type == VideoCodecType::H265) {
-    if (!hardware_acceleration) return nullptr;
+  if (hardware_acceleration &&
+      (codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1)) {
 #if MINIRTC_HAS_CUDA_ENCODER
-    if (CheckIsCudaHevcEncodeSupported())
+    if (CheckIsCudaEncodeSupported(codec_type))
       return std::make_unique<NvidiaVideoEncoder>(clock, codec_type);
 #endif
 #if defined(_WIN32) || defined(_WIN64)
     if (WmfVideoEncoder::IsSupported(codec_type))
       return std::make_unique<WmfVideoEncoder>(clock, codec_type);
 #elif defined(__APPLE__) && TARGET_OS_OSX
-    if (CheckIsHardwareAccelerationSupported(codec_type))
+    if (codec_type == VideoCodecType::H265 && CheckIsHardwareAccelerationSupported(codec_type))
       return std::make_unique<VideoToolboxEncoder>(clock, codec_type);
 #endif
-    return nullptr;
   }
+  if (codec_type == VideoCodecType::H265) return nullptr;
   if (codec_type == VideoCodecType::AV1) {
     LOG_INFO("Using the SVT-AV1 software encoder");
     return std::make_unique<SvtAv1Encoder>(clock);
@@ -130,11 +130,11 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
     bool hardware_acceleration, VideoCodecType codec_type) {
 #if defined(_WIN32) || defined(_WIN64)
   if (codec_type == VideoCodecType::H264 ||
-      codec_type == VideoCodecType::H265) {
+      codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
     if (hardware_acceleration)
       return CreateWindowsCaptureEncoder(clock, config, codec_type);
     if (codec_type == VideoCodecType::H265) return nullptr;
-    return TryInitEncoder(std::make_unique<OpenH264Encoder>(clock), config);
+    return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
   }
 #endif
   auto encoder = TryInitEncoder(
@@ -147,16 +147,11 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
   // iOS has no software H.264 backend to fall back to.
   return nullptr;
 #else
-  // A negotiated AV1 stream must stay AV1. Only a failed hardware H.264
-  // encoder can be transparently replaced with the software H.264 backend.
-  if (!hardware_acceleration || codec_type != VideoCodecType::H264) {
+  if (!hardware_acceleration || codec_type == VideoCodecType::H265) {
     return nullptr;
   }
 
-  LOG_WARN(
-      "Hardware H.264 encoder initialization failed; falling back to OpenH264");
-  return TryInitEncoder(
-      CreateVideoEncoder(clock, false, VideoCodecType::H264), config);
+  return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
 #endif
 }
 
@@ -164,8 +159,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
 std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsDefaultEncoder(
     std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config, VideoCodecType codec_type) {
 #if MINIRTC_HAS_CUDA_ENCODER
-  if (codec_type == VideoCodecType::H265 ? CheckIsCudaHevcEncodeSupported()
-                                         : CheckIsCudaEncodeSupported()) {
+  if (CheckIsCudaEncodeSupported(codec_type)) {
     if (auto encoder = TryInitEncoder(std::make_unique<NvidiaVideoEncoder>(clock, codec_type), config))
       return encoder;
   }
@@ -180,21 +174,22 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsFallbackEncoder(
           std::make_unique<WmfVideoEncoder>(clock, codec_type), config)) {
     return encoder;
   }
-  if (codec_type != VideoCodecType::H264) return nullptr;
-  return TryInitEncoder(std::make_unique<OpenH264Encoder>(clock), config);
+  return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
 }
 #endif
 
 bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
     VideoCodecType codec_type) {
-  if (codec_type == VideoCodecType::H265) {
+  if (codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
 #if MINIRTC_HAS_CUDA_ENCODER
-    if (CheckIsCudaHevcEncodeSupported()) return true;
+    if (CheckIsCudaEncodeSupported(codec_type)) return true;
 #endif
 #if defined(_WIN32) || defined(_WIN64)
     return WmfVideoEncoder::IsSupported(codec_type);
 #elif defined(__APPLE__) && TARGET_OS_OSX
-    return VideoToolboxEncoder::IsHardwareHevcSupported();
+    return codec_type == VideoCodecType::H265 && VideoToolboxEncoder::IsHardwareHevcSupported();
+#elif defined(__ANDROID__)
+    return codec_type == VideoCodecType::AV1 && !FindAndroidCodecs(codec_type, true).empty();
 #else
     return false;
 #endif

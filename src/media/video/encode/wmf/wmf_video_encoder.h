@@ -15,7 +15,7 @@ namespace minirtc {
 
 // Uses only hardware MFTs registered by the graphics driver. No vendor SDK or
 // CUDA runtime is required. Accepts packed NV12 or capture-device DXGI
-// surfaces when bound to an adapter. Output is Annex-B H.264/HEVC.
+// surfaces when bound to an adapter. Outputs Annex B H.264/HEVC or low-overhead AV1 OBUs.
 class WmfVideoEncoder final : public MediaCodec {
  public:
   WmfVideoEncoder(std::shared_ptr<SystemClock> clock, VideoCodecType codec,
@@ -23,14 +23,14 @@ class WmfVideoEncoder final : public MediaCodec {
   ~WmfVideoEncoder() override;
   static bool IsSupported(VideoCodecType codec);
   int Init(const MediaCodecConfig& config) override;
-  VideoResolutionLimits GetEncoderResolutionLimits() const override { return {8192, 8192}; }
+  VideoResolutionLimits GetEncoderResolutionLimits() const override;
   std::pair<int, int> PrepareEncodeResolution(int width, int height) override;
   int Encode(const RawFrame& frame,
              std::function<int(const EncodedFrame&)> callback) override;
   int ForceIdr() override;
   int SetTargetBitrate(int bitrate) override;
   int SetTargetFrameRate(int frame_rate) override;
-  bool SupportsInputFrameRateUpdates() const override { return true; }
+  bool SupportsInputFrameRateUpdates() const override;
   bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override;
   int SetInputFrameRate(int frame_rate) override;
   int GetResolution(int* width, int* height) const override;

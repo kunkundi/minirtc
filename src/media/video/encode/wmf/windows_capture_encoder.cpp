@@ -93,7 +93,8 @@ class WindowsCaptureEncoder final : public MediaCodec {
   }
   int SetTargetBitrate(int bitrate) override {
     auto active = Active();
-    if (bitrate > 0) config_.init_bitrate = ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
+    if (bitrate > 0)
+      config_.average_bitrate = config_.init_bitrate = ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
     return active ? active->SetTargetBitrate(bitrate) : -1;
   }
   int SetTargetFrameRate(int fps) override {
