@@ -1,4 +1,5 @@
 #include "ice_transport_controller.h"
+#include "video_frame_rate.h"
 
 #include <algorithm>
 #include <chrono>
@@ -89,7 +90,7 @@ IceTransportController::IceTransportController(
   starting_bitrates_ = starting_bitrates;
   disable_receiver_padding_probing_ = disable_receiver_padding_probing;
   media_config_.desktop_realtime_rate_control = desktop_realtime_rate_control;
-  media_config_.max_frame_rate = video_frame_rate == 30 ? 30 : 60;
+  media_config_.max_frame_rate = NormalizeVideoFrameRate(video_frame_rate);
   media_config_.video_content_type = video_content_type;
   media_config_.video_degradation_preference =
       video_degradation_preference;

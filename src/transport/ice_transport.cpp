@@ -1,4 +1,5 @@
 #include "ice_transport.h"
+#include "video_frame_rate.h"
 
 #include <algorithm>
 #include <cctype>
@@ -322,7 +323,7 @@ int IceTransport::SetLocalCapabilities(
   enable_srtp_ = enable_srtp;
   video_content_type_ = video_content_type;
   video_quality_ = video_quality;
-  video_frame_rate_ = video_frame_rate == 30 ? 30 : 60;
+  video_frame_rate_ = NormalizeVideoFrameRate(video_frame_rate);
   video_degradation_preference_ = video_degradation_preference;
   prefered_video_payload_type_ = prefered_video_payload_type;
   support_video_payload_types_ = video_payload_types;

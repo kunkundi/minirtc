@@ -1,4 +1,5 @@
 #include "peer_connection.h"
+#include "video_frame_rate.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -71,10 +72,6 @@ const char* SignalStatusToString(MiniRtcSignalStatus status) {
 
 bool IsValidTurnMode(MiniRtcTurnMode mode) {
   return mode >= MiniRtcTurnMode::MiniRtcTurnDisabled && mode <= MiniRtcTurnMode::MiniRtcTurnForceTcp;
-}
-
-int NormalizeVideoFrameRate(int frame_rate) {
-  return frame_rate == 30 ? 30 : 60;
 }
 
 MiniRtcVideoContentType ParseVideoContentType(const std::string& value) {

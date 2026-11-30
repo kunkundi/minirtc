@@ -1,4 +1,5 @@
 #include "video_toolbox_encoder.h"
+#include "video_frame_rate.h"
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -292,8 +293,9 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
                        kCFBooleanFalse);
   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_AllowFrameReordering,
                        kCFBooleanFalse);
-  CFStringRef profile = low_latency ? kVTProfileLevel_H264_High_AutoLevel
-                                    : kVTProfileLevel_H264_High_5_2;
+  CFStringRef profile = (low_latency || max_fps_ > 60)
+                            ? kVTProfileLevel_H264_High_AutoLevel
+                            : kVTProfileLevel_H264_High_5_2;
   if (hevc_) {
     profile = kVTProfileLevel_HEVC_Main_AutoLevel;
     VTSessionSetProperty(new_session, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
@@ -830,7 +832,7 @@ int VideoToolboxEncoder::Impl::SetTargetBitrate(int bitrate) {
 
 int VideoToolboxEncoder::Impl::SetTargetFrameRate(int frame_rate) {
   lock_guard<mutex> guard(lock_);
-  if (!session_ || frame_rate < 1 || frame_rate > 60) return -1;
+  if (!session_ || frame_rate < 1 || frame_rate > kMaxVideoFrameRate) return -1;
   if (frame_rate == max_fps_) return 0;
   CFNumberRef fps = CFNumberCreate(nullptr, kCFNumberIntType, &frame_rate);
   const OSStatus status = VTSessionSetProperty(

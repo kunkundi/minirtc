@@ -1,4 +1,5 @@
 #include "openh264_encoder.h"
+#include "video_frame_rate.h"
 
 #include <chrono>
 
@@ -127,7 +128,7 @@ int OpenH264Encoder::InitEncoderParams(int width, int height) {
       encoder_params_.iTargetBitrate;
   encoder_params_.sSpatialLayers[0].iMaxSpatialBitrate =
       encoder_params_.iMaxBitrate;
-  encoder_params_.sSpatialLayers[0].uiLevelIdc = LEVEL_5_2;
+  encoder_params_.sSpatialLayers[0].uiLevelIdc = max_fps_ > 60 ? LEVEL_UNKNOWN : LEVEL_5_2;
 
   // SingleNalUnit
   encoder_params_.sSpatialLayers[0].sSliceArgument.uiSliceNum = 0;
@@ -417,7 +418,7 @@ int OpenH264Encoder::SetTargetBitrate(int bitrate) {
 }
 
 int OpenH264Encoder::SetTargetFrameRate(int frame_rate) {
-  if (!openh264_encoder_ || frame_rate < 1 || frame_rate > 60) return -1;
+  if (!openh264_encoder_ || frame_rate < 1 || frame_rate > kMaxVideoFrameRate) return -1;
   if (frame_rate == max_fps_) return 0;
   float fps = static_cast<float>(frame_rate);
   const int result =

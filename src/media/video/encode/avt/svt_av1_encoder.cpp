@@ -121,7 +121,7 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   config.screen_content_mode =
       video_content_type_ == MiniRtcVideoContentType::ScreenContent ? 1 : 0;
   // config.intra_refresh_type = SVT_AV1_KF_REFRESH;
-  config.level = 52;
+  config.level = max_fps_ > 60 ? 0 : 52;
   // config.qp = 63;
   // config.sframe_dist = key_frame_interval_;
 

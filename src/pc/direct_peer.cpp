@@ -1,4 +1,5 @@
 #include <cstring>
+#include "video_frame_rate.h"
 #include <utility>
 
 #include "peer_connection.h"
@@ -71,7 +72,7 @@ int PeerConnection::InitDirect(PeerConnectionParams params,
       params.desktop_encoding_mode == MiniRtcDesktopEncodingMode::LowLoad;
   connection_info_.video_codec = params.video_codec;
   connection_info_.video_quality = params.video_quality;
-  connection_info_.video_frame_rate = params.video_frame_rate == 30 ? 30 : 60;
+  connection_info_.video_frame_rate = NormalizeVideoFrameRate(params.video_frame_rate);
   connection_info_.video_degradation_preference =
       params.video_degradation_preference;
   clock_ = std::make_shared<SystemClock>();

@@ -1,4 +1,5 @@
 #include "minirtc_inner.h"
+#include "video_frame_rate.h"
 
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -270,7 +271,7 @@ int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
   if (!peer_ptr || !peer_ptr->peer_connection || !remote_id ||
       !remote_id_size || quality < MiniRtcVideoQualityLow ||
       quality > MiniRtcVideoQualityHigh ||
-      (frame_rate != 30 && frame_rate != 60) ||
+      !minirtc::IsVideoFrameRate(frame_rate) ||
       preference > MiniRtcVideoDegradationPreference::Balanced)
     return -1;
   return peer_ptr->peer_connection->UpdateVideoSettings(

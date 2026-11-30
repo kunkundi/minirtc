@@ -24,7 +24,7 @@ class SvtAv1Encoder : public MediaCodec {
 
   int Init(const MediaCodecConfig& config) override;
   VideoResolutionLimits GetEncoderResolutionLimits() const override {
-    // AV1 Level 5.2, selected in Reconfigure (Annex A, MaxHSize/MaxVSize).
+    // Keep dimensions within AV1 Level 5.2 limits even at higher frame rates.
     return {8192, 4352};
   }
   int Encode(const RawFrame& raw_frame,

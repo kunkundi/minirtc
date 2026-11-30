@@ -554,7 +554,7 @@ typedef struct {
 
   /// Adaptation/quality preset.
   MiniRtcVideoQuality video_quality;
-  /// 30 or 60 fps; other values normalize to 60.
+  /// 30, 60, 120 or 144 fps; other values normalize to 60.
   uint32_t video_frame_rate;
   /// Adaptation priority.
   MiniRtcVideoDegradationPreference video_degradation_preference;
@@ -896,7 +896,7 @@ MINIRTC_API int MiniRtcSendVideoFrameToPeer(MiniRtcPeerPtr* peer_ptr,
 /** Apply live outgoing video settings to one connected peer without
  * reconnecting. Returns 0 when applied, -1 for invalid settings, an unknown
  * peer, an unsupported transport, or encoder initialization failure. Continue
- * supplying frames (up to 60 fps). Waits for the encode queue; never call from
+ * supplying frames (up to 144 fps). Waits for the encode queue; never call from
  * an encoder or encoded-frame callback. Safe to call from the received-data
  * callback.
  */

@@ -7,6 +7,7 @@
 #ifndef _WEB_QOS_CONTROLLER_H_
 #define _WEB_QOS_CONTROLLER_H_
 
+#include "../../common/video_frame_rate.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -19,7 +20,7 @@ namespace minirtc {
 // All methods are serialized by the owning media handler.
 class WebQosController {
  public:
-  static constexpr int kMaxFrameRate = 60;
+  static constexpr int kMaxFrameRate = kMaxVideoFrameRate;
   static constexpr int kInitialNetworkBps = 3000000;
 
   struct Budget {

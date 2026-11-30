@@ -212,7 +212,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     } else {
       auto& h264 = encodeConfig.encodeCodecConfig.h264Config;
       h264.idrPeriod = encodeConfig.gopLength;
-      h264.level = NV_ENC_LEVEL_H264_52;
+      h264.level = max_fps_ > 60 ? NV_ENC_LEVEL_AUTOSELECT : NV_ENC_LEVEL_H264_52;
       h264.disableSPSPPS = 0;
       h264.repeatSPSPPS = 1;
     }
