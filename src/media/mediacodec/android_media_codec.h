@@ -10,6 +10,7 @@
 #include <condition_variable>
 
 #include "h264_bitstream_parser.h"
+#include "h265_decoder_config.h"
 #include "media_codec.h"
 
 namespace minirtc {
@@ -61,6 +62,7 @@ class AndroidMediaCodec final {
   std::thread drain_thread_;
   std::shared_ptr<AndroidCodecState> state_;
   H264BitstreamParser parser_;
+  H265DecoderConfig hevc_config_;
   int width_ = 0, height_ = 0;
   int64_t next_pts_ = 0;
   uint64_t input_sequence_ = 0;

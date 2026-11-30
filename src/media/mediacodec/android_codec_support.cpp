@@ -60,7 +60,8 @@ std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
                                                 bool encoder, int width,
                                                 int height) {
   std::vector<AndroidCodecInfo> result;
-  if (type != VideoCodecType::H264 && type != VideoCodecType::AV1)
+  const char* mime = VideoCodecMime(type);
+  if (!mime || (encoder && type == VideoCodecType::H265))
     return result;
   Env env;
   if (!env.Ok()) return result;
@@ -118,8 +119,6 @@ std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
   if (!list || !env.Ok()) return result;
   auto infos = static_cast<jobjectArray>(e->CallObjectMethod(list, infos_id));
   if (!infos || !env.Ok()) return result;
-  const std::string mime =
-      type == VideoCodecType::H264 ? "video/avc" : "video/av01";
   for (int i = 0; i < e->GetArrayLength(infos); ++i) {
     if (e->PushLocalFrame(32) != JNI_OK) break;
     [&] {
@@ -144,7 +143,7 @@ std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
       }
       if (!supported) return;
       auto caps =
-          e->CallObjectMethod(info, caps_id, e->NewStringUTF(mime.c_str()));
+          e->CallObjectMethod(info, caps_id, e->NewStringUTF(mime));
       if (!env.Ok() || !caps) return;
       for (const char* feature : {"secure-playback", "tunneled-playback"})
         if (e->CallBooleanMethod(caps, required_id, e->NewStringUTF(feature)))

@@ -9,6 +9,7 @@
 
 #include "media_codec.h"
 #include "h264_bitstream_parser.h"
+#include "h265_decoder_config.h"
 #include <multimedia/player_framework/native_avcodec_videodecoder.h>
 #include <atomic>
 #include <map>
@@ -38,6 +39,7 @@ class HarmonyVideoDecoder final : public MediaCodec {
   VideoCodecType type_;
   mutable std::mutex mutex_, pending_mutex_;
   H264BitstreamParser parser_;
+  H265DecoderConfig hevc_config_;
   std::unique_ptr<MediaCodec> software_;
   OH_AVCodec* codec_ = nullptr;
   std::atomic<bool> stop_{true}, failed_{false};

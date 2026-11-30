@@ -24,9 +24,9 @@ int AndroidVideoDecoder::Init() {
 }
 
 int AndroidVideoDecoder::Fallback(const char* reason) {
-  LOG_WARN("MediaCodec decoder fallback ({}): {}",
-           type_ == VideoCodecType::H264 ? "H.264" : "AV1", reason);
+  LOG_WARN("MediaCodec decoder stopped ({}): {}", VideoCodecMime(type_), reason);
   hardware_.Stop();
+  if (type_ == VideoCodecType::H265) return -1;
   if (type_ == VideoCodecType::H264)
     software_ = std::make_unique<OpenH264Decoder>(clock_, native_video_output_);
   else

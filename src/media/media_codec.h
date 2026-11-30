@@ -50,6 +50,15 @@ using EncodedAudioCallback =
 
 using VideoCodecType = MiniRtcVideoCodec;
 
+inline const char* VideoCodecMime(VideoCodecType type) {
+  switch (type) {
+    case VideoCodecType::H264: return "video/avc";
+    case VideoCodecType::H265: return "video/hevc";
+    case VideoCodecType::AV1: return "video/av01";
+  }
+  return nullptr;
+}
+
 class MediaCodecConfig {
  public:
   MediaCodecConfig()

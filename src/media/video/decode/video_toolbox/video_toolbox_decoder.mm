@@ -351,7 +351,8 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   if (@available(iOS 17.0, *)) {
     CFDictionarySetValue(
         decoder_spec,
-        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+        hevc_ ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+              : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
         kCFBooleanTrue);
   }
 #elif !TARGET_OS_IOS

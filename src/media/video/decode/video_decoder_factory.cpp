@@ -64,11 +64,13 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
     VideoCodecType codec_type, bool native_video_output) {
 #if defined(__OHOS__)
   if (hardware_acceleration &&
-      (codec_type == VideoCodecType::H264 || codec_type == VideoCodecType::AV1))
+      (codec_type == VideoCodecType::H264 || codec_type == VideoCodecType::H265 ||
+       codec_type == VideoCodecType::AV1))
     return std::make_unique<HarmonyVideoDecoder>(clock, codec_type);
 #endif
 #if defined(__ANDROID__)
   if (hardware_acceleration && (codec_type == VideoCodecType::H264 ||
+                                codec_type == VideoCodecType::H265 ||
                                 codec_type == VideoCodecType::AV1)) {
     return std::make_unique<AndroidVideoDecoder>(clock, codec_type,
                                                  native_video_output);
@@ -85,7 +87,7 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
     if (D3D11VideoDecoder::IsSupported(codec_type))
       return std::make_unique<D3D11VideoDecoder>(clock, native_video_output,
                                                  codec_type);
-#elif defined(__APPLE__) && TARGET_OS_OSX
+#elif defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IOS)
     if (CheckIsHardwareAccelerationSupported(codec_type))
       return std::make_unique<VideoToolboxDecoder>(clock, native_video_output,
                                                    codec_type);
@@ -192,8 +194,12 @@ bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
 #endif
 #if defined(_WIN32) || defined(_WIN64)
     return D3D11VideoDecoder::IsSupported(codec_type);
-#elif defined(__APPLE__) && TARGET_OS_OSX
+#elif defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IOS)
     return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+#elif defined(__ANDROID__)
+    return !FindAndroidCodecs(codec_type, false).empty();
+#elif defined(__OHOS__)
+    return HarmonyVideoDecoder::Supported(codec_type);
 #else
     return false;
 #endif
