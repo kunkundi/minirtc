@@ -105,14 +105,6 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   config.encoder_bit_depth = 8;
   config.frame_rate_numerator = max_fps_;
   config.frame_rate_denominator = 1;
-  const bool high_fps = max_fps_ > 60;
-  // At 120 FPS each frame has 8.3 ms. Balanced mode shares the existing
-  // frame-rate-first preset above 60 FPS. Quality-first keeps M8.
-  const bool prefer_speed =
-      video_degradation_preference_ == MiniRtcVideoDegradationPreference::MaintainFrameRate ||
-      (high_fps &&
-       video_degradation_preference_ == MiniRtcVideoDegradationPreference::Balanced);
-  config.enc_mode = prefer_speed ? ENC_M10 : ENC_M8;
   // SVT-AV1 3.x rejects AQ=0 with CBR. Keep the library's supported AQ
   // configuration for this single-pass, low-delay encoder under either policy.
   config.rate_control_mode = SVT_AV1_RC_MODE_CBR;
@@ -132,6 +124,14 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   } else {
     config.level = max_fps_ > 60 ? 0 : 52;
   }
+  // A negotiated AV1 level can lower the frame rate at this resolution.
+  const bool prefer_speed =
+      video_degradation_preference_ ==
+          MiniRtcVideoDegradationPreference::MaintainFrameRate ||
+      (video_degradation_preference_ ==
+           MiniRtcVideoDegradationPreference::Balanced &&
+       config.frame_rate_numerator > 60);
+  config.enc_mode = prefer_speed ? ENC_M10 : ENC_M8;
   // config.qp = 63;
   // config.sframe_dist = key_frame_interval_;
 
