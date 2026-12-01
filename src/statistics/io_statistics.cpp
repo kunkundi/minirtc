@@ -1,13 +1,35 @@
 #include "io_statistics.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
-
-#include "log.h"
+#include <limits>
 
 #define STATISTICAL_PERIOD 1000
 #define RTP_SEQ_NUM_MAX 65535
 
 namespace minirtc {
+namespace {
+
+constexpr uint32_t kMaxReportedBitrate = std::numeric_limits<uint32_t>::max();
+constexpr uint64_t kBitrateScale = 8 * 1000;  // Bytes/ms to bits/s.
+
+uint32_t TakeBitrate(std::atomic<uint64_t>& counter, uint32_t interval_ms) {
+  const uint64_t bytes = counter.exchange(0, std::memory_order_relaxed);
+  // Check the public report limit before scaling, so even a saturated
+  // interval cannot wrap the intermediate product.
+  if (bytes > uint64_t{kMaxReportedBitrate} * interval_ms / kBitrateScale) {
+    return kMaxReportedBitrate;
+  }
+  return static_cast<uint32_t>(bytes * kBitrateScale / interval_ms);
+}
+
+uint32_t TotalBitrate(uint32_t video, uint32_t audio, uint32_t data) {
+  const uint64_t sum = uint64_t{video} + audio + data;
+  return static_cast<uint32_t>(std::min<uint64_t>(sum, kMaxReportedBitrate));
+}
+
+}  // namespace
 
 IOStatistics::IOStatistics(
     std::function<void(const NetTrafficStats&)> io_report_callback)
@@ -41,18 +63,16 @@ void IOStatistics::Process() {
     cond_var_.wait_for(lock, std::chrono::milliseconds(interval_),
                        [this] { return !running_; });
 
-    video_inbound_bitrate_ = video_inbound_bytes_.load() * 1000 * 8 / interval_;
-    video_outbound_bitrate_ =
-        video_outbound_bytes_.load() * 1000 * 8 / interval_;
-    audio_inbound_bitrate_ = audio_inbound_bytes_.load() * 1000 * 8 / interval_;
-    audio_outbound_bitrate_ =
-        audio_outbound_bytes_.load() * 1000 * 8 / interval_;
-    data_inbound_bitrate_ = data_inbound_bytes_.load() * 1000 * 8 / interval_;
-    data_outbound_bitrate_ = data_outbound_bytes_.load() * 1000 * 8 / interval_;
-    total_inbound_bitrate_ =
-        video_inbound_bitrate_ + audio_inbound_bitrate_ + data_inbound_bitrate_;
-    total_outbound_bitrate_ = video_outbound_bitrate_ +
-                              audio_outbound_bitrate_ + data_outbound_bitrate_;
+    video_inbound_bitrate_ = TakeBitrate(video_inbound_bytes_, interval_);
+    video_outbound_bitrate_ = TakeBitrate(video_outbound_bytes_, interval_);
+    audio_inbound_bitrate_ = TakeBitrate(audio_inbound_bytes_, interval_);
+    audio_outbound_bitrate_ = TakeBitrate(audio_outbound_bytes_, interval_);
+    data_inbound_bitrate_ = TakeBitrate(data_inbound_bytes_, interval_);
+    data_outbound_bitrate_ = TakeBitrate(data_outbound_bytes_, interval_);
+    total_inbound_bitrate_ = TotalBitrate(
+        video_inbound_bitrate_, audio_inbound_bitrate_, data_inbound_bitrate_);
+    total_outbound_bitrate_ = TotalBitrate(
+        video_outbound_bitrate_, audio_outbound_bitrate_, data_outbound_bitrate_);
 
     // packet loss rate
     current_period_last_received_video_rtp_pkt_seq_ =
@@ -109,12 +129,6 @@ void IOStatistics::Process() {
       data_rtp_pkt_loss_rate_ = 0;
     }
 
-    video_inbound_bytes_.store(0);
-    video_outbound_bytes_.store(0);
-    audio_inbound_bytes_.store(0);
-    audio_outbound_bytes_.store(0);
-    data_inbound_bytes_.store(0);
-    data_outbound_bytes_.store(0);
     video_rtp_pkt_loss_cnt_.store(0);
     audio_rtp_pkt_loss_cnt_.store(0);
     data_rtp_pkt_loss_cnt_.store(0);
