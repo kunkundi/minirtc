@@ -105,11 +105,6 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   config.encoder_bit_depth = 8;
   config.frame_rate_numerator = max_fps_;
   config.frame_rate_denominator = 1;
-  config.enc_mode =
-      video_degradation_preference_ ==
-              MiniRtcVideoDegradationPreference::MaintainFrameRate
-          ? 10
-          : 8;
   // SVT-AV1 3.x rejects AQ=0 with CBR. Keep the library's supported AQ
   // configuration for this single-pass, low-delay encoder under either policy.
   config.rate_control_mode = SVT_AV1_RC_MODE_CBR;
@@ -129,6 +124,14 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   } else {
     config.level = max_fps_ > 60 ? 0 : 52;
   }
+  // A negotiated AV1 level can lower the frame rate at this resolution.
+  const bool prefer_speed =
+      video_degradation_preference_ ==
+          MiniRtcVideoDegradationPreference::MaintainFrameRate ||
+      (video_degradation_preference_ ==
+           MiniRtcVideoDegradationPreference::Balanced &&
+       config.frame_rate_numerator > 60);
+  config.enc_mode = prefer_speed ? ENC_M10 : ENC_M8;
   // config.qp = 63;
   // config.sframe_dist = key_frame_interval_;
 
@@ -169,11 +172,13 @@ int SvtAv1Encoder::Encode(
       frame_size > std::numeric_limits<uint32_t>::max()) {
     return -1;
   }
-  if (yuv420p_frame_capacity_ < frame_size) {
-    std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[frame_size]);
+  const size_t pixels = static_cast<size_t>(width) * height;
+  const size_t chroma_bytes = frame_size - pixels;
+  if (chroma_planes_capacity_ < chroma_bytes) {
+    std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[chroma_bytes]);
     if (!buffer) return -1;
-    yuv420p_frame_ = std::move(buffer);
-    yuv420p_frame_capacity_ = frame_size;
+    chroma_planes_ = std::move(buffer);
+    chroma_planes_capacity_ = chroma_bytes;
   }
 
   if (!svt_av1_encoder_ || width != frame_width_ || height != frame_height_) {
@@ -188,18 +193,17 @@ int SvtAv1Encoder::Encode(
   fwrite(raw_frame.Buffer(), 1, raw_frame.Size(), file_nv12_);
 #endif
 
-  const size_t pixels = static_cast<size_t>(width) * height;
   EbSvtIOFormat picture{};
-  picture.luma = yuv420p_frame_.get();
-  picture.cb = picture.luma + pixels;
+  // Both layouts use contiguous Y rows with stride equal to width. SVT copies
+  // the input during send_picture() while raw_frame is alive. Its C API takes
+  // a mutable pointer, but reads the source plane. Only UV needs staging.
+  picture.luma = const_cast<uint8_t*>(raw_frame.Buffer());
+  picture.cb = chroma_planes_.get();
   picture.cr = picture.cb + pixels / 4;
   picture.y_stride = width;
   picture.cb_stride = picture.cr_stride = width / 2;
-  if (libyuv::NV12ToI420(raw_frame.Buffer(), width, raw_frame.Buffer() + pixels,
-                         width, picture.luma, width, picture.cb, width / 2,
-                         picture.cr, width / 2, width, height) != 0) {
-    return -1;
-  }
+  libyuv::SplitUVPlane(raw_frame.Buffer() + pixels, width, picture.cb, width / 2,
+                       picture.cr, width / 2, width / 2, height / 2);
 
   EbBufferHeaderType input{};
   input.size = sizeof(input);
