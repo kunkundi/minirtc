@@ -65,8 +65,8 @@ class SvtAv1Encoder : public MediaCodec {
   FILE* file_nv12_ = nullptr;
   std::string av1_file_name_;
   std::string nv12_file_name_;
-  std::unique_ptr<uint8_t[]> yuv420p_frame_;
-  size_t yuv420p_frame_capacity_ = 0;
+  std::unique_ptr<uint8_t[]> chroma_planes_;
+  size_t chroma_planes_capacity_ = 0;
 };
 }  // namespace minirtc
 
