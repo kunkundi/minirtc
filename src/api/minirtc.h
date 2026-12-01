@@ -366,7 +366,8 @@ typedef struct {
  * @brief Per-media and aggregate transport statistics.
  *
  * Native transport reports approximately once per second. Totals sum video,
- * audio, and data counters/rates. In the current implementation,
+ * audio, and data counters/rates. Per-media and total bitrates saturate at
+ * UINT32_MAX bits per second. In the current implementation,
  * total_inbound_stats.loss_rate also sums the three loss fractions: it is not
  * a weighted aggregate and may exceed 1. Availability depends on the backend;
  * an initial login report contains zero counters, unavailable RTT and MiniRtcTraversalUnknown.

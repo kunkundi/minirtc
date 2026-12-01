@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -88,20 +89,20 @@ class IOStatistics {
   double rtt_total_ms_ = 0;
   uint32_t rtt_sample_count_ = 0;
 
-  std::atomic<uint32_t> video_inbound_bytes_ = 0;
-  std::atomic<uint32_t> video_outbound_bytes_ = 0;
+  std::atomic<uint64_t> video_inbound_bytes_ = 0;
+  std::atomic<uint64_t> video_outbound_bytes_ = 0;
   std::atomic<uint16_t> last_received_video_rtp_pkt_seq_ = 0;
   uint16_t current_period_last_received_video_rtp_pkt_seq_ = 0;
   uint16_t previous_period_last_received_video_rtp_pkt_seq_ = 0;
   uint16_t expected_video_inbound_rtp_pkt_cnt_ = 0;
-  std::atomic<uint32_t> audio_inbound_bytes_ = 0;
-  std::atomic<uint32_t> audio_outbound_bytes_ = 0;
+  std::atomic<uint64_t> audio_inbound_bytes_ = 0;
+  std::atomic<uint64_t> audio_outbound_bytes_ = 0;
   std::atomic<uint16_t> last_received_audio_rtp_pkt_seq_ = 0;
   uint16_t current_period_last_received_audio_rtp_pkt_seq_ = 0;
   uint16_t previous_period_last_received_audio_rtp_pkt_seq_ = 0;
   uint16_t expected_audio_inbound_rtp_pkt_cnt_ = 0;
-  std::atomic<uint32_t> data_inbound_bytes_ = 0;
-  std::atomic<uint32_t> data_outbound_bytes_ = 0;
+  std::atomic<uint64_t> data_inbound_bytes_ = 0;
+  std::atomic<uint64_t> data_outbound_bytes_ = 0;
   std::atomic<uint16_t> last_received_data_rtp_pkt_seq_ = 0;
   uint16_t current_period_last_received_data_rtp_pkt_seq_ = 0;
   uint16_t previous_period_last_received_data_rtp_pkt_seq_ = 0;
