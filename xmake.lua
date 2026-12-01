@@ -8,6 +8,12 @@ option("USE_CUDA")
     set_description("Use CUDA for hardware codec acceleration")
 option_end()
 
+option("MINIRTC_ENABLE_VAAPI")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build Linux x86_64 H.265 and AV1 VA-API encoders using system FFmpeg")
+option_end()
+
 option("MINIRTC_ENABLE_AOM")
     set_default(false)
     set_showmenu(true)
@@ -56,6 +62,13 @@ add_defines("ASIO_STANDALONE", "ASIO_HAS_STD_TYPE_TRAITS", "ASIO_HAS_STD_SHARED_
     "ASIO_HAS_CSTDINT", "ASIO_HAS_STD_ARRAY",  "ASIO_HAS_STD_SYSTEM_ERROR",
     "NOMINMAX", "WIN32_LEAN_AND_MEAN")
 add_defines("USE_CUDA=" .. (is_config("USE_CUDA", true) and "1" or "0"))
+
+local enable_vaapi = is_plat("linux") and is_arch("x86_64") and
+    is_config("MINIRTC_ENABLE_VAAPI", true)
+if enable_vaapi then
+    add_requires("pkgconfig::libavcodec", {alias = "minirtc-vaapi-avcodec", system = true})
+    add_requires("pkgconfig::libavutil", {alias = "minirtc-vaapi-avutil", system = true})
+end
 
 local is_iphoneos = is_plat("iphoneos")
 local is_android = is_plat("android")
@@ -258,6 +271,9 @@ target("qos")
     add_includedirs("src/qos", {public = true})
 
 target("transport")
+    if enable_vaapi then
+        add_defines("MINIRTC_ENABLE_VAAPI=1")
+    end
     set_kind("object")
     add_deps("log", "ws", "ice", "rtp", "rtcp", "srtp", "statistics", "media", "qos")
     add_files("src/transport/*.cpp",
@@ -273,6 +289,11 @@ target("media")
     set_kind("object")
     add_deps("log", "frame", "common", "rtp")
     add_includedirs("src/shared")
+    if enable_vaapi then
+        add_defines("MINIRTC_ENABLE_VAAPI=1")
+        add_files("src/media/video/encode/vaapi/*.cpp")
+        add_packages("minirtc-vaapi-avcodec", "minirtc-vaapi-avutil")
+    end
     if is_harmony then
         add_files("src/media/video/decode/harmony/*.cpp")
         add_syslinks("native_media_codecbase", "native_media_core", "native_media_vdec", "hilog_ndk.z", {public = true})
@@ -394,6 +415,10 @@ target("minirtc")
     add_deps("log", "pc")
     add_files("src/rtc/*.cpp")
     add_includedirs("src/rtc", "src/api")
+    if enable_vaapi then
+        add_packages("minirtc-vaapi-avcodec", "minirtc-vaapi-avutil", {public = true})
+    end
+
 
     if is_os("windows") then
         if is_config("USE_CUDA", true) then
