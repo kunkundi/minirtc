@@ -21,11 +21,14 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
       info_(info),
       media_stream_ids_(media_stream_ids),
       callbacks_(callbacks) {
+  const bool sends_video = !media_stream_ids_.video.empty();
+  const bool receives_video = callbacks_.on_receive_video_frame != nullptr;
   // The encoded-frame callback promises H.264 Annex B to its consumer.
-  // A controller with no outgoing video streams only needs a decoder.
-  if (!callbacks_.on_receive_encoded_video && info_.hardware_acceleration &&
-      VideoDecoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265) &&
-      (media_stream_ids_.video.empty() ||
+  if (info_.hardware_acceleration && !callbacks_.on_receive_encoded_video &&
+      (sends_video || receives_video) &&
+      (!receives_video ||
+       VideoDecoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265)) &&
+      (!sends_video ||
        VideoEncoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265))) {
     video_payload_types_.push_back(rtp::H265);
     if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
