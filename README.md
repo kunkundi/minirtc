@@ -29,14 +29,16 @@ The build produces a **C++17 static library** with `extern "C"` function linkage
 | Platform | Encoding | Decoding |
 | --- | --- | --- |
 | Windows x64 | H.264: NVENC, WMF or OpenH264; H.265: NVENC or WMF; AV1: NVENC, WMF or SVT-AV1 | H.264: NVDEC, D3D11VA or OpenH264; H.265: NVDEC or WMF with D3D11VA; AV1: NVDEC, D3D11VA or dav1d |
-| Linux x86-64 | H.264: NVENC with CUDA, or OpenH264; H.265: NVENC; AV1: NVENC or SVT-AV1 | H.264: NVDEC with CUDA, or OpenH264; H.265: NVDEC; AV1: NVDEC or dav1d |
+| Linux x86-64 | H.264: NVENC with CUDA, or OpenH264; H.265: NVENC or VA-API; AV1: NVENC, VA-API or SVT-AV1 | H.264: NVDEC with CUDA, or OpenH264; H.265: NVDEC; AV1: NVDEC or dav1d |
 | Linux arm64 | H.264: OpenH264; AV1: SVT-AV1 | H.264: OpenH264; AV1: dav1d |
 | macOS | H.264: VideoToolbox or OpenH264; H.265: VideoToolbox; AV1: SVT-AV1 | H.264: VideoToolbox or OpenH264; H.265: VideoToolbox; AV1: VideoToolbox or dav1d |
 | iOS | H.264: VideoToolbox; AV1: SVT-AV1 | H.264 / H.265: VideoToolbox; AV1: VideoToolbox or dav1d |
 | Android arm64 | H.264 / AV1: MediaCodec with OpenH264 / SVT-AV1 fallback | H.265: hardware MediaCodec; H.264 / AV1: MediaCodec with OpenH264 / dav1d fallback |
 | HarmonyOS arm64 (development) | H.264: OpenH264; AV1: SVT-AV1 | H.265: hardware OHCodec; H.264 / AV1: native decoding with OpenH264 / dav1d fallback |
 
-For native connections, pass `MiniRtcVideoCodec::H265` to `MiniRtcCreatePeerWithVideoCodec` to prefer HEVC Main (8-bit 4:2:0). To switch future connections to HEVC, call `MiniRtcUpdateConnectionParams` with `video_codec = MiniRtcVideoCodec::H265`, hardware acceleration enabled, and the desired TURN and desktop encoding modes. Each peer needs hardware HEVC encoding for its outgoing video streams and hardware HEVC decoding for its decoded-frame callback. Windows can use a hardware Media Foundation encoder and a D3D11-aware HEVC decoder such as the HEVC Video Extension, or NVENC/NVDEC in CUDA builds. macOS uses VideoToolbox and Linux uses NVENC/NVDEC. H.264 remains the default and the fallback for legacy peers.
+On Linux x86-64, configure xmake with `--MINIRTC_ENABLE_VAAPI=y` to build the FFmpeg VA-API encoders. Install the system libavcodec and libavutil development packages and a VA driver exposing `hevc_vaapi` or `av1_vaapi` through FFmpeg. The encoder probes accessible DRM render nodes. Set `MINIRTC_VAAPI_DEVICE` to select a specific node. This option defaults to off.
+
+For native connections, pass `MiniRtcVideoCodec::H265` to `MiniRtcCreatePeerWithVideoCodec` to prefer HEVC Main (8-bit 4:2:0). To switch future connections to HEVC, call `MiniRtcUpdateConnectionParams` with `video_codec = MiniRtcVideoCodec::H265`, hardware acceleration enabled, and the desired TURN and desktop encoding modes. Each peer needs hardware HEVC encoding for its outgoing video streams and hardware HEVC decoding for its decoded-frame callback. Windows can use a hardware Media Foundation encoder and a D3D11-aware HEVC decoder such as the HEVC Video Extension, or NVENC/NVDEC in CUDA builds. macOS uses VideoToolbox and Linux supports NVENC/NVDEC and optional VA-API encoding. H.264 remains the default and the fallback for legacy peers.
 
 Hardware paths require `hardware_acceleration=true`, a matching build, and device support. iOS does not build OpenH264: physical-device H.264 requires VideoToolbox; its simulator decode path can use VideoToolbox software decoding, without implying support for every simulator configuration. Apple AV1 decoding uses VideoToolbox on supported devices. NVENC builds use the Video Codec SDK 12.0 encode API and require a compatible NVIDIA driver. libaom is optional and does not replace the default AV1 factories.
 
