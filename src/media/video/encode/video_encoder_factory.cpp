@@ -25,6 +25,10 @@
 #include "mediacodec/android_video_encoder.h"
 #endif
 
+#if defined(MINIRTC_ENABLE_VAAPI)
+#include "vaapi/vaapi_video_encoder.h"
+#endif
+
 #include "log.h"
 
 namespace minirtc {
@@ -70,6 +74,9 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
 #elif defined(__APPLE__) && TARGET_OS_OSX
     if (codec_type == VideoCodecType::H265 && CheckIsHardwareAccelerationSupported(codec_type))
       return std::make_unique<VideoToolboxEncoder>(clock, codec_type);
+#elif defined(MINIRTC_ENABLE_VAAPI)
+    if (VaapiVideoEncoder::IsSupported(codec_type))
+      return std::make_unique<VaapiVideoEncoder>(clock, codec_type);
 #endif
   }
   if (codec_type == VideoCodecType::H265) return nullptr;
@@ -190,6 +197,8 @@ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
     return codec_type == VideoCodecType::H265 && VideoToolboxEncoder::IsHardwareHevcSupported();
 #elif defined(__ANDROID__)
     return codec_type == VideoCodecType::AV1 && !FindAndroidCodecs(codec_type, true).empty();
+#elif defined(MINIRTC_ENABLE_VAAPI)
+    return VaapiVideoEncoder::IsSupported(codec_type);
 #else
     return false;
 #endif
