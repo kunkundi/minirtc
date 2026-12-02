@@ -2,9 +2,9 @@
 /* Protocol integration fixture: synthetic data only, no desktop capture.
  * Run with a dedicated test TURN account; never pass production credentials.
  * SDP files stand in for signaling, so this is not a full application test. */
-#include <nice/agent.h>
 #include <gio/gio.h>
 #include <glib/gstdio.h>
+#include <nice/agent.h>
 #include <stdio.h>
 
 constexpr guint MESSAGE_COUNT = 64u;
@@ -65,6 +65,19 @@ static void GatherDone(NiceAgent *agent, guint stream, gpointer data)
     g_free(sdp);
 }
 
+static bool CheckSelectedRelayProtocol(Peer *peer, const NiceCandidate *local, const NiceCandidate *remote)
+{
+    NiceRelayType relay_type = NICE_RELAY_TYPE_TURN_TLS;
+    const bool has_relay = nice_candidate_relay_type(local, &relay_type);
+    NiceRelayType remote_type;
+    if (has_relay == peer->expectDirect || nice_candidate_relay_type(remote, &remote_type)) {
+        FailPeer(peer, "TURN transport availability differs from the selected allocation");
+        return false;
+    }
+    g_print("TURN_PROTOCOL %s\n", !has_relay ? "none" : relay_type == NICE_RELAY_TYPE_TURN_UDP ? "UDP" : "TCP");
+    return true;
+}
+
 static void StateChanged(NiceAgent *agent, guint stream, guint component, guint state, gpointer data)
 {
     Peer *peer = static_cast<Peer *>(data);
@@ -83,14 +96,9 @@ static void StateChanged(NiceAgent *agent, guint stream, guint component, guint 
     }
     g_print("SELECTED local=%u remote=%u transport=%u local_priority=%u remote_priority=%u\n", local->type,
             remote->type, local->transport, local->priority, remote->priority);
-    NiceRelayType relay_type = NICE_RELAY_TYPE_TURN_TLS;
-    const bool has_relay = nice_candidate_relay_type(local, &relay_type);
-    NiceRelayType remote_type;
-    if (has_relay == peer->expectDirect || nice_candidate_relay_type(remote, &remote_type)) {
-        FailPeer(peer, "TURN transport availability differs from the selected allocation");
+    if (!CheckSelectedRelayProtocol(peer, local, remote)) {
         return;
     }
-    g_print("TURN_PROTOCOL %s\n", !has_relay ? "none" : relay_type == NICE_RELAY_TYPE_TURN_UDP ? "UDP" : "TCP");
     const auto expected = peer->expectDirect ? NICE_CANDIDATE_TYPE_HOST : NICE_CANDIDATE_TYPE_RELAYED;
     if (local->type != expected || remote->type != expected) {
         FailPeer(peer, "Selected pair does not match the expected route");
@@ -289,14 +297,15 @@ static bool ValidateArguments(int argc, char **argv)
     return true;
 }
 
-} // namespace
+}  // namespace
 
 int main(int argc, char **argv)
 {
     Peer peer{};
     if (!ValidateArguments(argc, argv)) {
-        g_printerr("Usage: turn_relay_probe exchange_dir role test_user test_password local_ip auto|relay udp|tcp|both "
-                   "turn_host [direct|relay]\n");
+        g_printerr(
+            "Usage: turn_relay_probe exchange_dir role test_user test_password local_ip auto|relay udp|tcp|both "
+            "turn_host [direct|relay]\n");
         return 2;
     }
     peer.role = g_ascii_strtoull(argv[2], NULL, 10);
