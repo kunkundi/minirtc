@@ -156,7 +156,7 @@ inline bool ParseIceServerConfiguration(const nlohmann::json& ice,
 
 inline bool IceTurnTransportAllowed(const IceServerEndpoint& server,
                                     MiniRtcTurnMode mode) {
-  return server.turn && mode != MiniRtcTurnMode::MiniRtcTurnDisabled &&
+  return server.turn && MiniRtcIsValidTurnMode(mode) && mode != MiniRtcTurnMode::MiniRtcTurnDisabled &&
          (mode != MiniRtcTurnMode::MiniRtcTurnForceUdp || !server.tcp) &&
          (mode != MiniRtcTurnMode::MiniRtcTurnForceTcp || server.tcp);
 }

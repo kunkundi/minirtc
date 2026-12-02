@@ -424,3 +424,18 @@ target("minirtc")
 --     os.rm("$(projectdir)/out/lib/*.a")
 --     os.rm("$(projectdir)/out/include/log.h")
 -- end)
+
+-- No sockets or signaling credentials are needed for the TURN policy contract.
+target("turn_policy_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/ice/turn_policy_test.cpp")
+    add_includedirs("src/api", "src/ice")
+    add_packages("nlohmann_json")
+
+target("turn_relay_probe")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/ice/turn_relay_probe.cpp")
+    add_includedirs("src/api")
+    add_packages("libnice")

@@ -9,6 +9,7 @@
 #include <array>
 #include <exception>
 #include <regex>
+#include <utility>
 
 #include "INIReader.h"
 #include "common.h"
@@ -68,10 +69,6 @@ const char* SignalStatusToString(MiniRtcSignalStatus status) {
     default:
       return "unknown";
   }
-}
-
-bool IsValidTurnMode(MiniRtcTurnMode mode) {
-  return mode >= MiniRtcTurnMode::MiniRtcTurnDisabled && mode <= MiniRtcTurnMode::MiniRtcTurnForceTcp;
 }
 
 MiniRtcVideoContentType ParseVideoContentType(const std::string& value) {
@@ -139,42 +136,24 @@ const char* VideoDegradationPreferenceToString(
   }
 }
 
-const char* TurnModeToString(MiniRtcTurnMode mode) {
-  switch (mode) {
-    case MiniRtcTurnMode::MiniRtcTurnDisabled:
-      return "disabled";
-    case MiniRtcTurnMode::MiniRtcTurnAutoUdpTcp:
-      return "auto_udp_tcp";
-    case MiniRtcTurnMode::MiniRtcTurnForceUdp:
-      return "force_udp";
-    case MiniRtcTurnMode::MiniRtcTurnForceTcp:
-      return "force_tcp";
-    default:
-      return "invalid";
-  }
-}
-
-MiniRtcTurnMode ParseTurnMode(const std::string& mode, bool legacy_enabled) {
-  if (mode.empty()) {
-    return legacy_enabled ? MiniRtcTurnMode::MiniRtcTurnAutoUdpTcp
-                          : MiniRtcTurnMode::MiniRtcTurnDisabled;
-  }
-  if (mode == "disabled" || mode == "0") {
-    return MiniRtcTurnMode::MiniRtcTurnDisabled;
-  }
-  if (mode == "auto" || mode == "auto_udp_tcp" || mode == "1") {
-    return MiniRtcTurnMode::MiniRtcTurnAutoUdpTcp;
-  }
-  if (mode == "force_udp" || mode == "2") {
-    return MiniRtcTurnMode::MiniRtcTurnForceUdp;
-  }
-  if (mode == "force_tcp" || mode == "3") {
-    return MiniRtcTurnMode::MiniRtcTurnForceTcp;
-  }
-
-  LOG_WARN("Invalid TURN mode [{}], falling back to legacy enable flag", mode);
-  return legacy_enabled ? MiniRtcTurnMode::MiniRtcTurnAutoUdpTcp
-                        : MiniRtcTurnMode::MiniRtcTurnDisabled;
+MiniRtcTurnMode ParseTurnMode(const std::string &mode, bool legacy_enabled)
+{
+    const std::pair<const char *, MiniRtcTurnMode> modes[] = {
+        {"disabled", MiniRtcTurnDisabled}, {"0", MiniRtcTurnDisabled},
+        {"auto", MiniRtcTurnAutoUdpTcp},   {"auto_udp_tcp", MiniRtcTurnAutoUdpTcp},
+        {"1", MiniRtcTurnAutoUdpTcp},      {"force_udp", MiniRtcTurnForceUdp},
+        {"2", MiniRtcTurnForceUdp},        {"force_tcp", MiniRtcTurnForceTcp},
+        {"3", MiniRtcTurnForceTcp},        {"force_udp_tcp", MiniRtcTurnForceUdpTcp},
+        {"4", MiniRtcTurnForceUdpTcp}};
+    for (const auto &entry : modes) {
+        if (mode == entry.first) {
+            return entry.second;
+        }
+    }
+    if (!mode.empty()) {
+        LOG_WARN("Invalid TURN mode [{}], falling back to legacy enable flag", mode);
+    }
+    return legacy_enabled ? MiniRtcTurnAutoUdpTcp : MiniRtcTurnDisabled;
 }
 
 }  // namespace
@@ -264,7 +243,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
     hardware_acceleration_ = params.hardware_acceleration;
     native_video_output_ = params.native_video_output;
     video_codec_ = params.video_codec;
-    if (IsValidTurnMode(params.turn_mode)) {
+    if (MiniRtcIsValidTurnMode(params.turn_mode)) {
       turn_mode_ = params.turn_mode;
     } else {
       LOG_WARN("Invalid TURN mode value [{}], disabling TURN",
@@ -330,7 +309,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
            video_content_type_ == MiniRtcVideoContentType::ScreenContent
                ? "screen_content"
                : "realtime_video");
-  LOG_INFO("TURN mode [{}]", TurnModeToString(turn_mode_));
+  LOG_INFO("TURN mode [{}]", MiniRtcTurnModeName(turn_mode_));
 
   on_receive_video_buffer_ = params.on_receive_video_buffer;
   on_receive_audio_buffer_ = params.on_receive_audio_buffer;
@@ -465,7 +444,7 @@ int PeerConnection::UpdateConnectionSettings(bool hardware_acceleration,
                                             MiniRtcVideoCodec codec,
                                             MiniRtcTurnMode turn_mode,
                                             std::optional<bool> desktop_realtime_rate_control) {
-  if (!IsValidTurnMode(turn_mode) || codec > MiniRtcVideoCodec::H265) return -1;
+  if (!MiniRtcIsValidTurnMode(turn_mode) || codec > MiniRtcVideoCodec::H265) return -1;
   std::lock_guard lock(connection_info_mutex_);
   connection_info_.hardware_acceleration = hardware_acceleration;
   connection_info_.video_codec = codec;
@@ -1248,8 +1227,7 @@ bool PeerConnection::BuildConnectionInfo(const json& message,
     LOG_WARN("No fresh ICE configuration was supplied by signaling");
     return false;
   }
-  if ((info.turn_mode == MiniRtcTurnMode::MiniRtcTurnForceUdp ||
-       info.turn_mode == MiniRtcTurnMode::MiniRtcTurnForceTcp) &&
+  if (MiniRtcIsRelayOnly(info.turn_mode) &&
       std::none_of(config.servers.begin(), config.servers.end(),
                    [&](const auto& server) {
                      return IceTurnTransportAllowed(server, info.turn_mode);

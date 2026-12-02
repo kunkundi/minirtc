@@ -20,6 +20,12 @@ package("libnice")
         "4da37e42ebe8f02229c704e83e002747b483acca09b0fc7d0c5233783d87c1dc")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "relay_diagnostics_0.1.24.patch"),
         "768eaf00e5e0c9c0a8ca4b00af3a3fba5ce6ec92708ef7904dae4dea388d6981")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "turn_udp_route_0.1.24.patch"),
+        "42648bb345fe1ab8410861f6c83da2e6947785a3a28bf993fc7ab79ff4cb7dff")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "relay_protocol_0.1.24.patch"),
+        "835f3f747d294e5c337e8ee602e1d806bab4a25f193c9b9b27d52b7e90fd4816")
+    add_configs("relay_protocol", {description = "Report the selected local TURN transport", default = true, type = "boolean", readonly = true})
+    add_configs("turn_udp_system_route_revision", {description = "Routed TURN UDP sockets preserve alternate-server support", default = "1", type = "string", readonly = true})
     if is_plat("windows", "linux", "macosx") then
         add_patches("0.1.24", path.join(os.scriptdir(), "patches", "desktop_wired_preference_0.1.24.patch"),
             "d1db779e29c029209720905a21f1c397b1cd14455fa1f846a9eea416773d1b18")

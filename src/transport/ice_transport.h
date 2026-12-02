@@ -279,6 +279,7 @@ class IceTransport {
   std::mutex selected_pair_mutex_;
   TraversalType traversal_type_ = TraversalType::TUnknown;
   std::string local_endpoint_;
+  std::string relay_protocol_;
   std::string remote_endpoint_;
   void* user_data_ = nullptr;
 
