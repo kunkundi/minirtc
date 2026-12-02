@@ -1,0 +1,2 @@
+# Preserve the original upstream license file, including its line endings.
+LICENSE.txt -text

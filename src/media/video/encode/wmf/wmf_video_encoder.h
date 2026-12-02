@@ -13,8 +13,8 @@ struct ID3D11Device;
 
 namespace minirtc {
 
-// Uses only hardware MFTs registered by the graphics driver. No vendor SDK or
-// CUDA runtime is required. Accepts packed NV12 or capture-device DXGI
+// Prefers hardware MFTs registered by the graphics driver. Windows x64 builds
+// can also use the AMD driver for H.264 fallback. Accepts packed NV12 or capture-device DXGI
 // surfaces when bound to an adapter. Outputs Annex B H.264/HEVC or low-overhead AV1 OBUs.
 class WmfVideoEncoder final : public MediaCodec {
  public:
