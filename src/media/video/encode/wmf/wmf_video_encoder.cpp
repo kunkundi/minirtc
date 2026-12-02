@@ -355,7 +355,7 @@ class WmfVideoEncoder::Impl {
     }
   }
 
-  HRESULT Configure(IMFActivate* activation, bool configure_buffer = true,
+  HRESULT Configure(IMFActivate* activation, bool configure_buffer,
                     [[maybe_unused]] bool* applied_realtime = nullptr) {
     buffer_control_requested_ = configure_buffer && buffer_duration_ms_ > 0 &&
         config_.video_content_type == MiniRtcVideoContentType::ScreenContent;
@@ -510,12 +510,12 @@ class WmfVideoEncoder::Impl {
     for (UINT32 i = 0; i < count; ++i) {
       if (!encoder_) {
         bool applied_realtime = false;
-        hr = Configure(activations[i], true, &applied_realtime);
+        hr = Configure(activations[i], !use_driver_buffer_, &applied_realtime);
         if (FAILED(hr) && applied_realtime) {
           // Some MFTs accept a property but reject the combination at start.
           Reset();
           hr = activations[i]->ShutdownObject();
-          if (SUCCEEDED(hr)) hr = Configure(activations[i]);
+          if (SUCCEEDED(hr)) hr = Configure(activations[i], !use_driver_buffer_);
         }
         if (FAILED(hr) && buffer_initialization_write_attempted_) {
           // Even an accepted optional property can make subsequent media-type
@@ -768,7 +768,8 @@ class WmfVideoEncoder::Impl {
   }
 
   HRESULT EncodeHardware(const RawFrame& raw,
-                         std::vector<EncodedFrame>& frames) {
+                         std::vector<EncodedFrame>& frames,
+                         MediaEventType& event_type) {
     if (raw.Width() != static_cast<uint32_t>(config_.init_width) ||
         raw.Height() != static_cast<uint32_t>(config_.init_height) ||
         reconfigure_) {
@@ -812,15 +813,16 @@ class WmfVideoEncoder::Impl {
         ComPtr<IMFMediaEvent> event;
         hr = event_reader_->Next(deadline, event);
         if (FAILED(hr)) return hr;
+        hr = event->GetType(&event_type);
+        if (FAILED(hr)) return hr;
         HRESULT status = S_OK;
         hr = event->GetStatus(&status);
         if (FAILED(hr)) return hr;
         if (FAILED(status)) return status;
-        MediaEventType type = MEUnknown;
-        hr = event->GetType(&type);
-        if (FAILED(hr)) return hr;
-        if (type == METransformNeedInput) ++input_credit_;
-        if (type != METransformHaveOutput) continue;
+        // Intel HEVC can signal MEError with S_OK and produce no output.
+        if (event_type == MEError) return E_FAIL;
+        if (event_type == METransformNeedInput) ++input_credit_;
+        if (event_type != METransformHaveOutput) continue;
       }
       ComPtr<IMFSample> output;
       hr = wmf::ReadOutput(encoder_.Get(), output_id_, output);
@@ -874,6 +876,7 @@ class WmfVideoEncoder::Impl {
   const int initial_buffer_duration_ms_ =
       WmfEncoderBurstControl::InitialBufferMsFromEnvironment(buffer_duration_ms_);
   WmfEncoderBurstControl burst_control_;
+  bool use_driver_buffer_ = false;
   bool buffer_initialization_write_attempted_ = false;
   bool buffer_control_requested_ = false;
   int64_t last_buffer_log_ms_ = -1;
@@ -933,6 +936,7 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
     impl_->fallback_.reset();
     impl_->using_svt_ = false;
     impl_->initialized_ = false;
+    impl_->use_driver_buffer_ = false;
     impl_->config_ = bounded;
     impl_->input_frame_rate_ = config.max_frame_rate;
     impl_->config_.init_bitrate =
@@ -983,7 +987,19 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
     if (!impl_->fallback_) {
-      const HRESULT hr = impl_->EncodeHardware(raw, frames);
+      MediaEventType event = MEUnknown;
+      HRESULT hr = impl_->EncodeHardware(raw, frames, event);
+      if (FAILED(hr) && event == MEError && impl_->codec_ == VideoCodecType::H265 &&
+          impl_->buffer_initialization_write_attempted_ && !impl_->use_driver_buffer_) {
+        // A transform can accept the buffer size at startup, then fail on a
+        // large picture. Keep its default buffer across later reconfigurations.
+        LOG_WARN("HEVC MFT reported MEError with explicit buffer sizing; "
+                 "retrying the frame with the driver default (0x{:08x})",
+                 static_cast<uint32_t>(hr));
+        impl_->use_driver_buffer_ = true;
+        impl_->reconfigure_ = true;
+        hr = impl_->EncodeHardware(raw, frames, event);
+      }
       if (SUCCEEDED(hr)) return 0;
       if (impl_->capture_device_) {
         LOG_WARN("Quick Sync surface encoding failed (0x{:08x})", static_cast<uint32_t>(hr));
