@@ -11,6 +11,7 @@
 #include <iostream>
 #include <optional>
 #include <unordered_set>
+#include <utility>
 
 #include "clock/system_clock.h"
 #include "ice_agent.h"
@@ -140,7 +141,7 @@ class IceTransport {
   int SendAnswer();
 
   int AddVideoStream(const std::string& stream_id);
-  int AddAudioStream(const std::string& stream_id);
+  int AddAudioStream(const std::string& stream_id, MiniRtcAudioContentType content_type);
   int AddDataStream(const std::string& stream_id, bool reliable);
 
   std::vector<rtp::PAYLOAD_TYPE> GetNegotiatedCapabilities();
@@ -235,7 +236,7 @@ class IceTransport {
       MiniRtcVideoDegradationPreference::MaintainResolution;
 
   std::vector<std::string> video_stream_ids_;
-  std::vector<std::string> audio_stream_ids_;
+  std::vector<std::pair<std::string, MiniRtcAudioContentType>> audio_stream_ids_;
   std::map<std::string, bool> data_stream_ids_;
 
   std::vector<std::string> remote_video_stream_ids_;

@@ -161,6 +161,12 @@ enum class MiniRtcDesktopEncodingMode : uint8_t {
   EncoderDefault = 1  ///< Use the encoder's own rate-control settings.
 };
 
+/// Local encoder application for an outgoing audio stream; not signaled.
+enum class MiniRtcAudioContentType : uint8_t {
+  Speech = 0,       ///< Legacy voice-optimized mode (default).
+  SystemAudio = 1  ///< Playback/mixed audio without the speech input filter.
+};
+
 /// Content hint supplied to video encoding and adaptation logic.
 enum class MiniRtcVideoContentType : uint8_t {
   /// Camera/video content.
@@ -839,9 +845,17 @@ MINIRTC_API int MiniRtcVerifySignal(MiniRtcPeerPtr* peer_ptr);
  */
 MINIRTC_API int MiniRtcAddVideoStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id);
 
-/// Register an outgoing audio stream. Naming, timing, ownership, and return
-/// values follow MiniRtcAddVideoStream; send PCM using MiniRtcSendAudioFrame.
+/// Register an outgoing audio stream with the legacy Speech profile.
+/// Naming, timing, ownership, and return values follow MiniRtcAddVideoStream.
 MINIRTC_API int MiniRtcAddAudioStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id);
+
+/// Register an outgoing audio stream with an explicit local encoder profile.
+/// Call before negotiation, with a unique stream name. The PCM format, Opus
+/// payload, and FEC negotiation are the same as for MiniRtcAddAudioStream.
+/// Returns -1 for an invalid peer, stream name, or content type.
+MINIRTC_API int MiniRtcAddAudioStreamWithContentType(
+    MiniRtcPeerPtr* peer_ptr, const char* stream_id,
+    MiniRtcAudioContentType content_type);
 
 /**
  * @brief Register an application-data stream before session negotiation.

@@ -674,9 +674,10 @@ int PeerConnection::AddVideoStream(const char* stream_id) {
   return 0;
 }
 
-int PeerConnection::AddAudioStream(const char* stream_id) {
+int PeerConnection::AddAudioStream(const char* stream_id,
+                                   MiniRtcAudioContentType content_type) {
   LOG_DEBUG("Add audio stream [{}]", stream_id);
-  media_stream_ids_.audio.push_back(stream_id);
+  media_stream_ids_.audio.emplace_back(stream_id, content_type);
   return 0;
 }
 
