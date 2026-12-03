@@ -6,6 +6,7 @@
 #include <dxgi.h>
 #include <strmif.h>
 #include <wrl/implements.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 
 #include "av1_temporal_unit.h"
 #include "avt/svt_av1_encoder.h"
+#include "d3d11_capture_feedback.h"
 #include "encoder_input_timing.h"
 #include "h264_bitstream_parser.h"
 #include "openh264/openh264_encoder.h"
@@ -134,7 +136,8 @@ bool ValidConfig(const MediaCodecConfig& config) {
 class WmfVideoEncoder::Impl {
  public:
   Impl(std::shared_ptr<SystemClock> clock, VideoCodecType codec, ID3D11Device* device)
-      : clock_(std::move(clock)), codec_(codec), capture_device_(device) {}
+      : clock_(std::move(clock)), codec_(codec), capture_device_(device),
+        capture_vendor_(D3D11AdapterVendorId(device)) {}
   ~Impl() {
     worker_.Call([this] {
       Reset();
@@ -144,6 +147,7 @@ class WmfVideoEncoder::Impl {
 
   void Reset() {
     event_reader_.Reset();
+    output_poll_timer_.Close();
     api_.Reset();
     wmf::ShutdownTransform(encoder_);
     surface_allocator_.Reset();
@@ -355,10 +359,9 @@ class WmfVideoEncoder::Impl {
   HRESULT Configure(IMFActivate* activation, bool configure_buffer,
                     bool* applied_tuning = nullptr) {
     WCHAR vendor[32]{};
-    const bool is_quick_sync =
-        SUCCEEDED(activation->GetString(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
-                                        vendor, ARRAYSIZE(vendor), nullptr)) &&
-        _wcsicmp(vendor, L"VEN_8086") == 0;
+    const bool has_vendor = SUCCEEDED(activation->GetString(
+        MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, vendor, ARRAYSIZE(vendor), nullptr));
+    const bool is_quick_sync = has_vendor && _wcsicmp(vendor, L"VEN_8086") == 0;
     const bool screen_content =
         config_.video_content_type == MiniRtcVideoContentType::ScreenContent;
     // Intel AVC can accept an explicit HRD size and silently truncate large
@@ -495,6 +498,13 @@ class WmfVideoEncoder::Impl {
     if (FAILED(hr)) return hr;
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     if (FAILED(hr)) return hr;
+    const bool is_amd = capture_vendor_ == kAmdAdapterVendorId ||
+                        (has_vendor && _wcsicmp(vendor, L"VEN_1002") == 0);
+    if (!event_reader_ && is_amd) {
+      output_poll_timer_.Attach(CreateWaitableTimerExW(
+          nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+          TIMER_MODIFY_STATE | SYNCHRONIZE));
+    }
     VARIANT speed{};
     const HRESULT read_hr = api_->GetValue(&CODECAPI_AVEncCommonQualityVsSpeed,
                                            &speed);
@@ -868,10 +878,25 @@ class WmfVideoEncoder::Impl {
         ++sequence_;
         return S_OK;
       }
-      if (!event_reader_)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (!event_reader_) WaitForOutputPoll();
     }
     return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+  }
+
+  void WaitForOutputPoll() {
+    // AMD's synchronous MFT can require more than one ProcessOutput call.
+    // A 1 ms sleep can consume a full scheduler tick between calls.
+    if (output_poll_timer_.IsValid()) {
+      LARGE_INTEGER delay{};
+      delay.QuadPart = -10'000;  // Relative 1 ms in 100 ns units.
+      if (SetWaitableTimerEx(output_poll_timer_.Get(), &delay, 0, nullptr,
+                             nullptr, nullptr, 0) &&
+          WaitForSingleObject(output_poll_timer_.Get(), 10) == WAIT_OBJECT_0) {
+        return;
+      }
+      output_poll_timer_.Close();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
   wmf::CodecThread worker_;
@@ -880,11 +905,14 @@ class WmfVideoEncoder::Impl {
   Av1Sequence av1_sequence_;
   Av1Packaging av1_packaging_ = Av1Packaging::Unknown;
   const ComPtr<ID3D11Device> capture_device_;
+  const UINT capture_vendor_;
   ComPtr<IMFDXGIDeviceManager> device_manager_;
   ComPtr<IMFVideoSampleAllocatorEx> surface_allocator_;
   MediaCodecConfig config_;
   ComPtr<IMFTransform> encoder_;
   ComPtr<MftEventReader> event_reader_;
+  Microsoft::WRL::Wrappers::HandleT<
+      Microsoft::WRL::Wrappers::HandleTraits::HANDLENullTraits> output_poll_timer_;
   ComPtr<ICodecAPI> api_;
   DWORD input_id_ = 0, output_id_ = 0;
   unsigned input_credit_ = 0;
@@ -1018,7 +1046,8 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
       }
       if (SUCCEEDED(hr)) return 0;
       if (impl_->capture_device_) {
-        LOG_WARN("Quick Sync surface encoding failed (0x{:08x})", static_cast<uint32_t>(hr));
+        LOG_WARN("Capture-adapter surface encoding failed (0x{:08x})",
+                 static_cast<uint32_t>(hr));
         return -1;  // The selector retries this frame on the previous path.
       }
       if (impl_->codec_ == VideoCodecType::H265) {
@@ -1134,8 +1163,12 @@ int WmfVideoEncoder::GetResolution(int* width, int* height) const {
 std::string WmfVideoEncoder::GetEncoderName() const {
   return impl_->worker_.Call([&]() -> std::string {
     if (impl_->fallback_) return impl_->fallback_->GetEncoderName();
-    return impl_->capture_device_ ? std::string("Quick Sync (") + impl_->CodecName() + ")"
-                                  : std::string("Media Foundation (") + impl_->CodecName() + ", HW)";
+    const char* codec = impl_->CodecName();
+    if (impl_->capture_vendor_ == kIntelAdapterVendorId)
+      return std::string("Quick Sync (") + codec + ")";
+    if (impl_->capture_vendor_ == kAmdAdapterVendorId)
+      return std::string("AMD Media Foundation (") + codec + ", D3D11)";
+    return std::string("Media Foundation (") + codec + ", HW)";
   });
 }
 }  // namespace minirtc

@@ -6,10 +6,6 @@
 
 #include "video_encoder_factory.h"
 
-#include <d3d11.h>
-#include <dxgi.h>
-#include <wrl/client.h>
-
 #include <chrono>
 
 #include "wmf_video_encoder.h"
@@ -18,15 +14,6 @@
 namespace minirtc {
 namespace {
 using Microsoft::WRL::ComPtr;
-
-bool IsIntelDevice(ID3D11Device* device) {
-  ComPtr<IDXGIDevice> dxgi;
-  ComPtr<IDXGIAdapter> adapter;
-  DXGI_ADAPTER_DESC desc{};
-  return SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) &&
-         SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)) &&
-         desc.VendorId == 0x8086;
-}
 
 // Negotiation precedes capture. Bind to the actual texture's device on the
 // encode queue, including after a display switch. Statistics can read the
@@ -42,7 +29,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
     if (!initial) return -1;
     ReleaseFeedback();
     observed_device_.Reset();
-    using_intel_ = false;
+    using_capture_adapter_ = false;
     retry_default_after_ = {};
     config_ = config;
     input_fps_ = config.max_frame_rate;
@@ -60,7 +47,8 @@ class WindowsCaptureEncoder final : public MediaCodec {
     auto active = Active();
     if (active) {
       const auto size = active->PrepareEncodeResolution(w, h);
-      if (size.first || !using_intel_) return size;
+      if (size.first || !using_capture_adapter_) return size;
+      if (feedback_) feedback_->RequestCpuFrames();
     }
     if (RestoreDefault(w, h)) return Active()->PrepareEncodeResolution(w, h);
     return {};
@@ -74,7 +62,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
       if (!RestoreDefault(raw.Width(), raw.Height())) return -1;
       active = Active();
     }
-    if (using_intel_) {
+    if (using_capture_adapter_) {
       if (EncodeWith(*active, raw, callback) == 0) return 0;
       if (feedback_) feedback_->RequestCpuFrames();
       if (!RestoreDefault(raw.Width(), raw.Height())) return -1;
@@ -160,7 +148,8 @@ class WindowsCaptureEncoder final : public MediaCodec {
     if (!frame || frame->type != MiniRtcNativeVideoFrameD3D11Nv12) {
       // Keep the MFT for short cursor-composition gaps. A sustained switch to
       // WGC/GDI or a CPU-only output should return to normal backend selection.
-      if (using_intel_ && Clock::now() - last_texture_ >= std::chrono::seconds(1)) {
+      if (using_capture_adapter_ &&
+          Clock::now() - last_texture_ >= std::chrono::seconds(1)) {
         observed_device_.Reset();
         RestoreDefault(w, h);
       }
@@ -172,7 +161,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
     texture->GetDevice(&device);
     if (device.Get() == observed_device_.Get()) return;
     observed_device_ = device;  // Retry a failed probe only on a new capture device.
-    if (IsIntelDevice(device.Get())) {
+    if (UsesCaptureAdapterMft(D3D11AdapterVendorId(device.Get()))) {
       auto feedback = D3D11CaptureFeedback::Find(device.Get());
       auto candidate = std::make_shared<WmfVideoEncoder>(clock_, codec_, device.Get());
       auto config = config_;
@@ -183,20 +172,20 @@ class WindowsCaptureEncoder final : public MediaCodec {
         ReleaseFeedback();
         feedback_ = std::move(feedback);
         if (feedback_) feedback_->EncoderStarted();
+        LOG_INFO("Using capture-adapter encoder [{}]", candidate->GetEncoderName());
         std::atomic_store(&active_, std::shared_ptr<MediaCodec>(std::move(candidate)));
-        using_intel_ = true;
-        LOG_INFO("Using capture-adapter Intel Quick Sync encoder");
+        using_capture_adapter_ = true;
         return;
       }
       if (feedback) feedback->RequestCpuFrames();
-      LOG_WARN("Capture-adapter Quick Sync unavailable; using the default Windows encoder");
+      LOG_WARN("Capture-adapter MFT unavailable; using the default Windows encoder");
     }
-    if (using_intel_) RestoreDefault(w, h);
+    if (using_capture_adapter_) RestoreDefault(w, h);
   }
 
   bool RestoreDefault(int w, int h) {
     ReleaseFeedback();
-    using_intel_ = false;
+    using_capture_adapter_ = false;
     if (!Active() && Clock::now() < retry_default_after_) return false;
     auto config = config_;
     config.init_width = w;
@@ -220,7 +209,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
   ComPtr<ID3D11Device> observed_device_;
   ComPtr<D3D11CaptureFeedback> feedback_;
   int input_fps_ = 0;
-  bool using_intel_ = false;
+  bool using_capture_adapter_ = false;
   using Clock = std::chrono::steady_clock;
   Clock::time_point last_texture_{}, retry_default_after_{};
 };
