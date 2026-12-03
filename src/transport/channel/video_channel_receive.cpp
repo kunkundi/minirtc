@@ -82,10 +82,6 @@ void VideoChannelReceive::Destroy() {
 }
 
 int VideoChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
-  if (ice_io_statistics_) {
-    ice_io_statistics_->UpdateVideoInboundBytes((uint32_t)size);
-  }
-
   if (rtp_video_receiver_) {
     if (size < kFixedHeaderSize) {
       LOG_ERROR("Received RTP packet is too small, size={}", size);
