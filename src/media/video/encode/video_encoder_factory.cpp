@@ -27,6 +27,11 @@
 
 #include "log.h"
 
+#if defined(_WIN32) && defined(MINIRTC_USE_AMF)
+#include "amf/amf_video_encoder.h"
+#include "d3d11_capture_feedback.h"
+#endif
+
 namespace minirtc {
 
 VideoEncoderFactory::VideoEncoderFactory() {}
@@ -156,6 +161,22 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
 }
 
 #ifdef _WIN32
+std::pair<std::shared_ptr<MediaCodec>, bool> VideoEncoderFactory::CreateWindowsCaptureAdapterEncoder(
+    const std::shared_ptr<SystemClock>& clock, const MediaCodecConfig& config,
+    VideoCodecType codec_type, ID3D11Device* device, bool try_amf) {
+  if (!device) return {};
+#if defined(MINIRTC_USE_AMF)
+  if (try_amf && D3D11AdapterVendorId(device) == kAmdAdapterVendorId) {
+    if (auto encoder = CreateAmfVideoEncoder(clock, codec_type, device, config))
+      return {std::move(encoder), true};
+  }
+#else
+  (void)try_amf;
+#endif
+  auto wmf = TryInitEncoder(std::make_unique<WmfVideoEncoder>(clock, codec_type, device), config);
+  return {std::move(wmf), false};
+}
+
 std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsDefaultEncoder(
     std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config, VideoCodecType codec_type) {
 #if MINIRTC_HAS_CUDA_ENCODER

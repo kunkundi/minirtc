@@ -1,0 +1,15 @@
+#ifndef _AMF_VIDEO_ENCODER_H_
+#define _AMF_VIDEO_ENCODER_H_
+
+#include "video_encoder_factory.h"
+
+struct ID3D11Device;
+
+namespace minirtc {
+
+std::shared_ptr<MediaCodec> CreateAmfVideoEncoder(
+    const std::shared_ptr<SystemClock>& clock, VideoCodecType codec,
+    ID3D11Device* device, const MediaCodecConfig& config);
+
+}  // namespace minirtc
+#endif

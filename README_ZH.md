@@ -44,6 +44,10 @@ SVT-AV1 软件编码在「平衡」模式下，目标超过 60 FPS 时使用 M10
 
 原生输出随后端使用 CPU NV12、CUDA NV12、Apple `CVPixelBuffer` 或 Android MediaCodec 缓冲区，不代表每条路径都零拷贝。详见 [编码工厂](src/media/video/encode/video_encoder_factory.cpp)、[解码工厂](src/media/video/decode/video_decoder_factory.cpp) 和 [帧生命周期](docs/INTEGRATION.md#frames)。
 
+### Windows AMD AMF 编码
+
+Windows x64 构建可通过 `xmake f --AMD_AMF_SDK_DIR=<AMF SDK 仓库路径>` 启用原生 AMF。已验证 SDK `v1.4.35`。AMF 运行时由 AMD 显卡驱动提供。收到 AMD 采集设备的 D3D11 NV12 纹理后，编码工厂尝试在同一设备上使用 AMF 编码 H.264、HEVC 或 AV1。初始化或编码失败时优先回退到同一采集设备的 WMF，随后使用既有的 Windows 回退路径。
+
 ### Windows Media Foundation 编码缓冲
 
 ScreenContent 的可选 `CODECAPI_AVEncCommonBufferSize` 配置与平均码率、真实 PTS、无 B 帧和发送准入相互独立。以下环境变量须在启动进程前设置：

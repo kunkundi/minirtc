@@ -14,6 +14,12 @@ option("MINIRTC_ENABLE_AOM")
     set_description("Build the optional libaom codec backends (AV1 software fallback uses SVT-AV1 and dav1d)")
 option_end()
 
+option("AMD_AMF_SDK_DIR")
+    set_default("")
+    set_showmenu(true)
+    set_description("Enable Windows x64 AMD AMF encoding with this AMF SDK checkout")
+option_end()
+
 option("CUDA_DIR")
     set_default("")
     set_showmenu(true)
@@ -278,6 +284,18 @@ target("media")
         add_syslinks("native_media_codecbase", "native_media_core", "native_media_vdec", "hilog_ndk.z", {public = true})
     end
     if is_os("windows") then
+        local amf_sdk = get_config("AMD_AMF_SDK_DIR")
+        if is_arch("x64") and amf_sdk and amf_sdk ~= "" then
+            local amf_include = path.join(amf_sdk, "amf/public/include")
+            on_load(function ()
+                local sdk = get_config("AMD_AMF_SDK_DIR")
+                assert(os.isfile(path.join(sdk, "amf/public/include/components/VideoEncoderAV1.h")),
+                    "AMD_AMF_SDK_DIR must point to an AMD AMF SDK checkout (tested with v1.4.35)")
+            end)
+            add_sysincludedirs(amf_include)
+            add_defines("MINIRTC_USE_AMF=1")
+            add_files("src/media/video/encode/amf/*.cpp")
+        end
         add_files("src/media/wmf/*.cpp",
         "src/media/video/encode/wmf/*.cpp",
         "src/media/video/encode/*.cpp",
