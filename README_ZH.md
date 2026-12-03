@@ -46,7 +46,11 @@ SVT-AV1 软件编码在「平衡」模式下，目标超过 60 FPS 时使用 M10
 
 ### Windows Media Foundation 编码缓冲
 
-ScreenContent 的可选 `CODECAPI_AVEncCommonBufferSize` 配置与平均码率、真实 PTS、无 B 帧和发送准入相互独立。以下环境变量须在启动进程前设置：
+Intel Quick Sync 编码 H.264 和 H.265 桌面画面时，由驱动决定缓冲大小。如果驱动用 `S_FALSE` 拒绝运行中调整码率，MiniRTC 会合并调节请求，在两帧之间应用新码率，再以关键帧恢复输出。
+
+在「画质优先」模式下，如果实际进入编码器的帧率持续明显低于设定值，Quick Sync 会调整每帧的码量。帧率调整优先与已有的码率切换或关键帧合并。采集上限仍保留，运动恢复时可以回到原先的帧率。
+
+其他 Media Foundation 桌面编码器可在进程启动前通过以下变量设置 `CODECAPI_AVEncCommonBufferSize`。缓冲大小与平均码率、发送准入分别控制。
 
 | 变量 | 行为 |
 | --- | --- |

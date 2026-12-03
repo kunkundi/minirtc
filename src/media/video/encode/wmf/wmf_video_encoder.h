@@ -30,6 +30,7 @@ class WmfVideoEncoder final : public MediaCodec {
   int ForceIdr() override;
   int SetTargetBitrate(int bitrate) override;
   int SetTargetFrameRate(int frame_rate) override;
+  void UpdateCaptureFrameRateLimit(int frame_rate);
   bool SupportsInputFrameRateUpdates() const override;
   bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override;
   int SetInputFrameRate(int frame_rate) override;

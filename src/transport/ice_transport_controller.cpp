@@ -3262,6 +3262,7 @@ int IceTransportController::UpdateVideoSettings(
       int width = 0;
       int height = 0;
       bool speed_priority = false;
+      std::function<void()> apply_frame_rate_limit;
     };
     std::vector<PreparedEncoder> encoders;
     std::vector<std::shared_ptr<MediaCodec>> retired_encoders;
@@ -3273,6 +3274,8 @@ int IceTransportController::UpdateVideoSettings(
       return;
     }
     const auto& current_config = self->media_config_;
+    const bool frame_rate_only = self->video_quality_ == quality &&
+        current_config.video_degradation_preference == preference;
     ResolutionAdapter adapter(quality, frame_rate, current_config.video_content_type,
                               preference);
     for (auto& [name, context] : self->stream_senders_) {
@@ -3298,6 +3301,11 @@ int IceTransportController::UpdateVideoSettings(
       // Apply settings and invalidate queued frames for every display, but
       // only recreate an encoder if this display has already needed one.
       if (!prepared.previous) continue;
+      if (frame_rate_only) {
+        prepared.apply_frame_rate_limit =
+            prepared.previous->PrepareFrameRateLimitUpdate(frame_rate);
+        if (prepared.apply_frame_rate_limit) continue;
+      }
       prepared.codec = VideoEncoderFactory::CreateInitializedVideoEncoder(
           self->clock_, prepared.config, self->video_codec_hardware_,
           self->video_codec_type_);
@@ -3341,6 +3349,9 @@ int IceTransportController::UpdateVideoSettings(
     for (auto& prepared : encoders) {
       const auto& name = prepared.name;
       auto& context = prepared.context;
+      // Frames already admitted remain valid on the same encoder. Preserve
+      // its reference pictures, bitrate budget and pending recovery requests.
+      if (prepared.apply_frame_rate_limit) continue;
       if (prepared.previous) {
         retired_encoders.push_back(std::move(context->codec));
         context->codec = std::move(prepared.codec);
@@ -3388,6 +3399,13 @@ int IceTransportController::UpdateVideoSettings(
       self->FullIntraRequest(name);
     }
     lock.unlock();
+    for (auto& prepared : encoders) {
+      if (prepared.apply_frame_rate_limit) {
+        prepared.apply_frame_rate_limit();
+        LOG_INFO("Updated video frame-rate limit in place: stream={} fps={}",
+                 prepared.name, frame_rate);
+      }
+    }
     encoders.clear();
     retired_encoders.clear();
     LOG_INFO("Live video settings: quality={}, fps={}, preference={}",

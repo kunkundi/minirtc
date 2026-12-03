@@ -105,6 +105,18 @@ class WindowsCaptureEncoder final : public MediaCodec {
     auto active = Active();
     return active ? active->SetTargetFrameRate(fps) : -1;
   }
+  std::function<void()> PrepareFrameRateLimitUpdate(int fps) override {
+    if (!using_intel_ || fps <= 0 || fps > 240 ||
+        config_.video_content_type != MiniRtcVideoContentType::ScreenContent ||
+        (codec_ != VideoCodecType::H264 && codec_ != VideoCodecType::H265))
+      return {};
+    auto intel = std::static_pointer_cast<WmfVideoEncoder>(Active());
+    return [this, intel, fps] {
+      config_.max_frame_rate = fps;
+      input_fps_ = std::min(input_fps_, fps);
+      intel->UpdateCaptureFrameRateLimit(fps);
+    };
+  }
   int SetInputFrameRate(int fps) override {
     if (fps > 0 && fps <= 240) input_fps_ = fps;
     auto active = Active();

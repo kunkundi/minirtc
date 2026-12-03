@@ -174,6 +174,12 @@ class MediaCodec {
   // FPS. Unsupported encoders retain their configured rate.
   virtual int SetTargetFrameRate(int frame_rate) { return -1; }
 
+  // Prepare a ceiling-only update on the encode queue. An empty callback
+  // requires a replacement encoder. Apply only after all streams are ready.
+  virtual std::function<void()> PrepareFrameRateLimitUpdate(int frame_rate) {
+    return {};
+  }
+
   // Advisory rate of frames actually admitted to Encode(), independent of the
   // configured capture ceiling. Implementations must not rebuild their codec
   // for routine measurement updates. Unsupported encoders keep their settings.
