@@ -1,0 +1,98 @@
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -3103,6 +3103,76 @@
+       agent_to_turn_socket_compatibility (agent));
+ }
+ 
++/* TURN is a connection to a server, not a direct host candidate. Let its
++ * dedicated UDP socket follow the system route (including VPN/TUN), while
++ * leaving direct/STUN candidate sockets bound to their owning interfaces. */
++static NiceSocket *
++priv_create_routed_turn_udp_socket (NiceAgent *agent, const NiceAddress *server)
++{
++    NiceAddress local;
++    union { struct sockaddr_storage storage; struct sockaddr address; } native;
++    GSocketAddress *destination = NULL, *source = NULL;
++    GError *error = NULL;
++    NiceSocket *socket;
++
++    nice_address_init (&local);
++    nice_address_set_from_string (&local, nice_address_ip_version (server) == 6 ? "::" : "0.0.0.0");
++    socket = nice_udp_bsd_socket_new (agent->main_context, &local, agent->recv_tos, &error);
++    if (!socket) {
++        goto done;
++    }
++    nice_address_copy_to_sockaddr (server, &native.address);
++    destination = g_socket_address_new_from_native (&native.address, sizeof (native));
++    if (!destination || !g_socket_connect (socket->fileno, destination, NULL, &error)) {
++        goto failed;
++    }
++    source = g_socket_get_local_address (socket->fileno, &error);
++    if (!source || !g_socket_address_to_native (source, &native.address, sizeof (native), &error)) {
++        goto failed;
++    }
++    nice_address_set_from_sockaddr (&local, &native.address);
++    nice_address_set_port (&local, 0);
++    /* The route probe never sends packets. The actual TURN socket stays
++     * unconnected so ALTERNATE-SERVER replies are not filtered by the kernel. */
++    nice_socket_free (socket);
++    socket = nice_udp_bsd_socket_new (agent->main_context, &local, agent->recv_tos, &error);
++    goto done;
++
++failed:
++    nice_socket_free (socket);
++    socket = NULL;
++done:
++    if (error) {
++        nice_debug ("TURN UDP route socket failed: %s", error->message);
++    }
++    g_clear_error (&error);
++    g_clear_object (&source);
++    g_clear_object (&destination);
++    return socket;
++}
++
++/* Several host interfaces may discover the same endpoint. A routed TURN
++ * allocation is owned by the component, not replicated for every host IP. */
++static gboolean
++priv_has_routed_turn_udp (NiceAgent *agent, NiceComponent *component, TurnServer *turn)
++{
++    GSList *item;
++    for (item = agent->discovery_list; item; item = item->next) {
++        const CandidateDiscovery *discovery = item->data;
++        if (discovery->stream_id == component->stream_id &&
++            discovery->component_id == component->id && discovery->turn == turn) {
++            return TRUE;
++        }
++    }
++    for (item = component->local_candidates; item; item = item->next) {
++        const NiceCandidateImpl *candidate = item->data;
++        if (candidate->c.type == NICE_CANDIDATE_TYPE_RELAYED && candidate->turn == turn) {
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
+ static void
+ priv_add_new_candidate_discovery_turn (NiceAgent *agent,
+     NiceSocket *nicesock, TurnServer *turn,
+@@ -3121,7 +3191,17 @@
+     if (agent->use_ice_udp == FALSE || turn_tcp == TRUE) {
+       goto skip;
+     }
+-    if (agent->compatibility == NICE_COMPATIBILITY_GOOGLE) {
++    if (agent->compatibility == NICE_COMPATIBILITY_RFC5245) {
++      if (priv_has_routed_turn_udp (agent, component, turn)) {
++        goto skip;
++      }
++      nicesock = priv_create_routed_turn_udp_socket (agent, &turn->server);
++      if (!nicesock) {
++        goto skip;
++      }
++      _priv_set_socket_tos (agent, nicesock, stream->tos);
++      nice_component_attach_socket (component, nicesock);
++    } else if (agent->compatibility == NICE_COMPATIBILITY_GOOGLE) {
+       NiceAddress addr = nicesock->addr;
+       NiceSocket *new_socket;
+       nice_address_set_port (&addr, 0);

@@ -111,7 +111,27 @@ enum MiniRtcTurnMode : uint8_t {
   MiniRtcTurnForceUdp,
   /// Relay-only candidates using TURN/TCP.
   MiniRtcTurnForceTcp,
+  /// Relay-only candidates using all server-issued TURN transports (UDP preferred).
+  MiniRtcTurnForceUdpTcp,
 };
+
+/// Validate before narrowing a persisted or IPC integer to the uint8_t enum.
+inline constexpr bool MiniRtcIsValidTurnMode(int64_t mode)
+{
+    return mode >= MiniRtcTurnDisabled && mode <= MiniRtcTurnForceUdpTcp;
+}
+
+/// Candidate policy is independent of the available server-issued transports.
+inline constexpr bool MiniRtcIsRelayOnly(MiniRtcTurnMode mode)
+{
+    return mode == MiniRtcTurnForceUdp || mode == MiniRtcTurnForceTcp || mode == MiniRtcTurnForceUdpTcp;
+}
+
+inline constexpr const char *MiniRtcTurnModeName(MiniRtcTurnMode mode)
+{
+    constexpr const char *names[] = {"disabled", "auto_udp_tcp", "force_udp", "force_tcp", "force_udp_tcp"};
+    return MiniRtcIsValidTurnMode(mode) ? names[mode] : "invalid";
+}
 
 /// Detailed join rejection category from signaling error_code or legacy reason.
 enum class MiniRtcJoinFailureKind : uint8_t {
@@ -392,6 +412,10 @@ typedef struct MiniRtcNetTrafficStats {
   /// Both are empty for relay paths and before a pair is selected.
   char local_endpoint[64] = {};
   char remote_endpoint[64] = {};
+  /// Transport from this peer to the selected TURN allocation: UDP, TCP or TLS.
+  /// Empty before selection, on direct paths, or when only the remote peer relays.
+  /// This is not the relay candidate's peer-side transport or the proxy tunnel.
+  char relay_protocol[8] = {};
 } MiniRtcNetTrafficStats;
 
 // -----------------------------------------------------------------------------

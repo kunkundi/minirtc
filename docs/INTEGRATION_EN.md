@@ -192,6 +192,7 @@ After negotiating this capability, MiniRTC rejects missing, invalid, or expired 
 | `MiniRtcTurnAutoUdpTcp` | Direct candidates plus TURN UDP / TCP fallback |
 | `MiniRtcTurnForceUdp` | TURN UDP relay only |
 | `MiniRtcTurnForceTcp` | TURN TCP relay only |
+| `MiniRtcTurnForceUdpTcp` | Relay-only using server-issued UDP / TCP; prefer viable UDP candidates |
 
 - With the current CrossDesk Server, login and negotiation messages carry temporary TURN credentials. MiniRTC validates `host`, `port`, `username`, `password`, and `expires_at` on receipt, then updates configuration for subsequent connections. Do not embed `COTURN_AUTH_SECRET` in the application.
 - The example leaves static TURN endpoints and credentials empty and uses server-issued values. Relay connections require correctly configured Coturn, a reachable advertised address, and valid credentials. `MiniRtcTurnAutoUdpTcp` does not deploy a relay service.
@@ -224,3 +225,7 @@ With `use_cfg_file=true`, server and media settings are read from the INI file a
 The current [xmake.lua](../xmake.lua) defines static-library and object targets, with no directly runnable targets registered for `tests/`. In particular, the [old PeerConnection sample](../tests/peerconnection/host.cpp) uses removed APIs and should not be treated as a current integration tutorial or a runnable example.
 
 Validate on the target platform with two-peer login, direct / forced TURN sessions, media and data transfer, and teardown/reconnection. Compiling against the public header does not replace network and media tests. See CrossDesk's [desktop integration](https://github.com/kunkundi/crossdesk/blob/HEAD/apps/desktop/src/gui/runtime/gui_runtime.cpp) and [iOS bridge](https://github.com/kunkundi/crossdesk/blob/HEAD/apps/ios/CrossDeskMobile/Bridge/CrossDeskRTCBridge.h) for application code.
+
+### Selected relay protocol
+
+`MiniRtcNetTrafficStats::relay_protocol` reports the selected local client-to-TURN transport (`UDP`, `TCP`, or `TLS`). It is empty before selection, on a direct path, or when only the remote peer relays. Do not infer it from `NiceCandidate::transport`, the configured list, or the outer VPN transport. Rebuild all consumers when updating this statistics struct.

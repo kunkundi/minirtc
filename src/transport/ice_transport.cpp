@@ -55,6 +55,23 @@ const char* CandidateTransportName(NiceCandidateTransport transport) {
   return "unknown";
 }
 
+const char* CandidateRelayProtocol(const NiceCandidate* candidate)
+{
+    NiceRelayType type;
+    if (!nice_candidate_relay_type(candidate, &type)) {
+        return "";
+    }
+    switch (type) {
+        case NICE_RELAY_TYPE_TURN_UDP:
+            return "UDP";
+        case NICE_RELAY_TYPE_TURN_TCP:
+            return "TCP";
+        case NICE_RELAY_TYPE_TURN_TLS:
+            return "TLS";
+    }
+    return "";
+}
+
 std::string CandidateAddress(const NiceAddress& address) {
   char ip[NICE_ADDRESS_STRING_LEN] = {};
   nice_address_to_string(&address, ip);
@@ -558,6 +575,7 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
            CandidateTransportName(local->transport),
            CandidateTypeName(remote->type),
            CandidateTransportName(remote->transport));
+  LOG_INFO("Selected local TURN transport: {}", CandidateRelayProtocol(local));
   const auto local_address = CandidateAddress(local->addr);
   const auto remote_address = CandidateAddress(remote->addr);
   LOG_DEBUG("Selected ICE addresses: local={} remote={}", local_address, remote_address);
@@ -569,6 +587,7 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     previous = traversal_type_;
     traversal_type_ = relay ? TraversalType::TRelay : TraversalType::TP2P;
     local_endpoint_ = relay ? "" : local_address;
+    relay_protocol_ = CandidateRelayProtocol(local);
     remote_endpoint_ = relay ? "" : remote_address;
   }
   if (on_selected_route_ && previous != (relay ? TraversalType::TRelay : TraversalType::TP2P))
@@ -612,6 +631,7 @@ void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
   {
     std::lock_guard lock(selected_pair_mutex_);
     mode = static_cast<MiniRtcTraversalMode>(traversal_type_);
+    std::snprintf(stats.relay_protocol, sizeof(stats.relay_protocol), "%s", relay_protocol_.c_str());
     std::snprintf(stats.local_endpoint, sizeof(stats.local_endpoint), "%s",
                   local_endpoint_.c_str());
     std::snprintf(stats.remote_endpoint, sizeof(stats.remote_endpoint), "%s",
