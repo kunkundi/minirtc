@@ -4,6 +4,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <wrl/wrappers/corewrappers.h>
+#include <libyuv.h>
 
 #include <components/VideoEncoderAV1.h>
 #include <components/VideoEncoderHEVC.h>
@@ -182,9 +183,7 @@ class AmfVideoEncoder final : public MediaCodec {
     const int width = static_cast<int>(raw.Width()), height = static_cast<int>(raw.Height());
     if ((!component_ || size_ != std::make_pair(width, height)) && !Configure(width, height)) return -1;
     amf::AMFSurfacePtr surface;
-    if (context_->AllocSurface(amf::AMF_MEMORY_DX11, amf::AMF_SURFACE_NV12,
-                              width, height, &surface) != AMF_OK ||
-        !FillSurface(raw, surface)) return -1;
+    if (!FillSurface(raw, surface)) return -1;
     const auto timing = sample_clock_.Next(raw.CapturedTimestamp(), clock_->CurrentTimeUs(), frame_rate_);
     surface->SetPts(timing.time_100ns);
     surface->SetDuration(timing.duration_100ns);
@@ -197,7 +196,8 @@ class AmfVideoEncoder final : public MediaCodec {
       const auto poll_started = Clock::now();
       const auto result = component_->QueryOutput(&data);
       if (result == AMF_OK && data) break;
-      if (result != AMF_REPEAT && result != AMF_OK && result != AMF_NEED_MORE_INPUT) return -1;
+      // Waiting cannot make progress if the encoder needs another input.
+      if (result != AMF_REPEAT && result != AMF_OK) return -1;
       if (Clock::now() - poll_started < std::chrono::microseconds(500)) WaitForOutput();
     }
     if (!data || data->GetPts() != timing.time_100ns) return -1;
@@ -310,7 +310,13 @@ class AmfVideoEncoder final : public MediaCodec {
     return 0;
   }
 
-  bool FillSurface(const RawFrame& raw, amf::AMFSurface* surface) {
+  bool FillSurface(const RawFrame& raw, amf::AMFSurfacePtr& surface) {
+    const auto* native = raw.NativeFrame();
+    if (!native) return UploadCpuSurface(raw, surface);
+    if (native->type != MiniRtcNativeVideoFrameD3D11Nv12 ||
+        context_->AllocSurface(amf::AMF_MEMORY_DX11, amf::AMF_SURFACE_NV12,
+                               raw.Width(), raw.Height(), &surface) != AMF_OK)
+      return false;
     auto* plane = surface ? surface->GetPlaneAt(0) : nullptr;
     if (!plane) return false;
     auto* target = static_cast<ID3D11Texture2D*>(plane->GetNative());
@@ -319,28 +325,46 @@ class AmfVideoEncoder final : public MediaCodec {
     target->GetDesc(&desc);
     if (desc.Format != DXGI_FORMAT_NV12 || desc.Width < raw.Width() || desc.Height < raw.Height()) return false;
     const D3D11_BOX box{0, 0, 0, raw.Width(), raw.Height(), 1};
-    if (const auto* native = raw.NativeFrame()) {
-      if (native->type != MiniRtcNativeVideoFrameD3D11Nv12) return false;
-      auto* texture = static_cast<ID3D11Texture2D*>(native->payload.d3d11_nv12.texture);
-      ComPtr<ID3D11Device> source_device;
-      texture->GetDevice(&source_device);
-      texture->GetDesc(&desc);
-      ComPtr<IDXGIKeyedMutex> sync;
-      if (source_device.Get() != device_.Get() || desc.Format != DXGI_FORMAT_NV12 ||
-          desc.Width != raw.Width() || desc.Height != raw.Height() ||
-          FAILED(texture->QueryInterface(IID_PPV_ARGS(&sync))) || sync->AcquireSync(0, 100) != S_OK)
-        return false;
-      // The encoder may keep its input for reference frames. Copy into an
-      // AMF-owned surface before handing the capture slot back to its pool.
-      immediate_->CopySubresourceRegion(target, 0, 0, 0, 0, texture, 0, &box);
-      if (FAILED(sync->ReleaseSync(0))) return false;
-    } else {
-      size_t bytes = 0;
-      if (!raw.Buffer() || !GetNv12FrameSize(raw.Width(), raw.Height(), &bytes) || raw.Size() < bytes)
-        return false;
-      immediate_->UpdateSubresource(target, 0, &box, raw.Buffer(), raw.Width(), 0);
-    }
-    return SUCCEEDED(device_->GetDeviceRemovedReason());
+    auto* texture = static_cast<ID3D11Texture2D*>(native->payload.d3d11_nv12.texture);
+    ComPtr<ID3D11Device> source_device;
+    texture->GetDevice(&source_device);
+    texture->GetDesc(&desc);
+    ComPtr<IDXGIKeyedMutex> sync;
+    if (source_device.Get() != device_.Get() || desc.Format != DXGI_FORMAT_NV12 ||
+        desc.Width != raw.Width() || desc.Height != raw.Height() ||
+        FAILED(texture->QueryInterface(IID_PPV_ARGS(&sync))) || sync->AcquireSync(0, 100) != S_OK)
+      return false;
+    // The encoder may keep its input for reference frames. Copy into an
+    // AMF-owned surface before handing the capture slot back to its pool.
+    immediate_->CopySubresourceRegion(target, 0, 0, 0, 0, texture, 0, &box);
+    return SUCCEEDED(sync->ReleaseSync(0)) && SUCCEEDED(device_->GetDeviceRemovedReason());
+  }
+
+  bool UploadCpuSurface(const RawFrame& raw, amf::AMFSurfacePtr& surface) {
+    const int width = static_cast<int>(raw.Width());
+    const int height = static_cast<int>(raw.Height());
+    const auto* pixels = raw.Buffer();
+    size_t bytes = 0;
+    if (!pixels || !GetNv12FrameSize(raw.Width(), raw.Height(), &bytes) || raw.Size() < bytes ||
+        context_->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_NV12,
+                               width, height, &surface) != AMF_OK || !surface)
+      return false;
+
+    auto* y = surface->GetPlaneAt(0);
+    auto* uv = surface->GetPlaneAt(1);
+    if (!y || !uv || y->GetHPitch() < width || uv->GetHPitch() < width ||
+        y->GetHeight() < height || uv->GetHeight() < height / 2)
+      return false;
+    auto* y_pixels = static_cast<uint8_t*>(y->GetNative());
+    auto* uv_pixels = static_cast<uint8_t*>(uv->GetNative());
+    if (!y_pixels || !uv_pixels) return false;
+
+    // AMF owns the plane offsets and padding, including during the DX11 upload.
+    const auto* source_uv = pixels + static_cast<size_t>(width) * height;
+    return libyuv::NV12Copy(pixels, width, source_uv, width, y_pixels, y->GetHPitch(),
+                            uv_pixels, uv->GetHPitch(), width, height) == 0 &&
+           surface->Convert(amf::AMF_MEMORY_DX11) == AMF_OK &&
+           SUCCEEDED(device_->GetDeviceRemovedReason());
   }
 
   bool RequestKeyFrame(amf::AMFSurface* surface) const {
