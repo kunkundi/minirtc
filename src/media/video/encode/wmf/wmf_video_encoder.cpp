@@ -166,15 +166,12 @@ class WmfVideoEncoder::Impl {
   }
 
   void ConfigureBufferControl(const char* phase, bool verify_current) {
+    if (!buffer_control_requested_) return;
     // Capability and writability are configuration-dependent. An optional
     // property rejected before media types are negotiated must not poison the
     // live encoder. These three initialization phases are the only retries;
     // frame processing retains the bounded dynamic failure cache.
-    const bool requested =
-        config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
-        buffer_duration_ms_ > 0;
-    const HRESULT support_hr = requested && api_
-        ? api_->IsSupported(&CODECAPI_AVEncCommonBufferSize) : E_NOTIMPL;
+    const HRESULT support_hr = api_->IsSupported(&CODECAPI_AVEncCommonBufferSize);
     const bool supported = support_hr == S_OK;
     HRESULT range_hr = E_NOTIMPL;
     VARTYPE minimum_type = VT_EMPTY, maximum_type = VT_EMPTY,
@@ -201,14 +198,14 @@ class WmfVideoEncoder::Impl {
     burst_control_.Configure(supported, range);
     LOG_DEBUG("WMF encoder burst control: phase={} buffer_ms={} "
               "initial_buffer_ms={} recovery_buffer_ms={} "
-              "target_bps={} requested={} supported={} "
+              "target_bps={} supported={} "
               "support_status=0x{:08x} range_known={} range_min={} "
               "range_max={} range_step={} range_status=0x{:08x} "
               "range_types={}/{}/{}",
               phase, buffer_duration_ms_, initial_buffer_duration_ms_,
               std::max(buffer_duration_ms_,
                        WmfEncoderBurstControl::kRecoveryBufferMs),
-              config_.init_bitrate, requested, supported,
+              config_.init_bitrate, supported,
               static_cast<uint32_t>(support_hr),
               range.has_value(), range ? range->minimum : 0,
               range ? range->maximum : 0, range ? range->step : 0,
@@ -355,10 +352,19 @@ class WmfVideoEncoder::Impl {
     }
   }
 
-  HRESULT Configure(IMFActivate* activation, bool configure_buffer = true,
-                    [[maybe_unused]] bool* applied_realtime = nullptr) {
-    buffer_control_requested_ = configure_buffer && buffer_duration_ms_ > 0 &&
+  HRESULT Configure(IMFActivate* activation, bool configure_buffer,
+                    bool* applied_tuning = nullptr) {
+    WCHAR vendor[32]{};
+    const bool is_quick_sync =
+        SUCCEEDED(activation->GetString(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
+                                        vendor, ARRAYSIZE(vendor), nullptr)) &&
+        _wcsicmp(vendor, L"VEN_8086") == 0;
+    const bool screen_content =
         config_.video_content_type == MiniRtcVideoContentType::ScreenContent;
+    // Intel AVC can accept an explicit HRD size and silently truncate large
+    // frames. Leave buffering to the driver, including after bitrate changes.
+    buffer_control_requested_ = configure_buffer && buffer_duration_ms_ > 0 &&
+        screen_content && !(is_quick_sync && codec_ == VideoCodecType::H264);
     if (!buffer_control_requested_) burst_control_.Reset(0);
     HRESULT hr = activation->ActivateObject(IID_PPV_ARGS(&encoder_));
     if (FAILED(hr)) return hr;
@@ -404,12 +410,12 @@ class WmfVideoEncoder::Impl {
                  eAVEncCommonRateControlMode_CBR);
     if (FAILED(hr)) return hr;
 #ifdef CODECAPI_AVEncVideoEnableSpatialAdaptiveQuantization
-    if (applied_realtime && config_.UseDesktopRealtimeRateControl() &&
+    if (applied_tuning && config_.UseDesktopRealtimeRateControl() &&
         api_->IsSupported(&CODECAPI_AVEncVideoEnableSpatialAdaptiveQuantization) == S_OK) {
       VARIANT aq{};
       aq.vt = VT_BOOL;
       aq.boolVal = VARIANT_FALSE;
-      *applied_realtime = SUCCEEDED(api_->SetValue(
+      *applied_tuning = SUCCEEDED(api_->SetValue(
           &CODECAPI_AVEncVideoEnableSpatialAdaptiveQuantization, &aq));
     }
 #endif
@@ -419,14 +425,24 @@ class WmfVideoEncoder::Impl {
     api_->SetValue(&CODECAPI_AVLowLatencyMode, &low_latency);
     SetUint(api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     SetUint(api_.Get(), CODECAPI_AVEncMPVGOPSize, config_.key_frame_interval);
-    HRESULT speed_hr =
-        SetUint(api_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 0);
+    const bool prefer_detail = applied_tuning && is_quick_sync && screen_content &&
+        (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265) &&
+        config_.video_degradation_preference ==
+            MiniRtcVideoDegradationPreference::MaintainResolution;
+    const ULONG quality_vs_speed = prefer_detail ? 50 : 0;
+    const auto set_quality_vs_speed = [&] {
+      const HRESULT result = SetUint(api_.Get(), CODECAPI_AVEncCommonQualityVsSpeed,
+                                     quality_vs_speed);
+      if (prefer_detail && result == S_OK) *applied_tuning = true;
+      return result;
+    };
+    HRESULT speed_hr = set_quality_vs_speed();
 
     // Offer the optional HRD setting before media-type negotiation, when an
     // MFT can still accept static options. Recheck after stream start rather
     // than assuming
     // SetValue(S_OK) or an early readback proves the live HRD configuration.
-    if (configure_buffer) ConfigureBufferControl("before_types", false);
+    ConfigureBufferControl("before_types", false);
 
     ComPtr<IMFMediaType> output, input;
     hr = MFCreateMediaType(&output);
@@ -470,12 +486,11 @@ class WmfVideoEncoder::Impl {
           2, 8, nullptr, input.Get());
       if (FAILED(hr)) return hr;
     }
-    if (speed_hr != S_OK)
-      speed_hr = SetUint(api_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 0);
+    if (speed_hr != S_OK) speed_hr = set_quality_vs_speed();
     hr = SetUint(api_.Get(), CODECAPI_AVEncCommonMeanBitRate,
                  config_.init_bitrate);
     if (FAILED(hr)) return hr;
-    if (configure_buffer) ConfigureBufferControl("types_ready", true);
+    ConfigureBufferControl("types_ready", true);
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     if (FAILED(hr)) return hr;
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -483,11 +498,12 @@ class WmfVideoEncoder::Impl {
     VARIANT speed{};
     const HRESULT read_hr = api_->GetValue(&CODECAPI_AVEncCommonQualityVsSpeed,
                                            &speed);
-    LOG_INFO("WMF encoder speed: requested=0 readback={} set_status=0x{:08x}",
+    LOG_INFO("WMF encoder speed: requested={} readback={} set_status=0x{:08x}",
+             quality_vs_speed,
              read_hr == S_OK && speed.vt == VT_UI4 ? int64_t(speed.ulVal) : -1,
              static_cast<uint32_t>(speed_hr));
     VariantClear(&speed);
-    if (configure_buffer) ConfigureBufferControl("streaming", true);
+    ConfigureBufferControl("streaming", true);
     if (!buffer_control_requested_)
       LogBufferState("without_optional_buffer", config_.init_bitrate);
     return S_OK;
@@ -509,13 +525,13 @@ class WmfVideoEncoder::Impl {
     bool format_rejected = false;
     for (UINT32 i = 0; i < count; ++i) {
       if (!encoder_) {
-        bool applied_realtime = false;
-        hr = Configure(activations[i], true, &applied_realtime);
-        if (FAILED(hr) && applied_realtime) {
+        bool applied_tuning = false;
+        hr = Configure(activations[i], !use_driver_buffer_, &applied_tuning);
+        if (FAILED(hr) && applied_tuning) {
           // Some MFTs accept a property but reject the combination at start.
           Reset();
           hr = activations[i]->ShutdownObject();
-          if (SUCCEEDED(hr)) hr = Configure(activations[i]);
+          if (SUCCEEDED(hr)) hr = Configure(activations[i], !use_driver_buffer_);
         }
         if (FAILED(hr) && buffer_initialization_write_attempted_) {
           // Even an accepted optional property can make subsequent media-type
@@ -768,7 +784,8 @@ class WmfVideoEncoder::Impl {
   }
 
   HRESULT EncodeHardware(const RawFrame& raw,
-                         std::vector<EncodedFrame>& frames) {
+                         std::vector<EncodedFrame>& frames,
+                         MediaEventType& event_type) {
     if (raw.Width() != static_cast<uint32_t>(config_.init_width) ||
         raw.Height() != static_cast<uint32_t>(config_.init_height) ||
         reconfigure_) {
@@ -812,15 +829,16 @@ class WmfVideoEncoder::Impl {
         ComPtr<IMFMediaEvent> event;
         hr = event_reader_->Next(deadline, event);
         if (FAILED(hr)) return hr;
+        hr = event->GetType(&event_type);
+        if (FAILED(hr)) return hr;
         HRESULT status = S_OK;
         hr = event->GetStatus(&status);
         if (FAILED(hr)) return hr;
         if (FAILED(status)) return status;
-        MediaEventType type = MEUnknown;
-        hr = event->GetType(&type);
-        if (FAILED(hr)) return hr;
-        if (type == METransformNeedInput) ++input_credit_;
-        if (type != METransformHaveOutput) continue;
+        // Intel HEVC can signal MEError with S_OK and produce no output.
+        if (event_type == MEError) return E_FAIL;
+        if (event_type == METransformNeedInput) ++input_credit_;
+        if (event_type != METransformHaveOutput) continue;
       }
       ComPtr<IMFSample> output;
       hr = wmf::ReadOutput(encoder_.Get(), output_id_, output);
@@ -874,6 +892,7 @@ class WmfVideoEncoder::Impl {
   const int initial_buffer_duration_ms_ =
       WmfEncoderBurstControl::InitialBufferMsFromEnvironment(buffer_duration_ms_);
   WmfEncoderBurstControl burst_control_;
+  bool use_driver_buffer_ = false;
   bool buffer_initialization_write_attempted_ = false;
   bool buffer_control_requested_ = false;
   int64_t last_buffer_log_ms_ = -1;
@@ -933,6 +952,7 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
     impl_->fallback_.reset();
     impl_->using_svt_ = false;
     impl_->initialized_ = false;
+    impl_->use_driver_buffer_ = false;
     impl_->config_ = bounded;
     impl_->input_frame_rate_ = config.max_frame_rate;
     impl_->config_.init_bitrate =
@@ -983,7 +1003,19 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
     if (!impl_->fallback_) {
-      const HRESULT hr = impl_->EncodeHardware(raw, frames);
+      MediaEventType event = MEUnknown;
+      HRESULT hr = impl_->EncodeHardware(raw, frames, event);
+      if (FAILED(hr) && event == MEError && impl_->codec_ == VideoCodecType::H265 &&
+          impl_->buffer_initialization_write_attempted_ && !impl_->use_driver_buffer_) {
+        // A transform can accept the buffer size at startup, then fail on a
+        // large picture. Keep its default buffer across later reconfigurations.
+        LOG_WARN("HEVC MFT reported MEError with explicit buffer sizing; "
+                 "retrying the frame with the driver default (0x{:08x})",
+                 static_cast<uint32_t>(hr));
+        impl_->use_driver_buffer_ = true;
+        impl_->reconfigure_ = true;
+        hr = impl_->EncodeHardware(raw, frames, event);
+      }
       if (SUCCEEDED(hr)) return 0;
       if (impl_->capture_device_) {
         LOG_WARN("Quick Sync surface encoding failed (0x{:08x})", static_cast<uint32_t>(hr));
