@@ -17,7 +17,8 @@ namespace minirtc {
 
 class AudioEncoder : public MediaCodec {
  public:
-  AudioEncoder(int sample_rate, int channel_num, int frame_size);
+  AudioEncoder(int sample_rate, int channel_num, int frame_size,
+               MiniRtcAudioContentType content_type = MiniRtcAudioContentType::Speech);
   virtual ~AudioEncoder();
 
   int Init(const MediaCodecConfig& config) override;
@@ -32,6 +33,7 @@ class AudioEncoder : public MediaCodec {
   int sample_rate_ = 48000;
   int channel_num_ = 1;
   int frame_size_ = 480;
+  MiniRtcAudioContentType content_type_;
 };
 }  // namespace minirtc
 

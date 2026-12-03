@@ -10,10 +10,12 @@
 
 namespace minirtc {
 
-AudioEncoder::AudioEncoder(int sample_rate, int channel_num, int frame_size)
+AudioEncoder::AudioEncoder(int sample_rate, int channel_num, int frame_size,
+                           MiniRtcAudioContentType content_type)
     : sample_rate_(sample_rate),
       channel_num_(channel_num),
-      frame_size_(frame_size) {}
+      frame_size_(frame_size),
+      content_type_(content_type) {}
 
 AudioEncoder::~AudioEncoder() {
   if (opus_encoder_) {
@@ -28,8 +30,13 @@ int AudioEncoder::Init(const MediaCodecConfig& config) {
     opus_encoder_ = nullptr;
   }
   int err;
-  opus_encoder_ = opus_encoder_create(sample_rate_, channel_num_,
-                                      OPUS_APPLICATION_VOIP, &err);
+  // System playback should not get Opus's speech input filtering. Keep the
+  // packet duration, bitrate policy, and negotiated FEC the same either way.
+  const int application = content_type_ == MiniRtcAudioContentType::SystemAudio
+                              ? OPUS_APPLICATION_AUDIO
+                              : OPUS_APPLICATION_VOIP;
+  opus_encoder_ = opus_encoder_create(sample_rate_, channel_num_, application,
+                                      &err);
   if (err != OPUS_OK || opus_encoder_ == nullptr) {
     LOG_ERROR("Create opus encoder failed: {}", opus_strerror(err));
     return -1;

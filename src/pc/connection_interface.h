@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "direct_ice_policy.h"
@@ -22,7 +23,7 @@ namespace minirtc {
 
 struct MediaStreamIds {
   std::vector<std::string> video;
-  std::vector<std::string> audio;
+  std::vector<std::pair<std::string, MiniRtcAudioContentType>> audio;
   std::map<std::string, bool> data;
 };
 

@@ -579,7 +579,7 @@ uint32_t IceTransportController::GetVideoRtxSsrc(
 }
 
 uint32_t IceTransportController::AddAudioSendChannel(
-    const std::string& channel_name) {
+    const std::string& channel_name, MiniRtcAudioContentType content_type) {
   std::unique_lock lock(stream_senders_mutex_);
   auto it = stream_senders_.find(channel_name);
   if (it != stream_senders_.end() && it->second) {
@@ -596,6 +596,7 @@ uint32_t IceTransportController::AddAudioSendChannel(
     context->name = channel_name;
     context->type = StreamType::kAudio;
     context->direction = StreamDirection::kSend;
+    context->audio_content_type = content_type;
   }
   if (!context->transceiver) {
     context->transceiver = std::make_shared<AudioChannelSend>(
@@ -3513,7 +3514,8 @@ int IceTransportController::ConfigureStreamCodecs(
       }
 
       if (context->type != StreamType::kAudio || context->codec) continue;
-      auto encoder = std::make_shared<AudioEncoder>(48000, 1, 480);
+      auto encoder = std::make_shared<AudioEncoder>(48000, 1, 480,
+                                                    context->audio_content_type);
       if (encoder->Init(media_config_) != 0) {
         LOG_ERROR("Audio encoder [{}] init failed", channel_name);
         return -1;

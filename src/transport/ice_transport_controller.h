@@ -107,7 +107,8 @@ class IceTransportController
 
   uint32_t AddVideoSendChannel(const std::string& channel_name);
   uint32_t GetVideoRtxSsrc(const std::string& channel_name);
-  uint32_t AddAudioSendChannel(const std::string& channel_name);
+  uint32_t AddAudioSendChannel(const std::string& channel_name,
+                               MiniRtcAudioContentType content_type);
   uint32_t AddDataSendChannel(const std::string& channel_name, bool reliable);
 
   uint32_t AddVideoReceiveChannel(const std::string& channel_name,
@@ -250,6 +251,7 @@ class IceTransportController
     std::optional<uint32_t> rtx_ssrc;
     StreamType type;
     StreamDirection direction;
+    MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentType::Speech;
 
     std::optional<int> target_width;
     std::optional<int> target_height;

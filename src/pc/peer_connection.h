@@ -112,7 +112,7 @@ class PeerConnection {
                       const std::string& remote_user_id);
 
   int AddVideoStream(const char* stream_id);
-  int AddAudioStream(const char* stream_id);
+  int AddAudioStream(const char* stream_id, MiniRtcAudioContentType content_type);
   int AddDataStream(const char* stream_id, bool reliable);
 
   int ReleaseAllIceTransmission();

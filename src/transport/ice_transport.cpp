@@ -1160,8 +1160,9 @@ int IceTransport::AddVideoStream(const std::string& stream_id) {
   return 0;
 }
 
-int IceTransport::AddAudioStream(const std::string& stream_id) {
-  audio_stream_ids_.push_back(stream_id);
+int IceTransport::AddAudioStream(const std::string& stream_id,
+                                 MiniRtcAudioContentType content_type) {
+  audio_stream_ids_.emplace_back(stream_id, content_type);
   return 0;
 }
 
@@ -1187,9 +1188,9 @@ void IceTransport::AppendLocalSenderSsrcAttributes(
     }
   }
 
-  for (const auto& stream_id : audio_stream_ids_) {
+  for (const auto& [stream_id, content_type] : audio_stream_ids_) {
     const uint32_t ssrc =
-        ice_transport_controller_->AddAudioSendChannel(stream_id);
+        ice_transport_controller_->AddAudioSendChannel(stream_id, content_type);
     audio_senders_ssrc_[stream_id] = ssrc;
     audio_attributes +=
         "a=ssrc:" + std::to_string(ssrc) + " name:" + stream_id + "\n";
