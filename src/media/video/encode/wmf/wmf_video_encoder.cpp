@@ -1096,6 +1096,9 @@ class WmfVideoEncoder::Impl {
   bool cadence_changes_supported_ = true;
   int64_t last_rate_change_ms_ = 0, last_rate_restart_ms_ = -1;
   bool use_driver_buffer_ = false;
+  // Counts encode attempts across transform resets, until output or a new Init.
+  int consecutive_hevc_timeouts_ = 0;
+  std::atomic<bool> hevc_timed_out_{false};
   bool buffer_initialization_write_attempted_ = false;
   bool buffer_control_requested_ = false;
   int64_t last_buffer_log_ms_ = -1;
@@ -1156,6 +1159,8 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
     impl_->using_svt_ = false;
     impl_->initialized_ = false;
     impl_->use_driver_buffer_ = false;
+    impl_->consecutive_hevc_timeouts_ = 0;
+    impl_->hevc_timed_out_ = false;
     impl_->config_ = bounded;
     impl_->cadence_changes_supported_ = true;
     impl_->input_frame_rate_ = config.max_frame_rate;
@@ -1175,6 +1180,7 @@ bool WmfVideoEncoder::SupportsInputFrameRateUpdates() const {
 }
 
 std::pair<int, int> WmfVideoEncoder::PrepareEncodeResolution(int width, int height) {
+  if (HasPersistentHevcTimeout()) return {};
   const auto limits = GetEncoderResolutionLimits();
   if (impl_->using_svt_) return FitVideoResolution(width, height, 0, 0, limits);
   auto size = resolution_selector_.Select(width, height, limits, [&](int w, int h) {
@@ -1205,20 +1211,36 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
     return -1;
   std::vector<EncodedFrame> frames;
   const int result = impl_->worker_.Call([&] {
-    if (!impl_->initialized_) return -1;
+    if (!impl_->initialized_ || HasPersistentHevcTimeout()) return -1;
     if (!impl_->fallback_) {
       MediaEventType event = MEUnknown;
-      HRESULT hr = impl_->EncodeHardware(raw, frames, event);
-      if (FAILED(hr) && event == MEError && impl_->codec_ == VideoCodecType::H265 &&
+      const auto attempt = [&] {
+        event = MEUnknown;
+        const HRESULT hr = impl_->EncodeHardware(raw, frames, event);
+        if (impl_->codec_ == VideoCodecType::H265) {
+          if (hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT)) {
+            ++impl_->consecutive_hevc_timeouts_;
+            LOG_WARN("HEVC encoder timed out: outputs={} last_event={} input_credit={} attempt={}",
+                     impl_->sequence_, static_cast<unsigned>(event), impl_->input_credit_,
+                     impl_->consecutive_hevc_timeouts_);
+          } else {
+            impl_->consecutive_hevc_timeouts_ = 0;
+          }
+        }
+        return hr;
+      };
+      HRESULT hr = attempt();
+      const bool startup_timeout = hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT) && impl_->sequence_ == 0;
+      if (FAILED(hr) && (event == MEError || startup_timeout) && impl_->codec_ == VideoCodecType::H265 &&
           impl_->buffer_initialization_write_attempted_ && !impl_->use_driver_buffer_) {
         // A transform can accept the buffer size at startup, then fail on a
         // large picture. Keep its default buffer across later reconfigurations.
-        LOG_WARN("HEVC MFT reported MEError with explicit buffer sizing; "
+        LOG_WARN("HEVC MFT failed with explicit buffer sizing; "
                  "retrying the frame with the driver default (0x{:08x})",
                  static_cast<uint32_t>(hr));
         impl_->use_driver_buffer_ = true;
         impl_->reconfigure_ = true;
-        hr = impl_->EncodeHardware(raw, frames, event);
+        hr = attempt();
       }
       if (SUCCEEDED(hr)) return 0;
       if (impl_->capture_device_) {
@@ -1229,7 +1251,11 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
         LOG_WARN("Media Foundation HEVC encoding failed (0x{:08x})",
                  static_cast<uint32_t>(hr));
         impl_->Reset();
-        impl_->reconfigure_ = true;
+        impl_->reconfigure_ = impl_->consecutive_hevc_timeouts_ < 2;
+        if (!impl_->reconfigure_) {
+          impl_->hevc_timed_out_ = true;
+          LOG_ERROR("HEVC hardware encoding stopped after repeated timeouts; switch to AV1 and reconnect");
+        }
         return -1;
       }
       impl_->Reset();
@@ -1365,5 +1391,8 @@ std::string WmfVideoEncoder::GetEncoderName() const {
     return impl_->capture_device_ ? std::string("Quick Sync (") + impl_->CodecName() + ")"
                                   : std::string("Media Foundation (") + impl_->CodecName() + ", HW)";
   });
+}
+bool WmfVideoEncoder::HasPersistentHevcTimeout() const {
+  return impl_->hevc_timed_out_;
 }
 }  // namespace minirtc

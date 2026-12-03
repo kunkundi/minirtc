@@ -3428,12 +3428,26 @@ void IceTransportController::PopulateVideoCodecStats(
   // Copy ownership before asking a backend for its name. Some backends query
   // their worker thread, so never hold a stream lock while doing that work.
   std::vector<std::shared_ptr<MediaCodec>> encoders, decoders;
+  std::shared_ptr<MediaCodec> latest_encoder;
+  std::string latest_stream;
   {
     std::shared_lock lock(stream_senders_mutex_);
-    for (const auto& [_, context] : stream_senders_)
-      if (context && context->type == StreamType::kVideo && context->codec)
-        encoders.push_back(context->codec);
+    std::optional<int64_t> latest_capture;
+    for (const auto& [stream, context] : stream_senders_) {
+      if (!context || context->type != StreamType::kVideo) continue;
+      if (context->codec) encoders.push_back(context->codec);
+      if (context->last_capture_time > latest_capture) {
+        latest_capture = context->last_capture_time;
+        latest_encoder = context->codec;
+        latest_stream = stream;
+      }
+    }
   }
+  stats.hevc_timeout_stream[0] = '\0';
+  if (latest_encoder && latest_encoder->HasPersistentHevcTimeout() &&
+      latest_stream.size() < sizeof(stats.hevc_timeout_stream))
+    std::snprintf(stats.hevc_timeout_stream, sizeof(stats.hevc_timeout_stream),
+                  "%s", latest_stream.c_str());
   {
     std::shared_lock lock(stream_receivers_mutex_);
     for (const auto& [_, context] : stream_receivers_)

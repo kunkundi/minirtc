@@ -142,6 +142,10 @@ class WindowsCaptureEncoder final : public MediaCodec {
     auto active = Active();
     return active ? active->GetEncoderName() : "Windows hardware encoder";
   }
+  bool HasPersistentHevcTimeout() const override {
+    auto active = Active();
+    return active && active->HasPersistentHevcTimeout();
+  }
   bool GetLastEncodeStageTimingUs(int64_t* upload, int64_t* submit) const override {
     auto active = Active();
     return active && active->GetLastEncodeStageTimingUs(upload, submit);

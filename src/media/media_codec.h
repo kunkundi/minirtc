@@ -235,6 +235,9 @@ class MediaCodec {
   virtual std::string GetEncoderName() const { return ""; }
 
   virtual std::string GetDecoderName() const { return ""; }
+
+  // May be queried by the statistics thread while encoding.
+  virtual bool HasPersistentHevcTimeout() const { return false; }
 };
 }  // namespace minirtc
 

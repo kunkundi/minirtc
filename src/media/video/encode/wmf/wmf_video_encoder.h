@@ -36,6 +36,7 @@ class WmfVideoEncoder final : public MediaCodec {
   int SetInputFrameRate(int frame_rate) override;
   int GetResolution(int* width, int* height) const override;
   std::string GetEncoderName() const override;
+  bool HasPersistentHevcTimeout() const override;
 
  private:
   class Impl;
