@@ -212,9 +212,6 @@ class RtpVideoReceiver : public ThreadBase {
 
  private:
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;
-  uint32_t last_recv_bytes_ = 0;
-  uint32_t total_rtp_packets_recv_ = 0;
-  uint32_t total_rtp_payload_recv_ = 0;
 
   std::mutex nack_mtx_;
   std::function<int(const char*, size_t)> data_send_func_ = nullptr;

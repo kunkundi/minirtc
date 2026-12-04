@@ -392,6 +392,9 @@ typedef struct MiniRtcNetTrafficStats {
   /// Both are empty for relay paths and before a pair is selected.
   char local_endpoint[64] = {};
   char remote_endpoint[64] = {};
+  /// Name of the latest captured stream if its hardware HEVC encoder stopped
+  /// after repeated timeouts. Otherwise empty.
+  char hevc_timeout_stream[128] = {};
 } MiniRtcNetTrafficStats;
 
 // -----------------------------------------------------------------------------

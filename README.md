@@ -46,7 +46,11 @@ Native output varies by backend: CPU NV12, CUDA NV12, Apple `CVPixelBuffer`, or 
 
 ### Windows Media Foundation encoder buffering
 
-The optional ScreenContent `CODECAPI_AVEncCommonBufferSize` policy is independent of average bitrate, real PTS, no-B-frame encoding and packet admission. Set these variables before starting the process:
+Intel Quick Sync uses the driver's buffer size for H.264 and H.265 screen sharing. If the driver rejects a live bitrate change with `S_FALSE`, MiniRTC coalesces requests and applies the new bitrate between frames, then resumes with a keyframe.
+
+In quality-priority mode, Quick Sync also adjusts its bits per frame when the encoder input stays well below the requested frame rate. It applies stable cadence changes at a pending bitrate restart or keyframe when possible. The capture ceiling stays available when motion returns to full speed.
+
+For other screen encoders, set the following variables before starting the process to tune `CODECAPI_AVEncCommonBufferSize` independently of the average bitrate and packet admission.
 
 | Variable | Behavior |
 | --- | --- |

@@ -30,11 +30,13 @@ class WmfVideoEncoder final : public MediaCodec {
   int ForceIdr() override;
   int SetTargetBitrate(int bitrate) override;
   int SetTargetFrameRate(int frame_rate) override;
+  void UpdateCaptureFrameRateLimit(int frame_rate);
   bool SupportsInputFrameRateUpdates() const override;
   bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override;
   int SetInputFrameRate(int frame_rate) override;
   int GetResolution(int* width, int* height) const override;
   std::string GetEncoderName() const override;
+  bool HasPersistentHevcTimeout() const override;
 
  private:
   class Impl;
