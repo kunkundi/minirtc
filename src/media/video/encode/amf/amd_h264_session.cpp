@@ -139,7 +139,8 @@ struct AmdH264Session::Impl {
   // Keep bursts short on screen content. Older drivers can reject this
   // optional hint and still implement the negotiated CBR target.
   void UpdateAccessUnitLimit(bool key) {
-    const amf_int64 limit = (key ? 4LL : 1LL) * target_bitrate / frame_rate;
+    // Budget against frames actually submitted, within AMF's MaxAUSize range.
+    const amf_int64 limit = std::min(100'000'000LL, (key ? 4LL : 1LL) * target_bitrate / input_fps);
     if (limit != access_unit_limit) {
       encoder->SetProperty(AMF_VIDEO_ENCODER_MAX_AU_SIZE, limit);
       access_unit_limit = limit;
@@ -187,6 +188,10 @@ struct AmdH264Session::Impl {
              "profile") ||
         !set(AMF_VIDEO_ENCODER_PROFILE_LEVEL, amf_int64(level), "H.264 level") ||
         !set(AMF_VIDEO_ENCODER_FRAMESIZE, AMFConstructSize(w, h), "frame size") ||
+        !set(AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE, amf_int64(AMF_VIDEO_CONVERTER_COLOR_PROFILE_601),
+             "BT.601 limited-range input") ||
+        !set(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE, amf_int64(AMF_VIDEO_CONVERTER_COLOR_PROFILE_601),
+             "BT.601 limited-range output") ||
         !set(AMF_VIDEO_ENCODER_FRAMERATE, AMFConstructRate(fps, 1), "frame rate") ||
         !set(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
              amf_int64(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR), "CBR") ||

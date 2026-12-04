@@ -171,6 +171,22 @@ class WmfVideoEncoder::Impl {
   }
 
 #ifdef MINIRTC_HAS_AMF
+  void DeferH264Retry() {
+    h264_fallback_ = H264FallbackState::exhausted;
+    h264_retry_after_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  }
+
+  bool ResumeH264IfReady(int width, int height) {
+    if (h264_fallback_ != H264FallbackState::exhausted) return true;
+    if (width == config_.init_width && height == config_.init_height &&
+        std::chrono::steady_clock::now() < h264_retry_after_)
+      return false;
+    // The failed encoder has been released. Reopen even at the same size.
+    h264_fallback_ = H264FallbackState::software;
+    reconfigure_ = true;
+    return true;
+  }
+
   bool StartAmf() {
     if (capture_device_ || codec_ != VideoCodecType::H264) return false;
     auto amd = std::make_unique<AmdH264Encoder>(clock_);
@@ -187,7 +203,7 @@ class WmfVideoEncoder::Impl {
     config_.init_height = static_cast<int>(raw.Height());
     auto software = std::make_unique<OpenH264Encoder>(clock_);
     if (software->Init(config_) != 0) {
-      initialized_ = false;
+      DeferH264Retry();
       LOG_ERROR("OpenH264 initialization failed after AMD AMF fallback");
       return false;
     }
@@ -197,6 +213,7 @@ class WmfVideoEncoder::Impl {
     return true;
   }
   H264FallbackState h264_fallback_ = H264FallbackState::software;
+  std::chrono::steady_clock::time_point h264_retry_after_{};
 #endif
 
   void ConfigureBufferControl(const char* phase, bool verify_current) {
@@ -1015,7 +1032,7 @@ std::pair<int, int> WmfVideoEncoder::PrepareEncodeResolution(int width, int heig
   auto size = resolution_selector_.Select(width, height, limits, [&](int w, int h) {
     return impl_->worker_.Call([&] {
 #ifdef MINIRTC_HAS_AMF
-      if (impl_->h264_fallback_ == H264FallbackState::exhausted)
+      if (!impl_->ResumeH264IfReady(w, h))
         return EncoderSizeSupport::Unavailable;
 #endif
       if (impl_->fallback_ || (impl_->encoder_ && impl_->config_.init_width == w &&
@@ -1045,6 +1062,10 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
   std::vector<EncodedFrame> frames;
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
+#ifdef MINIRTC_HAS_AMF
+    // Resolution selection can return a cached size or be skipped by the caller.
+    if (!impl_->ResumeH264IfReady(raw.Width(), raw.Height())) return -1;
+#endif
     if (!impl_->fallback_) {
       const HRESULT hr = impl_->EncodeHardware(raw, frames);
       if (SUCCEEDED(hr)) return 0;
@@ -1076,10 +1097,7 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
       if (!amf_ready && impl_->fallback_->Init(impl_->config_) != 0) {
         impl_->fallback_.reset();
 #ifdef MINIRTC_HAS_AMF
-        if (impl_->codec_ == VideoCodecType::H264) {
-          impl_->h264_fallback_ = H264FallbackState::exhausted;
-          impl_->initialized_ = false;
-        }
+        if (impl_->codec_ == VideoCodecType::H264) impl_->DeferH264Retry();
 #endif
         return -1;
       }
