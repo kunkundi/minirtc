@@ -10,10 +10,12 @@
 namespace minirtc {
 using namespace punch;
 PunchMapping ClassifyPunchMapping(const PunchMappingSnapshot& s, uint64_t gen,
-                                  int64_t now, uint32_t age) {
+                                  int64_t now, uint32_t age,
+                                  bool allow_single_sample) {
   if (!s.socket || !gen || s.generation != gen || !s.local_port ||
       !ValidIpv4(s.local_ip) || s.component != 1 || s.foundation.empty() ||
-      s.samples.size() < 2 || s.samples.size() > 32)
+      s.samples.empty() || (!allow_single_sample && s.samples.size() < 2) ||
+      s.samples.size() > 32)
     return PunchMapping::Unknown;
   std::set<std::string> servers;
   std::set<uint16_t> ports;
@@ -29,14 +31,17 @@ PunchMapping ClassifyPunchMapping(const PunchMappingSnapshot& s, uint64_t gen,
     servers.insert(sample.server_ip);
     ports.insert(sample.mapped_port);
   }
-  if (servers.size() < 2) return PunchMapping::Unknown;
+  if (servers.empty()) return PunchMapping::Unknown;
+  if (servers.size() < 2)
+    return allow_single_sample ? PunchMapping::SingleSampleObserved
+                               : PunchMapping::Unknown;
   return ports.size() == 1 ? PunchMapping::StableObserved
                            : PunchMapping::DependentObserved;
 }
 std::optional<PunchMappingSnapshot> SelectPunchMapping(
     const std::vector<PunchMappingSnapshot>& snapshots,
     const std::string& selected_ip, uint16_t selected_port, uint64_t gen,
-    int64_t now, uint32_t age) {
+    int64_t now, uint32_t age, bool allow_single_sample) {
   using Rank = std::tuple<int, int, int64_t, std::string, uint16_t, std::string,
                           uint64_t>;
   std::optional<Rank> best;
@@ -47,7 +52,8 @@ std::optional<PunchMappingSnapshot> SelectPunchMapping(
             snapshot.samples.begin(), snapshot.samples.end(),
             [&](const auto& sample) { return now - sample.received_ms > age; }),
         snapshot.samples.end());
-    const auto mapping = ClassifyPunchMapping(snapshot, gen, now, age);
+    const auto mapping =
+        ClassifyPunchMapping(snapshot, gen, now, age, allow_single_sample);
     if (mapping == PunchMapping::Unknown) continue;
     const bool same_ip = snapshot.local_ip == selected_ip;
     const int path =
@@ -61,8 +67,12 @@ std::optional<PunchMappingSnapshot> SelectPunchMapping(
     // mapping can anchor a dependent peer; fresher samples leave more time to
     // finish. Identity only breaks otherwise equivalent ties, never picks the
     // interface before route affinity as map iteration used to do.
+    const int mapping_rank =
+        mapping == PunchMapping::StableObserved      ? 0
+        : mapping == PunchMapping::DependentObserved ? 1
+                                                     : 2;
     const Rank rank{path,
-                    mapping == PunchMapping::StableObserved ? 0 : 1,
+                    mapping_rank,
                     -oldest->received_ms,
                     snapshot.local_ip,
                     snapshot.local_port,
@@ -89,10 +99,10 @@ Json PunchBudgetJson(const PunchConfig& c) {
 }
 std::optional<Json> PunchHello(const PunchMappingSnapshot& s,
                                const PunchConfig& c, uint64_t gen, int64_t now,
-                               int64_t remaining, bool retry) {
+                               int64_t remaining, bool retry, bool fallback) {
   if (!c.enabled() || !c.Validate() || remaining <= 0 || remaining > 30000 ||
-      ClassifyPunchMapping(s, gen, now, c.mapping_sample_max_age_ms) ==
-          PunchMapping::Unknown)
+      ClassifyPunchMapping(s, gen, now, c.mapping_sample_max_age_ms,
+                           fallback) == PunchMapping::Unknown)
     return {};
   Json samples = Json::array();
   // At most three distinct destinations keep HELLO below the datagram cap.
@@ -120,6 +130,8 @@ std::optional<Json> PunchHello(const PunchMappingSnapshot& s,
                        {"port", v.mapped_port},
                        {"age_ms", now - v.received_ms},
                        {"sequence", v.sequence}});
+  const char* mode =
+      fallback ? "pool-wide-fallback" : (retry ? "pool-wide-retry" : "pool-wide");
   Json hello = {{"base",
                  {{"ip", s.local_ip},
                   {"port", s.local_port},
@@ -129,12 +141,12 @@ std::optional<Json> PunchHello(const PunchMappingSnapshot& s,
                 {"samples", samples},
                 {"budget", PunchBudgetJson(c)},
                 {"remaining_ms", remaining},
-                {"mode", retry ? "pool-wide-retry" : "pool-wide"}};
+                {"mode", mode}};
   if (ControlPayload(Kind::Hello, hello).empty()) return {};
   return hello;
 }
 namespace {
-PunchMapping ClassifyHello(const Json& h) {
+PunchMapping ClassifyHello(const Json& h, bool allow_single_sample) {
   PunchMappingSnapshot s;
   s.socket = h["base"]["socket"].get<uint64_t>();
   s.generation = 1;
@@ -145,7 +157,7 @@ PunchMapping ClassifyHello(const Json& h) {
     s.samples.push_back({s.socket, 1, v["server"], v["ip"], v["server_port"],
                          v["port"], 15000 - v["age_ms"].get<int64_t>(),
                          v["sequence"]});
-  return ClassifyPunchMapping(s, 1, 15000);
+  return ClassifyPunchMapping(s, 1, 15000, 15000, allow_single_sample);
 }
 }  // namespace
 std::optional<Json> MakePunchPlan(const Json& offer, const Json& answer) {
@@ -153,12 +165,21 @@ std::optional<Json> MakePunchPlan(const Json& offer, const Json& answer) {
       ControlPayload(Kind::Hello, answer).empty() ||
       offer["mode"] != answer["mode"])
     return {};
-  const auto a = ClassifyHello(offer), b = ClassifyHello(answer);
+  const bool fallback = offer["mode"] == "pool-wide-fallback";
+  const auto a = ClassifyHello(offer, fallback),
+             b = ClassifyHello(answer, fallback);
   bool anchor_offer;
   if (a == PunchMapping::StableObserved && b == PunchMapping::DependentObserved)
     anchor_offer = true;
   else if (b == PunchMapping::StableObserved &&
            a == PunchMapping::DependentObserved)
+    anchor_offer = false;
+  else if (fallback && a == PunchMapping::StableObserved &&
+           (b == PunchMapping::StableObserved ||
+            b == PunchMapping::SingleSampleObserved))
+    anchor_offer = true;
+  else if (fallback && b == PunchMapping::StableObserved &&
+           a == PunchMapping::SingleSampleObserved)
     anchor_offer = false;
   else
     return {};
@@ -191,6 +212,15 @@ std::optional<Json> MakePunchPlan(const Json& offer, const Json& answer) {
   return ControlPayload(Kind::Prepare, plan).empty()
              ? std::nullopt
              : std::optional<Json>(plan);
+}
+bool ShouldSwapPunchRolesOnRetry(const Json& offer, const Json& answer) {
+  if (ControlPayload(Kind::Hello, offer).empty() ||
+      ControlPayload(Kind::Hello, answer).empty() ||
+      offer["mode"] != "pool-wide-fallback" ||
+      answer["mode"] != "pool-wide-fallback")
+    return false;
+  return ClassifyHello(offer, true) == PunchMapping::StableObserved &&
+         ClassifyHello(answer, true) == PunchMapping::StableObserved;
 }
 bool SecurePunchRandom(uint32_t& value) {
   return RAND_bytes(reinterpret_cast<unsigned char*>(&value), sizeof(value)) ==

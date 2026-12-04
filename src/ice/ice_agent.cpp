@@ -217,6 +217,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   punch_early_control_seen_ = false;
   punch_remote_supported_ = false;
   punch_retry_supported_ = false;
+  punch_fallback_supported_ = false;
   punch_negotiated_once_ = false;
   punch_mapping_updated_ = false;
   punch_attempted_ = false;
@@ -690,6 +691,7 @@ std::string IceAgent::GenerateLocalSdp() {
   if (CanAdvertiseUdpPunch()) {
     local_sdp_ += std::string(kUdpPunchAttribute) + "\r\n" +
                   kUdpPunchRetryAttribute + "\r\n" +
+                  kUdpPunchFallbackAttribute + "\r\n" +
                   kUdpPunchFingerprintAttribute + "sha-256 " +
                   dtls_fingerprint_ + "\r\n";
   }
@@ -808,14 +810,17 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
       (enable_srtp_ || !fingerprints->punch_fingerprint.empty());
   punch_retry_supported_ =
       punch_remote_supported_ && SupportsUdpPunchRetry(remote_sdp);
+  punch_fallback_supported_ =
+      punch_retry_supported_ && SupportsUdpPunchFallback(remote_sdp);
   LOG_DEBUG(
       "ICE punch session={:016x} event=negotiated sdp_role={} "
       "upgrade_window_ms={} peer_upgrade={} forced_relay={} reliable={} "
-      "local_support={} peer_support={} enabled={} retry={}",
+      "local_support={} peer_support={} enabled={} retry={} fallback={}",
       log_id, punch_offer_peer_ ? "offer" : "answer", upgrade ? 30000 : 0,
       SupportsRelayUpgrade(remote_sdp), IsTurnForced(turn_mode_),
       use_reliable_ice_, local_punch, peer_punch,
-      punch_remote_supported_.load(), punch_retry_supported_.load());
+      punch_remote_supported_.load(), punch_retry_supported_.load(),
+      punch_fallback_supported_.load());
   int ret = nice_agent_parse_remote_sdp(agent_, fingerprints->sdp.c_str());
   if (ret >= 0) {
     if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
@@ -825,6 +830,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   } else {
     punch_remote_supported_ = false;
     punch_retry_supported_ = false;
+    punch_fallback_supported_ = false;
     LOG_ERROR("Failed to parse remote SDP");
     return -1;
   }
@@ -927,7 +933,7 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
     }
     analysis = AnalyzeNatMappings(samples);
   }
-  if (self->punch_config_.enabled() && analysis.samples >= 2) {
+  if (self->punch_config_.enabled() && analysis.samples >= 1) {
     self->DispatchIceCallback([self] {
       self->punch_mapping_updated_ = true;
       self->MaybeStartPunch();
@@ -1811,9 +1817,10 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
         for (const auto& entry : self->punch_snapshots_)
           snapshots.push_back(entry.second);
       }
+      const bool fallback = self->punch_fallback_supported_.load();
       auto chosen = SelectPunchMapping(
           snapshots, selected_ip, selected_port, self->punch_epoch_, now,
-          self->punch_config_.mapping_sample_max_age_ms);
+          self->punch_config_.mapping_sample_max_age_ms, fallback);
       // An unusable snapshot can be superseded by a later STUN observation.
       // Leave the timer idle until then, within the same relay upgrade window.
       self->punch_attempted_ = deadline <= now || chosen.has_value();
@@ -1822,7 +1829,7 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
             self->agent_, self->stream_id_, self->punch_offer_peer_,
             self->punch_epoch_, self->punch_config_, keys, generation,
             std::move(*chosen), deadline, self->punch_log_id_.load(),
-            self->punch_retry_supported_.load());
+            self->punch_retry_supported_.load(), fallback);
         keep = self->punch_runtime_->Begin(now);
       } else {
         const char* reason = deadline <= now ? "upgrade-window-unavailable"

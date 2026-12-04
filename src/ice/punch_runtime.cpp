@@ -34,11 +34,13 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
                            uint64_t epoch, const PunchConfig& config,
                            const Keys& keys, Id generation,
                            PunchMappingSnapshot snapshot, int64_t deadline,
-                           uint64_t log_id, bool retry_enabled)
+                           uint64_t log_id, bool retry_enabled,
+                           bool fallback_enabled)
     : agent_(a),
       stream_(stream),
       offer_(offer),
       retry_enabled_(retry_enabled),
+      fallback_enabled_(fallback_enabled),
       epoch_(epoch),
       log_id_(log_id),
       local_config_(config),
@@ -60,6 +62,7 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
   };
   hooks.remote_hello = [this](const Json& hello, int64_t now) {
     LOG_DEBUG("ICE punch session={:016x} event=peer-hello", log_id_);
+    remote_hello_ = hello;
     int64_t age = 0;
     for (const auto& sample : hello["samples"])
       age = std::max(age, sample["age_ms"].get<int64_t>());
@@ -86,16 +89,18 @@ PunchRuntime::~PunchRuntime() { Stop("disconnect", false); }
 bool PunchRuntime::Begin(int64_t now) {
   LOG_DEBUG(
       "ICE punch session={:016x} event=begin sdp_role={} base={}:{} "
-      "samples={} remaining_ms={} retry={}",
+      "samples={} remaining_ms={} retry={} fallback={}",
       log_id_, offer_ ? "offer" : "answer", snapshot_.local_ip,
       snapshot_.local_port, snapshot_.samples.size(), original_deadline_ - now,
-      retry_enabled_);
+      retry_enabled_, fallback_enabled_);
   auto hello = PunchHello(snapshot_, local_config_, epoch_, now,
-                          original_deadline_ - now, retry_enabled_);
+                          original_deadline_ - now, retry_enabled_,
+                          fallback_enabled_);
   if (!hello) {
     Stop("ineligible", false);
     return false;
   }
+  local_hello_ = *hello;
   return negotiation_->Begin(*hello, now, original_deadline_);
 }
 guint PunchRuntime::QueryBaseInterface() {
@@ -133,8 +138,8 @@ bool PunchRuntime::Prepare(const Json& p) {
   const auto now = g_get_monotonic_time() / 1000;
   const bool observation_valid =
       ClassifyPunchMapping(snapshot_, epoch_, now,
-                           local_config_.mapping_sample_max_age_ms) !=
-      PunchMapping::Unknown;
+                           local_config_.mapping_sample_max_age_ms,
+                           fallback_enabled_) != PunchMapping::Unknown;
   const auto reject = [this](const char* reason) {
     LOG_DEBUG("ICE punch session={:016x} event=prepare-failed reason={}",
              log_id_, reason);
@@ -148,6 +153,15 @@ bool PunchRuntime::Prepare(const Json& p) {
   pool_ = (p["anchor"] == "offer") != offer_;
   anchor_ = Address(p["anchor_endpoint"]["ip"], p["anchor_endpoint"]["port"]);
   peer_ip_ = pool_ ? Ip(anchor_) : p["peer_ip"].get<std::string>();
+  swap_on_retry_ =
+      retry_enabled_ && fallback_enabled_ &&
+      ShouldSwapPunchRolesOnRetry(offer_ ? local_hello_ : remote_hello_,
+                                  offer_ ? remote_hello_ : local_hello_);
+  bool known_retry_anchor = !swap_on_retry_ || pool_;
+  if (swap_on_retry_ && !pool_) {
+    retry_anchor_ = Address(remote_hello_["samples"][0]["ip"],
+                            remote_hello_["samples"][0]["port"]);
+  }
   // HELLO metadata cannot authorize a third party: require the agreed peer IP
   // and anchor endpoint to exist in the current generation's ICE candidates.
   bool known_ip = false, known_anchor = !pool_;
@@ -162,11 +176,14 @@ bool PunchRuntime::Prepare(const Json& p) {
       excluded_ports_.insert(nice_address_get_port(&c->addr));
     }
     if (nice_address_equal(&c->addr, &anchor_)) known_anchor = true;
+    if (!known_retry_anchor && nice_address_equal(&c->addr, &retry_anchor_))
+      known_retry_anchor = true;
   }
   g_slist_free_full(remote,
                     reinterpret_cast<GDestroyNotify>(nice_candidate_free));
   if (!known_ip) return reject("peer-ip-missing");
   if (!known_anchor) return reject("anchor-candidate-missing");
+  if (!known_retry_anchor) swap_on_retry_ = false;
   round_ = negotiation_->round();
   const auto& b = p["budget"];
   agreed_.pool_size = b["pool_size"];
@@ -199,12 +216,17 @@ bool PunchRuntime::Prepare(const Json& p) {
   prepare_socket_count_ = pool_ ? agreed_.sockets() : 1;
   LOG_DEBUG(
       "ICE punch session={:016x} event=prepare role={} anchor={}:{} "
-      "socket_target={} sampled_ports={}",
+      "socket_target={} sampled_ports={} swap_on_retry={}",
       log_id_, pool_ ? "pool" : "anchor", Ip(anchor_),
-      nice_address_get_port(&anchor_), prepare_socket_count_, ports_.size());
+      nice_address_get_port(&anchor_), prepare_socket_count_, ports_.size(),
+      swap_on_retry_);
   return true;
 }
 PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
+  return OpenEndpointsBatch(true);
+}
+PunchNegotiation::Preparation PunchRuntime::OpenEndpointsBatch(
+    bool check_mapping) {
   using Result = PunchNegotiation::Preparation;
   // A socket open cannot be preempted. Yield after at most 4 ms or 8 opens
   // so media I/O and feedback get a dispatch between allocation batches.
@@ -212,18 +234,22 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
   constexpr uint32_t kBatchSocketLimit = 8;
   const int64_t started = g_get_monotonic_time();
   const int64_t now = started / 1000;
-  const bool observation_valid =
-      ClassifyPunchMapping(snapshot_, epoch_, now,
-                           local_config_.mapping_sample_max_age_ms) !=
-      PunchMapping::Unknown;
   if (stopped_) return Result::Failed;
-  if (now >= original_deadline_ || now >= remote_snapshot_deadline_ ||
-      !observation_valid) {
-    LOG_DEBUG(
-        "ICE punch session={:016x} event=prepare-failed reason=expired "
-        "window_ms={} peer_mapping_ms={} local_mapping_valid={}",
-        log_id_, original_deadline_ - now, remote_snapshot_deadline_ - now,
-        observation_valid);
+  if (check_mapping) {
+    const bool observation_valid =
+        ClassifyPunchMapping(snapshot_, epoch_, now,
+                             local_config_.mapping_sample_max_age_ms,
+                             fallback_enabled_) != PunchMapping::Unknown;
+    if (now >= original_deadline_ || now >= remote_snapshot_deadline_ ||
+        !observation_valid) {
+      LOG_DEBUG(
+          "ICE punch session={:016x} event=prepare-failed reason=expired "
+          "window_ms={} peer_mapping_ms={} local_mapping_valid={}",
+          log_id_, original_deadline_ - now, remote_snapshot_deadline_ - now,
+          observation_valid);
+      return Result::Failed;
+    }
+  } else if (now >= original_deadline_ || !BaseAlive(true)) {
     return Result::Failed;
   }
   // Only polled by Tick(), which has already validated the base for this
@@ -252,7 +278,7 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
   }
   const int64_t finished = g_get_monotonic_time();
   if (finished / 1000 >= original_deadline_ ||
-      finished / 1000 >= remote_snapshot_deadline_) {
+      (check_mapping && finished / 1000 >= remote_snapshot_deadline_)) {
     return Result::Failed;
   }
   return endpoints_.size() < prepare_socket_count_ ? Result::Pending
@@ -262,8 +288,8 @@ void PunchRuntime::Start(const Id& round, int64_t now) {
   if (stopped_ || budget_) return;
   const bool observation_valid =
       ClassifyPunchMapping(snapshot_, epoch_, now,
-                           local_config_.mapping_sample_max_age_ms) !=
-      PunchMapping::Unknown;
+                           local_config_.mapping_sample_max_age_ms,
+                           fallback_enabled_) != PunchMapping::Unknown;
   if (!observation_valid || now >= remote_snapshot_deadline_ ||
       !BaseAlive(true)) {
     Stop("ineligible");
@@ -283,6 +309,11 @@ void PunchRuntime::Start(const Id& round, int64_t now) {
   schedule_ = std::make_unique<PunchRoundRobin>(
       pool_ ? endpoints_.size() : ports_.size(),
       pool_ ? agreed_.pool_probe_rounds : 1, now);
+  LOG_INFO(
+      "ICE punch started: role={} sockets={} ports={} attempt={} "
+      "swap_on_retry={}",
+      pool_ ? "pool" : "anchor", endpoints_.size(), ports_.size(), attempt_,
+      swap_on_retry_);
 }
 void PunchRuntime::Drain() {
   if (draining_ || stopped_) return;
@@ -293,9 +324,9 @@ void PunchRuntime::Drain() {
 }
 bool PunchRuntime::StartRetry(int64_t now) {
   if (!retry_enabled_ || attempt_ != 1) return false;
-  // No new HELLO, endpoints or authentication scope: reuse the live sockets
-  // authorized at START. Never allocate from an expired mapping observation.
-  // Both peers opted into this mode in SDP and authenticated matching HELLOs.
+  // No new HELLO or authentication scope: share the original ICE deadline and
+  // replay state. Stable+Stable fallback swaps roles to probe the peer as
+  // anchor when the first direction did not converge.
   if (original_deadline_ - now < agreed_.ice_finish_reserve_ms + 1000) {
     return false;
   }
@@ -307,36 +338,69 @@ bool PunchRuntime::StartRetry(int64_t now) {
       MakePunchDeadlines(now, original_deadline_, agreed_.round_duration_ms,
                          agreed_.ice_finish_reserve_ms);
   if (!deadlines.probe) return false;
-  if (!pool_) {
+  const bool next_pool = swap_on_retry_ ? !pool_ : pool_;
+  std::vector<uint16_t> sampled_ports;
+  if (!next_pool) {
     const auto count =
         std::min(agreed_.target_port_count, budget_->probe_limit());
-    auto ports = SamplePunchPorts(count, excluded_ports_, SecurePunchRandom);
-    if (ports.size() != count) {
+    sampled_ports = SamplePunchPorts(count, excluded_ports_, SecurePunchRandom);
+    if (sampled_ports.size() != count) {
       return false;
     }
-    ports_ = std::move(ports);
-    excluded_ports_.insert(ports_.begin(), ports_.end());
   }
   if (!budget_->NextAttempt()) return false;
   LOG_DEBUG(
       "ICE punch session={:016x} event=retry finished_attempt={} "
-      "probes_tx={} probes_rx={} acks_tx={} acks_matched={} promoted={}",
+      "probes_tx={} probes_rx={} acks_tx={} acks_matched={} promoted={} "
+      "swap={}",
       log_id_, attempt_, probes_tx_, probes_rx_, acks_tx_, acks_matched_,
-      promoted_);
+      promoted_, swap_on_retry_);
   ++attempt_;
   deadlines_ = deadlines;
   draining_ = false;
+  if (swap_on_retry_) {
+    nice_agent_punch_stop(agent_, stream_, 1, epoch_, TRUE);
+    endpoints_.clear();
+    outstanding_.clear();
+    acks_.clear();
+    ack_cache_.clear();
+    schedule_.reset();
+    pool_ = next_pool;
+    if (pool_) {
+      ports_.clear();
+      anchor_ = retry_anchor_;
+    } else {
+      ports_ = std::move(sampled_ports);
+      excluded_ports_.insert(ports_.begin(), ports_.end());
+    }
+    prepare_socket_count_ = pool_ ? agreed_.sockets() : 1;
+    retry_preparing_ = true;
+    LOG_INFO("ICE punch retry: attempt={} role={} swap=true", attempt_,
+             pool_ ? "pool" : "anchor");
+    return true;
+  }
+  if (!pool_) {
+    ports_ = std::move(sampled_ports);
+    excluded_ports_.insert(ports_.begin(), ports_.end());
+  }
   // Sequence numbers, replay windows, pending replies and promotion limits
   // span both attempts. A late first-attempt reply can still establish ICE.
   schedule_ = std::make_unique<PunchRoundRobin>(
       pool_ ? endpoints_.size() : ports_.size(),
       pool_ ? agreed_.pool_probe_rounds : 1, now);
+  LOG_INFO("ICE punch retry: attempt={} role={} swap=false", attempt_,
+           pool_ ? "pool" : "anchor");
   return true;
 }
 void PunchRuntime::Stop(const std::string& reason, bool notify) {
   if (stopped_) return;
   stopped_ = true;
+  retry_preparing_ = false;
   if (negotiation_) negotiation_->Stop(reason, notify);
+  LOG_INFO(
+      "ICE punch stopped: reason={} attempt={} probes_tx={} probes_rx={} "
+      "acks_matched={} promoted={}",
+      reason, attempt_, probes_tx_, probes_rx_, acks_matched_, promoted_);
   LOG_DEBUG(
       "ICE punch session={:016x} event=stop reason={} attempt={} sockets={} "
       "control_tx_attempts={} control_tx_errors={} control_rx={} direct_rx={} "
@@ -376,11 +440,28 @@ bool PunchRuntime::Tick(int64_t now) {
   negotiation_->Tick(now);
   if (stopped_) return false;
   if (!budget_) return true;
+  if (retry_preparing_) {
+    if (now >= deadlines_.probe) {
+      Stop("timeout");
+      return false;
+    }
+    const auto prep = OpenEndpointsBatch(false);
+    if (prep == PunchNegotiation::Preparation::Failed) {
+      Stop("resources");
+      return false;
+    }
+    if (prep == PunchNegotiation::Preparation::Pending) return true;
+    retry_preparing_ = false;
+    schedule_ = std::make_unique<PunchRoundRobin>(
+        pool_ ? endpoints_.size() : ports_.size(),
+        pool_ ? agreed_.pool_probe_rounds : 1, now);
+  }
   if (now >= deadlines_.finish) {
     if (!StartRetry(now)) {
       Stop("timeout");
       return false;
     }
+    if (retry_preparing_) return true;
   }
   if (!draining_ &&
       (now >= deadlines_.probe || budget_->exhausted() || schedule_->done())) {
@@ -476,8 +557,8 @@ void PunchRuntime::Control(const uint8_t* data, size_t size, int64_t now) {
 void PunchRuntime::Direct(uint64_t epoch, uint64_t handle,
                           const NiceCandidate* packet, const uint8_t* bytes,
                           size_t size, int64_t now) {
-  if (stopped_ || !budget_ || now >= deadlines_.finish || epoch != epoch_ ||
-      !packet)
+  if (stopped_ || retry_preparing_ || !budget_ || now >= deadlines_.finish ||
+      epoch != epoch_ || !packet)
     return;
   ++direct_rx_;
   auto it = std::find_if(endpoints_.begin(), endpoints_.end(),

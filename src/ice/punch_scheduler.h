@@ -28,26 +28,39 @@ struct PunchMappingSnapshot {
   uint32_t component = 1;
   std::vector<PunchMappingSample> samples;
 };
-enum class PunchMapping { Unknown, StableObserved, DependentObserved };
+enum class PunchMapping {
+  Unknown,
+  SingleSampleObserved,
+  StableObserved,
+  DependentObserved
+};
 PunchMapping ClassifyPunchMapping(const PunchMappingSnapshot&,
                                   uint64_t generation, int64_t now_ms,
-                                  uint32_t max_age_ms = 15000);
+                                  uint32_t max_age_ms = 15000,
+                                  bool allow_single_sample = false);
 // Prefer the selected ICE base, then another UDP base on the same local IP.
 // With no usable observation on that path, prefer a stable mapping. Expired
 // samples are removed from the returned copy; source observations stay intact.
 std::optional<PunchMappingSnapshot> SelectPunchMapping(
     const std::vector<PunchMappingSnapshot>& snapshots,
     const std::string& selected_local_ip, uint16_t selected_local_port,
-    uint64_t generation, int64_t now_ms, uint32_t max_age_ms = 15000);
+    uint64_t generation, int64_t now_ms, uint32_t max_age_ms = 15000,
+    bool allow_single_sample = false);
 punch::Json PunchBudgetJson(const PunchConfig&);
 std::optional<punch::Json> PunchHello(const PunchMappingSnapshot&,
                                       const PunchConfig&, uint64_t generation,
                                       int64_t now_ms, int64_t remaining_ms,
-                                      bool retry = false);
+                                      bool retry = false,
+                                      bool fallback = false);
 // Inputs are already schema/authentication checked. Agreement is deterministic
 // from both HELLOs; each endpoint still enforces its own actual deadline.
 std::optional<punch::Json> MakePunchPlan(const punch::Json& offer,
                                          const punch::Json& answer);
+// True when pool-wide-fallback starts from two StableObserved HELLOs so the
+// retry attempt should swap anchor/pool roles to cover hidden symmetric NAT on
+// either peer.
+bool ShouldSwapPunchRolesOnRetry(const punch::Json& offer,
+                                 const punch::Json& answer);
 using PunchRandom = std::function<bool(uint32_t&)>;
 // Uniform sampling without replacement from unexcluded ports in 1024..65535;
 // return the randomly chosen subset in ascending order for probe scheduling.
