@@ -9,6 +9,7 @@
 #include <chrono>
 
 #include "d3d11_capture_feedback.h"
+#include "wmf_video_encoder.h"
 
 namespace minirtc {
 namespace {
@@ -105,9 +106,10 @@ class WindowsCaptureEncoder final : public MediaCodec {
     return active ? active->SetTargetFrameRate(fps) : -1;
   }
   std::function<void()> PrepareFrameRateLimitUpdate(int fps) override {
-    if (!using_intel_ || fps <= 0 || fps > 240 ||
+    if (!using_capture_adapter_ || using_amf_ || fps <= 0 || fps > 240 ||
         config_.video_content_type != MiniRtcVideoContentType::ScreenContent ||
-        (codec_ != VideoCodecType::H264 && codec_ != VideoCodecType::H265))
+        (codec_ != VideoCodecType::H264 && codec_ != VideoCodecType::H265) ||
+        D3D11AdapterVendorId(observed_device_.Get()) != kIntelAdapterVendorId)
       return {};
     auto intel = std::static_pointer_cast<WmfVideoEncoder>(Active());
     return [this, intel, fps] {
