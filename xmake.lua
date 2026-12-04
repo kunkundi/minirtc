@@ -8,6 +8,12 @@ option("USE_CUDA")
     set_description("Use CUDA for hardware codec acceleration")
 option_end()
 
+option("MINIRTC_ENABLE_AMF")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Try the AMD driver H.264 encoder after Media Foundation fails on Windows x64")
+option_end()
+
 option("MINIRTC_ENABLE_AOM")
     set_default(false)
     set_showmenu(true)
@@ -269,8 +275,14 @@ target("transport")
     "src/transport/channel",
     "src/transport/paced_sender", {public = true})
 
+local has_amf = is_plat("windows") and is_arch("x64", "x86_64") and is_config("MINIRTC_ENABLE_AMF", true)
 target("media")
     set_kind("object")
+    if has_amf then
+        add_defines("MINIRTC_HAS_AMF")
+        add_includedirs("thirdparty/amd-amf/include")
+        add_files("src/media/video/encode/amf/amd_h264_session.cpp")
+    end
     add_deps("log", "frame", "common", "rtp")
     add_includedirs("src/shared")
     if is_harmony then
@@ -424,3 +436,21 @@ target("minirtc")
 --     os.rm("$(projectdir)/out/lib/*.a")
 --     os.rm("$(projectdir)/out/include/log.h")
 -- end)
+
+
+target("minirtc_amf_flow_test")
+    set_default(false)
+    set_kind("binary")
+    add_files("tests/amf_fallback_test.cpp")
+target_end()
+
+if has_amf then
+    target("minirtc_amf_check")
+        set_default(false)
+        set_kind("binary")
+        add_deps("media", "log", "frame", "common")
+        add_packages("openh264")
+        add_includedirs("src/shared")
+        add_files("tests/amd_amf_host_check.cpp")
+    target_end()
+end

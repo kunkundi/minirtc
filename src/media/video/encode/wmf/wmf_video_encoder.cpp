@@ -1,5 +1,10 @@
 #include "wmf_video_encoder.h"
 
+#ifdef MINIRTC_HAS_AMF
+#include "../amf/amd_h264_encoder.h"
+#include "../amf/h264_fallback.h"
+#endif
+
 #include <codecapi.h>
 #include <d3d10_1.h>
 #include <d3d11.h>
@@ -164,6 +169,52 @@ class WmfVideoEncoder::Impl {
     force_idr_ = true;
     sample_clock_.Reset();
   }
+
+#ifdef MINIRTC_HAS_AMF
+  void DeferH264Retry() {
+    h264_fallback_ = H264FallbackState::exhausted;
+    h264_retry_after_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  }
+
+  bool ResumeH264IfReady(int width, int height) {
+    if (h264_fallback_ != H264FallbackState::exhausted) return true;
+    if (width == config_.init_width && height == config_.init_height &&
+        std::chrono::steady_clock::now() < h264_retry_after_)
+      return false;
+    // The failed encoder has been released. Reopen even at the same size.
+    h264_fallback_ = H264FallbackState::software;
+    reconfigure_ = true;
+    return true;
+  }
+
+  bool StartAmf() {
+    if (capture_device_ || codec_ != VideoCodecType::H264) return false;
+    auto amd = std::make_unique<AmdH264Encoder>(clock_);
+    if (amd->Init(config_) != 0) return false;
+    fallback_ = std::move(amd);
+    h264_fallback_ = H264FallbackState::amf;
+    return true;
+  }
+
+  bool StartOpenH264ForFrame(const RawFrame& raw) {
+    LOG_WARN("AMD AMF failed; retrying H.264 input using OpenH264");
+    fallback_.reset();
+    config_.init_width = static_cast<int>(raw.Width());
+    config_.init_height = static_cast<int>(raw.Height());
+    auto software = std::make_unique<OpenH264Encoder>(clock_);
+    if (software->Init(config_) != 0) {
+      DeferH264Retry();
+      LOG_ERROR("OpenH264 initialization failed after AMD AMF fallback");
+      return false;
+    }
+    software->SetTargetFrameRate(input_frame_rate_);
+    software->ForceIdr();
+    fallback_ = std::move(software);
+    return true;
+  }
+  H264FallbackState h264_fallback_ = H264FallbackState::software;
+  std::chrono::steady_clock::time_point h264_retry_after_{};
+#endif
 
   void ConfigureBufferControl(const char* phase, bool verify_current) {
     if (!buffer_control_requested_) return;
@@ -928,8 +979,7 @@ bool WmfVideoEncoder::IsSupported(VideoCodecType codec) {
   }
   if (codec != VideoCodecType::H264) return false;
   wmf::CodecThread worker;
-  if (FAILED(worker.Status())) return false;
-  return worker.Call([] {
+  const bool have_mft = SUCCEEDED(worker.Status()) && worker.Call([] {
     IMFActivate** activations = nullptr;
     UINT32 count = 0;
     const HRESULT hr = EnumerateEncoders(VideoCodecType::H264, &activations, &count);
@@ -937,6 +987,17 @@ bool WmfVideoEncoder::IsSupported(VideoCodecType codec) {
     CoTaskMemFree(activations);
     return SUCCEEDED(hr) && count > 0;
   });
+#ifdef MINIRTC_HAS_AMF
+  if (!have_mft) {
+    // Only pay for an AMF capability probe when there is no advertised H.264 MFT.
+    static const bool have_amf = [] {
+      AmdH264Session probe;
+      return probe.Open(640, 480, 30, 1000000, 60);
+    }();
+    return have_amf;
+  }
+#endif
+  return have_mft;
 }
 
 int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
@@ -951,6 +1012,9 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
     impl_->Reset();
     impl_->fallback_.reset();
     impl_->using_svt_ = false;
+#ifdef MINIRTC_HAS_AMF
+    impl_->h264_fallback_ = H264FallbackState::software;
+#endif
     impl_->initialized_ = false;
     impl_->use_driver_buffer_ = false;
     impl_->config_ = bounded;
@@ -959,6 +1023,18 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
         ClampEncoderTargetBitrate(config.init_bitrate, config.max_bitrate);
   });
   impl_->initialized_ = PrepareEncodeResolution(width, height).first > 0;
+#ifdef MINIRTC_HAS_AMF
+  if (!impl_->initialized_) {
+    impl_->initialized_ = impl_->worker_.Call([&] {
+      impl_->Reset();
+      impl_->config_.init_width = width;
+      impl_->config_.init_height = height;
+      if (!impl_->StartAmf()) return false;
+      LOG_INFO("Media Foundation H.264 initialization failed; using AMD AMF");
+      return true;
+    });
+  }
+#endif
   return impl_->initialized_ ? 0 : -1;
 }
 
@@ -975,6 +1051,10 @@ std::pair<int, int> WmfVideoEncoder::PrepareEncodeResolution(int width, int heig
   if (impl_->using_svt_) return FitVideoResolution(width, height, 0, 0, limits);
   auto size = resolution_selector_.Select(width, height, limits, [&](int w, int h) {
     return impl_->worker_.Call([&] {
+#ifdef MINIRTC_HAS_AMF
+      if (!impl_->ResumeH264IfReady(w, h))
+        return EncoderSizeSupport::Unavailable;
+#endif
       if (impl_->fallback_ || (impl_->encoder_ && impl_->config_.init_width == w &&
                                impl_->config_.init_height == h && !impl_->reconfigure_))
         return EncoderSizeSupport::Supported;
@@ -1002,6 +1082,10 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
   std::vector<EncodedFrame> frames;
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
+#ifdef MINIRTC_HAS_AMF
+    // Resolution selection can return a cached size or be skipped by the caller.
+    if (!impl_->ResumeH264IfReady(raw.Width(), raw.Height())) return -1;
+#endif
     if (!impl_->fallback_) {
       MediaEventType event = MEUnknown;
       HRESULT hr = impl_->EncodeHardware(raw, frames, event);
@@ -1029,16 +1113,24 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
         return -1;
       }
       impl_->Reset();
+#ifdef MINIRTC_HAS_AMF
+      const bool amf_ready = impl_->StartAmf();
+#else
+      constexpr bool amf_ready = false;
+#endif
       if (impl_->codec_ == VideoCodecType::AV1) {
         impl_->fallback_ = std::make_unique<SvtAv1Encoder>(impl_->clock_);
         impl_->config_.average_bitrate = impl_->config_.init_bitrate;
-      } else {
+      } else if (!amf_ready) {
         impl_->fallback_ = std::make_unique<OpenH264Encoder>(impl_->clock_);
       }
       LOG_WARN("Media Foundation hardware encoding failed (0x{:08x}); using {}",
                static_cast<uint32_t>(hr), impl_->fallback_->GetEncoderName());
-      if (impl_->fallback_->Init(impl_->config_) != 0) {
+      if (!amf_ready && impl_->fallback_->Init(impl_->config_) != 0) {
         impl_->fallback_.reset();
+#ifdef MINIRTC_HAS_AMF
+        if (impl_->codec_ == VideoCodecType::H264) impl_->DeferH264Retry();
+#endif
         return -1;
       }
       if (impl_->codec_ == VideoCodecType::AV1) {
@@ -1046,13 +1138,24 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
         if (impl_->fallback_->PrepareEncodeResolution(raw.Width(), raw.Height()) !=
             std::make_pair(int(raw.Width()), int(raw.Height()))) return -1;
       } else {
-        impl_->fallback_->SetTargetFrameRate(impl_->input_frame_rate_);
+        if (impl_->fallback_->SupportsInputFrameRateUpdates())
+          impl_->fallback_->SetInputFrameRate(impl_->input_frame_rate_);
+        else
+          impl_->fallback_->SetTargetFrameRate(impl_->input_frame_rate_);
       }
     }
-    return impl_->fallback_->Encode(raw, [&](const EncodedFrame& frame) {
-      frames.push_back(frame);
-      return 0;
-    });
+    const auto encode = [&] {
+      return impl_->fallback_->Encode(raw, [&](const EncodedFrame& frame) {
+        frames.push_back(frame);
+        return 0;
+      });
+    };
+#ifdef MINIRTC_HAS_AMF
+    if (impl_->codec_ == VideoCodecType::H264)
+      return EncodeH264Fallback(impl_->h264_fallback_, frames, encode,
+                                [&] { return impl_->StartOpenH264ForFrame(raw); });
+#endif
+    return encode();
   });
   for (const auto& frame : frames)
     if (callback) callback(frame);
@@ -1110,8 +1213,12 @@ int WmfVideoEncoder::SetInputFrameRate(int frame_rate) {
     if (!impl_->initialized_) return -1;
     const int fps = std::min(frame_rate, impl_->config_.max_frame_rate);
     if (fps == impl_->input_frame_rate_) return 0;
-    if (impl_->fallback_ && impl_->fallback_->SetTargetFrameRate(fps) != 0)
-      return -1;
+    if (impl_->fallback_) {
+      const int result = impl_->fallback_->SupportsInputFrameRateUpdates()
+                             ? impl_->fallback_->SetInputFrameRate(fps)
+                             : impl_->fallback_->SetTargetFrameRate(fps);
+      if (result != 0) return -1;
+    }
     // Keep the negotiated MFT type/capture ceiling stable. Cadence changes are
     // represented by real sample PTS and duration, not streaming type changes
     // that reset the hardware encoder and force an IDR every second.

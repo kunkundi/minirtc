@@ -8,6 +8,7 @@ Third-party terms continue to apply to their respective code.
 | WebRTC-derived code | `src/common`, `src/qos`, selected RTP/RTCP files, `h264_bitstream_parser.*` | `thirdparty/webrtc/LICENSE` and `thirdparty/webrtc/PATENTS` |
 | inih | `src/inih` | `src/inih/LICENSE` |
 | NVIDIA interface headers | `thirdparty/nvcodec/interface` | `thirdparty/nvcodec/interface/LICENSE` |
+| AMD AMF interface headers | `thirdparty/amd-amf/include` | `thirdparty/amd-amf/LICENSE.txt` and the notices in each header |
 | NVIDIA SDK samples | `src/media/nvcodec` | Redistribution must be verified against the EULA supplied with the exact SDK version |
 
 External runtime dependencies are declared in `xmake.lua` and `thirdparty/`.
