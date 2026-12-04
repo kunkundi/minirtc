@@ -294,7 +294,7 @@ target("media")
         "src/media/video/decode/openh264",
         "src/media/video/encode/avt",
         "src/media/video/decode/dav1d", {public = true})
-        add_syslinks("d3d11", "dxgi", "dxguid", "mfplat", "mf", "mfuuid",
+        add_syslinks("d3d11", "dxgi", "dxguid", "gdi32", "mfplat", "mf", "mfuuid",
             "wmcodecdspuuid", "ole32", "oleaut32", "strmiids", {public = true})
         if is_config("USE_CUDA", true) then
             add_files("src/media/video/encode/nvcodec/*.cpp",
@@ -424,3 +424,13 @@ target("minirtc")
 --     os.rm("$(projectdir)/out/lib/*.a")
 --     os.rm("$(projectdir)/out/include/log.h")
 -- end)
+
+if is_plat("windows") then
+    target("wmf_hevc_binding_smoke")
+        set_kind("binary")
+        set_default(false)
+        add_deps("minirtc")
+        add_includedirs("src/media/video/encode/wmf")
+        add_files("tests/wmf_hevc_binding_smoke.cpp")
+    target_end()
+end

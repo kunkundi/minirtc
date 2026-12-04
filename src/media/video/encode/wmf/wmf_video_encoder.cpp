@@ -16,6 +16,7 @@
 #include <limits>
 #include <mutex>
 
+#include "amd_hevc_adapter.h"
 #include "av1_temporal_unit.h"
 #include "avt/svt_av1_encoder.h"
 #include "encoder_input_timing.h"
@@ -352,7 +353,8 @@ class WmfVideoEncoder::Impl {
     }
   }
 
-  HRESULT Configure(IMFActivate* activation, bool configure_buffer,
+  HRESULT Configure(IMFActivate* activation, ID3D11Device* encoder_device,
+                    bool configure_buffer,
                     bool* applied_tuning = nullptr,
                     bool* applied_reference_limit = nullptr) {
     WCHAR vendor[32]{};
@@ -383,20 +385,20 @@ class WmfVideoEncoder::Impl {
       event_reader_ = Microsoft::WRL::Make<MftEventReader>(events.Get());
       if (!event_reader_) return E_OUTOFMEMORY;
     }
-    if (capture_device_) {
+    if (encoder_device) {
       if (!MFGetAttributeUINT32(attributes.Get(), MF_SA_D3D11_AWARE, FALSE))
         return MF_E_UNSUPPORTED_D3D_TYPE;
-      if (capture_device_->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
+      if (encoder_device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
         return MF_E_UNSUPPORTED_D3D_TYPE;
       ComPtr<ID3D11DeviceContext> immediate;
       ComPtr<ID3D10Multithread> multithread;
-      capture_device_->GetImmediateContext(&immediate);
+      encoder_device->GetImmediateContext(&immediate);
       hr = immediate.As(&multithread);
       if (FAILED(hr)) return hr;
       multithread->SetMultithreadProtected(TRUE);
       UINT token = 0;
       hr = MFCreateDXGIDeviceManager(&token, &device_manager_);
-      if (SUCCEEDED(hr)) hr = device_manager_->ResetDevice(capture_device_.Get(), token);
+      if (SUCCEEDED(hr)) hr = device_manager_->ResetDevice(encoder_device, token);
       if (SUCCEEDED(hr)) hr = encoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
           reinterpret_cast<ULONG_PTR>(device_manager_.Get()));
       if (FAILED(hr)) return hr;
@@ -557,19 +559,44 @@ class WmfVideoEncoder::Impl {
     UINT32 count = 0;
     HRESULT hr = EnumerateEncoders(codec_, &activations, &count, capture_device_.Get());
     if (FAILED(hr)) return hr;
+    const auto amd_bindings = codec_ == VideoCodecType::H265 && !capture_device_
+        ? wmf::FindAmdHevcBindings(activations, count)
+        : std::vector<wmf::AmdHevcBinding>{};
+    auto next_amd = amd_bindings.begin();
     hr = MF_E_TOPO_CODEC_NOT_FOUND;
     bool format_rejected = false;
     for (UINT32 i = 0; i < count; ++i) {
+      ComPtr<IMFActivate> listed;
+      listed.Attach(activations[i]);
       if (!encoder_) {
+        auto* activation = listed.Get();
+        ComPtr<ID3D11Device> encoder_device = capture_device_;
+        IDXGIAdapter1* bound_adapter = nullptr;
+        if (!amd_bindings.empty() && wmf::IsAmdEncoder(activation)) {
+          // Keep other vendors in the MFT ranking. When the AMD registrations
+          // identify a device, try only the verified pairs in DXGI order.
+          if (next_amd == amd_bindings.end()) continue;
+          activation = next_amd->activation.Get();
+          bound_adapter = next_amd->adapter.Get();
+          ++next_amd;
+          hr = D3D11CreateDevice(bound_adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                                D3D11_SDK_VERSION, &encoder_device, nullptr, nullptr);
+          if (FAILED(hr)) {
+            LOG_WARN("Could not create AMD HEVC D3D11 device (0x{:08x})",
+                     static_cast<uint32_t>(hr));
+            continue;
+          }
+        }
         bool applied_tuning = false;
         bool applied_reference_limit = false;
         const auto retry = [&](bool configure_buffer, bool* tuning = nullptr) {
           Reset();
-          const HRESULT shutdown_hr = activations[i]->ShutdownObject();
+          const HRESULT shutdown_hr = activation->ShutdownObject();
           return FAILED(shutdown_hr) ? shutdown_hr
-                                     : Configure(activations[i], configure_buffer, tuning);
+                                     : Configure(activation, encoder_device.Get(), configure_buffer, tuning);
         };
-        hr = Configure(activations[i], !use_driver_buffer_, &applied_tuning,
+        hr = Configure(activation, encoder_device.Get(), !use_driver_buffer_, &applied_tuning,
                        &applied_reference_limit);
         if (FAILED(hr) && applied_reference_limit) {
           // A driver can accept the limit but reject the stream. Keep the
@@ -594,21 +621,30 @@ class WmfVideoEncoder::Impl {
           LOG_DEBUG("Hardware {} MFT initialization failed: 0x{:08x}",
                     CodecName(), static_cast<uint32_t>(hr));
           Reset();
-          activations[i]->ShutdownObject();
+          activation->ShutdownObject();
         } else {
           WCHAR name[256]{};
-          activations[i]->GetString(MFT_FRIENDLY_NAME_Attribute, name, 256,
-                                    nullptr);
+          activation->GetString(MFT_FRIENDLY_NAME_Attribute, name, 256, nullptr);
           char utf8[1024]{};
           WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8, sizeof(utf8), nullptr,
                               nullptr);
           LOG_INFO("Media Foundation hardware {} encoder: {}",
                    CodecName(), utf8);
+          if (bound_adapter) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(bound_adapter->GetDesc1(&desc))) {
+              char device_name[256]{};
+              WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, device_name,
+                                  sizeof(device_name), nullptr, nullptr);
+              LOG_INFO("Bound AMD HEVC MFT to D3D11 adapter {} (LUID {:08x}:{:08x})",
+                       device_name, static_cast<uint32_t>(desc.AdapterLuid.HighPart),
+                       static_cast<uint32_t>(desc.AdapterLuid.LowPart));
+            }
+          }
           // The transform's lifetime is now owned by this codec.
-          activations[i]->DetachObject();
+          activation->DetachObject();
         }
       }
-      activations[i]->Release();
     }
     CoTaskMemFree(activations);
     reconfigure_ = false;
