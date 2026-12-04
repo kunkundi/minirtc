@@ -2800,11 +2800,17 @@ int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
                                                     uint32_t ssrc) {
   if (ssrc_to_name_.find(ssrc) != ssrc_to_name_.end()) {
     std::string channel_name = ssrc_to_name_[ssrc];
-    std::shared_lock lock(stream_receivers_mutex_);
-    if (stream_receivers_.find(channel_name) != stream_receivers_.end()) {
-      return stream_receivers_[channel_name]->transceiver->OnReceiveRtpPacket(
-          data, size);
+    // The audio receiver calls OnReceiveCompleteAudio() synchronously, which
+    // takes this shared lock again. A recursive shared acquire deadlocks once
+    // a writer (CreateVideoCodec) queues in between, so release it first.
+    std::shared_ptr<MediaChannel> transceiver;
+    {
+      std::shared_lock lock(stream_receivers_mutex_);
+      auto it = stream_receivers_.find(channel_name);
+      if (it != stream_receivers_.end() && it->second)
+        transceiver = it->second->transceiver;
     }
+    if (transceiver) return transceiver->OnReceiveRtpPacket(data, size);
   }
 
   return -1;
