@@ -343,8 +343,12 @@ class D3D11VideoDecoder::Impl {
     if (FAILED(hr)) return hr;
     hr = SetOutputType();
     if (FAILED(hr)) return hr;
-    hr = decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-    if (FAILED(hr)) return hr;
+    // BEGIN_STREAMING is optional. The HEVC Video Extension allocates a
+    // semaphore on it that it never closes, leaking a handle per decoder.
+    if (codec_ != VideoCodecType::H265) {
+      hr = decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+      if (FAILED(hr)) return hr;
+    }
     return decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
   }
 
