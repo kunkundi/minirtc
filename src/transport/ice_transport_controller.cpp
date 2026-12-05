@@ -914,10 +914,9 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
     }
 
-    // Reject coalesced frames before copying the full desktop buffer. At 4K,
-    // copying frames that are known to be dropped can consume hundreds of MB/s
-    // and slow the capture callback itself below its configured frame rate.
-    if (task_queue_encode_->PendingTasks() > 0) {
+    // Bound copies to one waiting frame per stream. Simultaneous monitor
+    // captures must each get a turn on the shared encoder queue.
+    if (context->encode_frame_queued) {
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
       return 0;
@@ -1048,6 +1047,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         context->target_width.value_or(source_width),
         context->target_height.value_or(source_height), {},
         resolution_adapter_->GetMaxPixelsForQuality());
+    context->encode_frame_queued = true;
     encode_queue->PostTask([weak_self, weak_context, encode_queue, channel_name,
                             force_i_frame, target_resolution, settings_generation,
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
@@ -1061,7 +1061,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
 
       {
-        std::shared_lock lock(self->stream_senders_mutex_);
+        std::unique_lock lock(self->stream_senders_mutex_);
+        context->encode_frame_queued = false;
         if (self->video_send_paused_ ||
             context->video_settings_generation != settings_generation) return;
       }
