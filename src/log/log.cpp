@@ -17,8 +17,11 @@ std::shared_ptr<spdlog::details::thread_pool> g_log_pool;
 std::shared_ptr<spdlog::logger> g_logger;
 MiniRtcOnLog g_callback = nullptr;
 void* g_callback_data = nullptr;
-MiniRtcLogLevel g_level = SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
-                             ? MiniRtcLogDebug : MiniRtcLogInfo;
+#ifdef MINIRTC_DEBUG
+MiniRtcLogLevel g_level = MiniRtcLogDebug;
+#else
+MiniRtcLogLevel g_level = MiniRtcLogInfo;
+#endif
 thread_local bool g_in_callback = false;
 constexpr spdlog::level::level_enum kLevels[] = {
     spdlog::level::trace, spdlog::level::debug, spdlog::level::info,
@@ -67,15 +70,21 @@ int ConfigureLogging(MiniRtcLogLevel level, MiniRtcOnLog callback, void* user_da
   std::lock_guard configuration_lock(g_configuration_mutex);
   std::unique_lock lock(g_logger_mutex);
   if (g_logger) {
+    const bool sink_unchanged =
+        g_level != MiniRtcLogOff && level != MiniRtcLogOff &&
+        g_callback == callback && g_callback_data == user_data;
     const auto logger = g_logger;
     const auto output = g_output;
     const auto directory = g_log_dir;
     lock.unlock();
     // Wait for in-flight output without holding the logger initialization lock.
     // The outer configuration lock serializes competing replacements.
-    auto sinks = Outputs(directory, level, callback, user_data);
-    output->set_sinks(sinks);
+    if (!sink_unchanged) {
+      auto sinks = Outputs(directory, level, callback, user_data);
+      output->set_sinks(sinks);
+    }
     logger->set_level(kLevels[level]);
+    logger->flush();
     lock.lock();
   }
   g_level = level;
