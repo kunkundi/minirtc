@@ -23,16 +23,16 @@
 #include <type_traits>
 #include <vector>
 
-#include "minirtc.h"
+#include "media_codec.h"
 
 namespace minirtc::wmf {
 using Microsoft::WRL::ComPtr;
 
-inline const GUID& VideoSubtype(MiniRtcVideoCodec codec) {
+inline const GUID& VideoSubtype(VideoCodecType codec) {
   switch (codec) {
-    case MiniRtcVideoCodec::AV1: return MFVideoFormat_AV1;
-    case MiniRtcVideoCodec::H265: return MFVideoFormat_HEVC;
-    case MiniRtcVideoCodec::H264: return MFVideoFormat_H264;
+    case VideoCodecType::AV1: return MFVideoFormat_AV1;
+    case VideoCodecType::H265: return MFVideoFormat_HEVC;
+    case VideoCodecType::H264: return MFVideoFormat_H264;
   }
   return GUID_NULL;
 }

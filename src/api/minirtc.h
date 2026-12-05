@@ -153,7 +153,10 @@ enum MiniRtcVideoQuality {
 };
 
 /// Preferred native video codec. H.265 requires hardware HEVC Main encoding to send and decoding to receive.
-enum class MiniRtcVideoCodec : uint8_t { H264 = 0, AV1 = 1, H265 = 2 };
+enum class MiniRtcVideoCodec : uint8_t {
+  H264 = 0, AV1 = 1, H265 = 2,
+  H264Only = 3  ///< Negotiate only H.264, even if the other peer prefers another codec.
+};
 
 /// Encoding policy for desktop content. Zero selects the low-load policy.
 enum class MiniRtcDesktopEncodingMode : uint8_t {

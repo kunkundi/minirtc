@@ -37,7 +37,7 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithLogDirectory(const MiniRtcParams* params,
 
 MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
     const char* log_directory, MiniRtcVideoCodec codec) {
-  if (codec > MiniRtcVideoCodec::H265) return nullptr;
+  if (codec > MiniRtcVideoCodec::H264Only) return nullptr;
   if (!params) {
     std::cerr << "Params is null" << std::endl;
     return nullptr;

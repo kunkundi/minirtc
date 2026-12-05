@@ -465,7 +465,7 @@ int PeerConnection::UpdateConnectionSettings(bool hardware_acceleration,
                                             MiniRtcVideoCodec codec,
                                             MiniRtcTurnMode turn_mode,
                                             std::optional<bool> desktop_realtime_rate_control) {
-  if (!IsValidTurnMode(turn_mode) || codec > MiniRtcVideoCodec::H265) return -1;
+  if (!IsValidTurnMode(turn_mode) || codec > MiniRtcVideoCodec::H264Only) return -1;
   std::lock_guard lock(connection_info_mutex_);
   connection_info_.hardware_acceleration = hardware_acceleration;
   connection_info_.video_codec = codec;
