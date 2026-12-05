@@ -2798,16 +2798,20 @@ int IceTransportController::OnReceiveVideoRtpPacket(const char* data,
 int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
                                                     size_t size,
                                                     uint32_t ssrc) {
-  if (ssrc_to_name_.find(ssrc) != ssrc_to_name_.end()) {
-    std::string channel_name = ssrc_to_name_[ssrc];
+  std::shared_ptr<MediaChannel> transceiver;
+  {
     std::shared_lock lock(stream_receivers_mutex_);
-    if (stream_receivers_.find(channel_name) != stream_receivers_.end()) {
-      return stream_receivers_[channel_name]->transceiver->OnReceiveRtpPacket(
-          data, size);
+    auto name = ssrc_to_name_.find(ssrc);
+    if (name == ssrc_to_name_.end()) return -1;
+    auto it = stream_receivers_.find(name->second);
+    if (it == stream_receivers_.end() || !it->second ||
+        it->second->type != StreamType::kAudio) {
+      return -1;
     }
+    transceiver = it->second->transceiver;
   }
-
-  return -1;
+  // OnReceiveCompleteAudio synchronously acquires stream_receivers_mutex_.
+  return transceiver ? transceiver->OnReceiveRtpPacket(data, size) : -1;
 }
 
 int IceTransportController::OnReceiveDataRtpPacket(const char* data,
