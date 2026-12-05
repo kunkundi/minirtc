@@ -1,3 +1,9 @@
+/*
+ * @Author: DI JUNKUN
+ * @Date: 2026-12-04
+ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ */
+
 #ifndef _AMF_VIDEO_ENCODER_H_
 #define _AMF_VIDEO_ENCODER_H_
 
@@ -13,4 +19,5 @@ std::unique_ptr<MediaCodec> CreateAmfVideoEncoder(
     ID3D11Device* device, const MediaCodecConfig& config);
 
 }  // namespace minirtc
+
 #endif
