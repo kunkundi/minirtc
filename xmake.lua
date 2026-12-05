@@ -222,6 +222,9 @@ target("ice")
     set_kind("object")
     add_deps("log", "common", "ws")
     add_files("src/ice/*.cpp")
+    if is_plat("windows") then
+        add_syslinks("iphlpapi", {public = true})
+    end
     add_includedirs("src/ws", "src/ice", "src/api", {public = true})
     
 target("ws")

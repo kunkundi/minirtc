@@ -187,10 +187,13 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
         DataRate::BitsPerSec(video_bitrate_limit_bps_));
   const int relay_path_state =
       relay_path_state_.load(std::memory_order_acquire);
+  const int host_direct_path_state =
+      host_direct_path_state_.load(std::memory_order_acquire);
   if (relay_path_state >= 0) {
     controller_->SetRelayPath(
         relay_path_state == 1,
-        webrtc::Timestamp::Millis(webrtc_clock_->TimeInMilliseconds()));
+        webrtc::Timestamp::Millis(webrtc_clock_->TimeInMilliseconds()),
+        /*route_changed=*/false, host_direct_path_state == 1);
   }
   paced_sender_ = std::make_shared<PacedSender>(
       ice_agent_, webrtc_clock_, task_queue_pacer_,
@@ -2582,8 +2585,12 @@ void IceTransportController::UpdateNetworkAvaliablity(bool network_available) {
   UpdateMediaTransportState();
 }
 
-void IceTransportController::SetRelayPath(bool relay_path) {
-  relay_path_state_.store(relay_path ? 1 : 0);
+void IceTransportController::SetRelayPath(bool relay_path,
+                                          bool host_direct_path) {
+  const bool normalized_host_direct = host_direct_path && !relay_path;
+  host_direct_path_state_.store(normalized_host_direct ? 1 : 0,
+                                std::memory_order_release);
+  relay_path_state_.store(relay_path ? 1 : 0, std::memory_order_release);
   if (!task_queue_cc_ || !controller_) return;
 
   // Queue the reset while holding the adapter lock, before any packet on the
@@ -2593,18 +2600,23 @@ void IceTransportController::SetRelayPath(bool relay_path) {
   route.connected = true;
   route.local = route.local.CreateWithTurn(relay_path);
   const uint64_t route_id = transport_feedback_adapter_.SetNetworkRoute(route);
-  task_queue_cc_->PostTask([this, relay_path, route_id] {
-    if (!controller_) return;
-    cc_route_id_ = route_id;
-    ResetFecAdaptation(false);
-    const auto now = webrtc_clock_->CurrentTime();
-    if (paced_sender_) {
-      paced_sender_->PauseProbingUntil(now);
-      paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
-          relay_path ? kRelayPacerBurstIntervalMs : 40));
-    }
-    PostUpdates(controller_->SetRelayPath(relay_path, now, true));
-  });
+  task_queue_cc_->PostTask(
+      [this, relay_path, normalized_host_direct, route_id] {
+        if (!controller_) return;
+        cc_route_id_ = route_id;
+        ResetFecAdaptation(false);
+        const auto now = webrtc_clock_->CurrentTime();
+        if (paced_sender_) {
+          paced_sender_->PauseProbingUntil(now);
+          paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
+              relay_path ? kRelayPacerBurstIntervalMs : 40));
+          paced_sender_->SetMaxBurstSize(PacingController::kMaxBurstSize);
+          paced_sender_->SetMaxHoldBackWindow(
+              PacedSender::kDefaultMaxHoldBackWindow);
+        }
+        PostUpdates(controller_->SetRelayPath(relay_path, now, true,
+                                              normalized_host_direct));
+      });
 }
 
 bool IceTransportController::CanProbeWithoutMedia() {
@@ -3840,9 +3852,19 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
   if (update.pacer_config && task_queue_pacer_ && paced_sender_) {
     const DataRate data_rate = update.pacer_config->data_rate();
     const DataRate pad_rate = update.pacer_config->pad_rate();
-    task_queue_pacer_->PostTask([this, data_rate, pad_rate]() {
-      paced_sender_->SetPacingRates(data_rate, pad_rate);
-    });
+    const auto max_burst_size = update.pacer_config->max_burst_size;
+    const auto max_hold_back_window =
+        update.pacer_config->max_hold_back_window;
+    task_queue_pacer_->PostTask(
+        [this, data_rate, pad_rate, max_burst_size, max_hold_back_window]() {
+          if (max_burst_size) {
+            paced_sender_->SetMaxBurstSize(*max_burst_size);
+          }
+          if (max_hold_back_window) {
+            paced_sender_->SetMaxHoldBackWindow(*max_hold_back_window);
+          }
+          paced_sender_->SetPacingRates(data_rate, pad_rate);
+        });
   }
 
   if (!update.probe_cluster_configs.empty() && task_queue_pacer_ &&
