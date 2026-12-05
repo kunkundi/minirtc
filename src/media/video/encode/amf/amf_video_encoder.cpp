@@ -76,7 +76,7 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMF_VIDEO_ENCODER_TARGET_BITRATE, AMF_VIDEO_ENCODER_FRAMERATE,
       AMF_VIDEO_ENCODER_FRAMESIZE, AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE,
-      AMF_VIDEO_ENCODER_IDR_PERIOD, AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_BASELINE,
+      AMF_VIDEO_ENCODER_IDR_PERIOD, AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_BASELINE,
       AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE, AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR,
       AMF_VIDEO_ENCODER_INSERT_SPS, AMF_VIDEO_ENCODER_QUERY_TIMEOUT,
       AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE};
@@ -106,6 +106,17 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
   return codec == VideoCodecType::H265 ? hevc : avc;
 }
 
+// RFC 6184, Table 5. Constrained Baseline has three equivalent SPS encodings.
+bool IsConstrainedBaselineSps(const uint8_t* nalu, size_t size) {
+  if (size < 4) return false;  // NAL header, profile_idc, constraint flags, level_idc.
+  switch (nalu[1]) {
+    case 0x42: return (nalu[2] & 0x4f) == 0x40;
+    case 0x4d: return (nalu[2] & 0x8f) == 0x80;
+    case 0x58: return (nalu[2] & 0xcf) == 0xc0;
+    default: return false;
+  }
+}
+
 class AmfVideoEncoder final : public MediaCodec {
  public:
   AmfVideoEncoder(std::shared_ptr<SystemClock> clock, VideoCodecType codec, ID3D11Device* device,
@@ -120,18 +131,9 @@ class AmfVideoEncoder final : public MediaCodec {
 
   int Init(const MediaCodecConfig& config) override {
     std::lock_guard lock(mutex_);
-    consecutive_output_failures_ = 0;
+    consecutive_failures_ = 0;
     config_ = config;
-    auto* factory = AmfFactory();
-    if (!factory || !device_ || (device_->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED))
-      return -1;
-    device_->GetImmediateContext(&immediate_);
-    ComPtr<ID3D10Multithread> multithread;
-    if (FAILED(immediate_.As(&multithread))) return -1;
-    multithread->SetMultithreadProtected(TRUE);
-    if (factory->CreateContext(&context_) != AMF_OK || !context_ ||
-        context_->InitDX11(device_.Get()) != AMF_OK || context_->GetDX11Device() != device_.Get())
-      return -1;
+    if (!BindDevice(device_.Get())) return -1;
     return Configure(config.init_width, config.init_height, true) ? 0 : -1;
   }
 
@@ -155,7 +157,7 @@ class AmfVideoEncoder final : public MediaCodec {
   bool HasPersistentHevcTimeout() const override {
     // The capture-adapter selector can still try WMF. Only the final HEVC
     // fallback needs to tell the transport that the stream cannot progress.
-    return !capture_device_ && codec_ == VideoCodecType::H265 && consecutive_output_failures_ >= 2;
+    return !capture_device_ && codec_ == VideoCodecType::H265 && consecutive_failures_ >= 2;
   }
 
   int ForceIdr() override {
@@ -200,15 +202,24 @@ class AmfVideoEncoder final : public MediaCodec {
   int Encode(const RawFrame& raw, std::function<int(const EncodedFrame&)> callback) override {
     std::unique_lock lock(mutex_);
     const int width = static_cast<int>(raw.Width()), height = static_cast<int>(raw.Height());
+    if (!raw.NativeFrame()) {
+      size_t bytes = 0;
+      if (!raw.Buffer() || !GetNv12FrameSize(raw.Width(), raw.Height(), &bytes) || raw.Size() < bytes)
+        return -1;
+    }
     if (!EnsureConfigured(width, height)) return -1;
     amf::AMFSurfacePtr surface;
-    if (!FillSurface(raw, surface)) return -1;
+    if (!FillSurface(raw, surface)) {
+      if (FAILED(device_->GetDeviceRemovedReason())) return FailEncoder("D3D11 device lost during upload");
+      if (!raw.NativeFrame()) return FailEncoder("CPU frame upload failed");
+      return -1;
+    }
     const auto timing = sample_clock_.Next(raw.CapturedTimestamp(), clock_->CurrentTimeUs(), frame_rate_);
     surface->SetPts(timing.time_100ns);
     surface->SetDuration(timing.duration_100ns);
     const bool key_requested = force_idr_ || frame_number_ % config_.key_frame_interval == 0;
-    if (key_requested && !RequestKeyFrame(surface)) return -1;
-    if (component_->SubmitInput(surface) != AMF_OK) return FailOutput("input submission failed");
+    if (key_requested && !RequestKeyFrame(surface)) return FailEncoder("keyframe request failed");
+    if (component_->SubmitInput(surface) != AMF_OK) return FailEncoder("input submission failed");
     amf::AMFDataPtr data;
     const auto deadline = Clock::now() + std::chrono::milliseconds(250);
     while (Clock::now() < deadline) {
@@ -216,17 +227,17 @@ class AmfVideoEncoder final : public MediaCodec {
       const auto result = component_->QueryOutput(&data);
       if (result == AMF_OK && data) break;
       // Waiting cannot make progress if the encoder needs another input.
-      if (result != AMF_REPEAT && result != AMF_OK) return FailOutput("output query failed");
+      if (result != AMF_REPEAT && result != AMF_OK) return FailEncoder("output query failed");
       if (Clock::now() - poll_started < std::chrono::microseconds(500)) WaitForOutput();
     }
-    if (!data) return FailOutput("output timed out");
-    if (data->GetPts() != timing.time_100ns) return FailOutput("unexpected output timestamp");
+    if (!data) return FailEncoder("output timed out");
+    if (data->GetPts() != timing.time_100ns) return FailEncoder("unexpected output timestamp");
     amf::AMFBufferPtr buffer(data);
-    if (!buffer || !buffer->GetNative() || !buffer->GetSize()) return FailOutput("empty bitstream");
+    if (!buffer || !buffer->GetNative() || !buffer->GetSize()) return FailEncoder("empty bitstream");
     const auto* bytes = static_cast<const uint8_t*>(buffer->GetNative());
     bool key_frame = false;
     if (!ValidateBitstream(bytes, buffer->GetSize(), key_frame) || (key_requested && !key_frame))
-      return FailOutput("invalid bitstream or missing keyframe");
+      return FailEncoder("invalid bitstream or missing keyframe");
     EncodedFrame encoded(bytes, buffer->GetSize(), raw.Width(), raw.Height());
     encoded.SetEncodedWidth(raw.Width());
     encoded.SetEncodedHeight(raw.Height());
@@ -237,7 +248,7 @@ class AmfVideoEncoder final : public MediaCodec {
       h264_parser_.ParseBitstream(bytes, buffer->GetSize());
       if (const auto qp = h264_parser_.GetLastSliceQp()) encoded.SetQp(*qp, 0, 51, false);
     }
-    consecutive_output_failures_ = 0;
+    consecutive_failures_ = 0;
     force_idr_ = false;
     ++frame_number_;
     lock.unlock();
@@ -246,6 +257,40 @@ class AmfVideoEncoder final : public MediaCodec {
   }
 
  private:
+  bool BindDevice(ID3D11Device* device) {
+    auto* factory = AmfFactory();
+    if (!factory || !device || (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED))
+      return false;
+    ComPtr<ID3D11DeviceContext> immediate;
+    device->GetImmediateContext(&immediate);
+    ComPtr<ID3D10Multithread> multithread;
+    if (FAILED(immediate.As(&multithread))) return false;
+    multithread->SetMultithreadProtected(TRUE);
+    amf::AMFContextPtr context;
+    if (factory->CreateContext(&context) != AMF_OK || !context ||
+        context->InitDX11(device) != AMF_OK || context->GetDX11Device() != device) {
+      if (context) context->Terminate();
+      return false;
+    }
+    ResetComponent();
+    if (context_) context_->Terminate();
+    context_ = std::move(context);
+    immediate_ = std::move(immediate);
+    device_ = device;
+    return true;
+  }
+
+  bool RecreateCpuDevice() {
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<ID3D11Device> replacement;
+    return SUCCEEDED(device_.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+           SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                       D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                                       D3D11_SDK_VERSION, &replacement, nullptr, nullptr)) &&
+           BindDevice(replacement.Get());
+  }
+
   template <typename T>
   bool SetProperty(amf::AMFComponent* component, const wchar_t* name, T value) const {
     const auto result = component->SetProperty(name, value);
@@ -305,14 +350,16 @@ class AmfVideoEncoder final : public MediaCodec {
       return false;
     const int fps = config_.av1_level.FrameRate(width, height, config_.max_frame_rate);
     const int bitrate = ClampEncoderTargetBitrate(config_.init_bitrate, config_.max_bitrate);
-    // The H.264 SDP advertises Baseline. Keep the encoded profile compatible
-    // until the negotiated profile is passed to the encoder.
+    // AVC and HEVC document a maximum automatic period of 1000. For longer
+    // intervals, Encode() already forces each IDR and inserts its headers.
+    const int gop = codec_ != VideoCodecType::AV1 && config_.key_frame_interval > 1000
+                        ? 0 : config_.key_frame_interval;
     if (!SetProperty(component, properties_.profile, properties_.profile_value) ||
         !SetProperty(component, properties_.rate_control, properties_.cbr) ||
         !SetProperty(component, properties_.bitrate, amf_int64(bitrate)) ||
         !SetProperty(component, properties_.frame_rate, AMFConstructRate(fps, 1)) ||
         !SetProperty(component, properties_.frame_size, AMFConstructSize(width, height)) ||
-        !SetProperty(component, properties_.gop, amf_int64(config_.key_frame_interval)))
+        !SetProperty(component, properties_.gop, amf_int64(gop)))
       return false;
     if (config_.video_content_type == MiniRtcVideoContentType::ScreenContent)
       SetProperty(component, properties_.filler_data, false);
@@ -351,16 +398,22 @@ class AmfVideoEncoder final : public MediaCodec {
   bool EnsureConfigured(int width, int height) {
     if (HasPersistentHevcTimeout()) return false;
     if (component_ && size_ == std::make_pair(width, height)) return true;
+    const bool device_lost = FAILED(device_->GetDeviceRemovedReason());
+    if (device_lost && (capture_device_ || !RecreateCpuDevice())) {
+      FailEncoder("D3D11 device unavailable");
+      return false;
+    }
     if (Configure(width, height)) return true;
-    if (consecutive_output_failures_ != 0) FailOutput("encoder could not reopen");
+    if (device_lost || consecutive_failures_ != 0 || FAILED(device_->GetDeviceRemovedReason()))
+      FailEncoder("encoder could not reopen");
     return false;
   }
 
-  int FailOutput(const char* reason) {
+  int FailEncoder(const char* reason) {
     // Discard any queued output before accepting another PTS. Configure()
     // starts the replacement stream with a keyframe and fresh headers.
     ResetComponent();
-    ++consecutive_output_failures_;
+    ++consecutive_failures_;
     LOG_WARN("{}: {}", properties_.name, reason);
     if (HasPersistentHevcTimeout())
       LOG_ERROR("AMD AMF HEVC encoding stopped after repeated failures; switch to AV1 and reconnect");
@@ -421,9 +474,7 @@ class AmfVideoEncoder final : public MediaCodec {
     const int width = static_cast<int>(raw.Width());
     const int height = static_cast<int>(raw.Height());
     const auto* pixels = raw.Buffer();
-    size_t bytes = 0;
-    if (!pixels || !GetNv12FrameSize(raw.Width(), raw.Height(), &bytes) || raw.Size() < bytes ||
-        context_->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_NV12,
+    if (context_->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_NV12,
                                width, height, &surface) != AMF_OK || !surface)
       return false;
 
@@ -462,6 +513,8 @@ class AmfVideoEncoder final : public MediaCodec {
     const auto nalus = wmf::AnnexBNalus(bytes, size, hevc);
     bool sps = false, pps = false, vps = !hevc, picture = false;
     for (const auto& nalu : nalus) {
+      if (!hevc && nalu.type == 7 && !IsConstrainedBaselineSps(bytes + nalu.offset, nalu.size))
+        return false;
       key |= nalu.IsKeySlice(hevc);
       picture |= hevc ? nalu.type <= 31 : (nalu.type == 1 || nalu.type == 5);
       sps |= nalu.type == (hevc ? 33 : 7);
@@ -485,7 +538,7 @@ class AmfVideoEncoder final : public MediaCodec {
   const std::shared_ptr<SystemClock> clock_;
   const VideoCodecType codec_;
   const AmfCodec& properties_;
-  const ComPtr<ID3D11Device> device_;
+  ComPtr<ID3D11Device> device_;
   const bool capture_device_;
   ComPtr<ID3D11DeviceContext> immediate_;
   amf::AMFContextPtr context_;
@@ -499,7 +552,7 @@ class AmfVideoEncoder final : public MediaCodec {
   Av1Sequence av1_sequence_;
   H264BitstreamParser h264_parser_;
   EncoderSampleClock sample_clock_;
-  std::atomic<unsigned> consecutive_output_failures_{0};
+  std::atomic<unsigned> consecutive_failures_{0};
   uint64_t frame_number_ = 0;
   int frame_rate_ = 60;
   bool force_idr_ = true;
