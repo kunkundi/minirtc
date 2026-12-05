@@ -22,7 +22,8 @@ class PunchRuntime {
   PunchRuntime(NiceAgent*, guint stream, bool offer, uint64_t epoch,
                const PunchConfig&, const punch::Keys&, punch::Id,
                PunchMappingSnapshot snapshot, int64_t deadline_ms,
-               uint64_t log_id, bool retry_enabled = false);
+               uint64_t log_id, bool retry_enabled = false,
+               bool fallback_enabled = false);
   ~PunchRuntime();
   bool Begin(int64_t now_ms);
   bool Tick(int64_t now_ms);
@@ -48,6 +49,7 @@ class PunchRuntime {
   };
   bool Prepare(const punch::Json&);
   PunchNegotiation::Preparation PrepareBatch();
+  PunchNegotiation::Preparation OpenEndpointsBatch(bool check_mapping);
   void Start(const punch::Id&, int64_t now_ms);
   void Drain();
   bool StartRetry(int64_t now_ms);
@@ -64,6 +66,9 @@ class PunchRuntime {
   guint stream_;
   bool offer_, pool_ = false, stopped_ = false, draining_ = false;
   const bool retry_enabled_;
+  const bool fallback_enabled_;
+  bool swap_on_retry_ = false;
+  bool retry_preparing_ = false;
   uint32_t attempt_ = 0;
   uint64_t epoch_;
   const uint64_t log_id_;
@@ -75,11 +80,12 @@ class PunchRuntime {
   punch::Keys keys_;
   punch::Id generation_, round_{};
   PunchMappingSnapshot snapshot_;
+  punch::Json local_hello_, remote_hello_;
   int64_t original_deadline_;
   int64_t remote_snapshot_deadline_ = 0;
   guint base_interface_ = 0;
   PunchDeadlines deadlines_;
-  NiceAddress base_{}, anchor_{};
+  NiceAddress base_{}, anchor_{}, retry_anchor_{};
   std::string peer_ip_;
   std::vector<Endpoint> endpoints_;
   std::vector<uint16_t> ports_;

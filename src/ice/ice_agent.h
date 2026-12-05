@@ -212,6 +212,7 @@ class IceAgent {
   const bool punch_offer_peer_;
   std::atomic<bool> punch_remote_supported_{false};
   std::atomic<bool> punch_retry_supported_{false};
+  std::atomic<bool> punch_fallback_supported_{false};
   std::atomic<bool> punch_negotiated_once_{false};
   std::map<std::string, PunchMappingSnapshot> punch_snapshots_;
   uint64_t punch_epoch_ = 1, punch_snapshot_id_ = 0;
