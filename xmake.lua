@@ -43,10 +43,11 @@ add_rules("mode.release", "mode.debug")
 set_languages("c++17")
 set_encodings("utf-8")
 
+-- Keep LOG_DEBUG compiled into release builds so MiniRtcConfigureLogging can
+-- toggle debug logging at runtime while defaulting to INFO in release mode.
+add_defines("SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_DEBUG")
 if is_mode("debug") then
-    add_defines("SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_DEBUG")
-else
-    add_defines("SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO")
+    add_defines("MINIRTC_DEBUG=1")
 end
 
 set_installdir("$(projectdir)/out")
