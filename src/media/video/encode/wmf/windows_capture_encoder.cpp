@@ -184,8 +184,9 @@ class WindowsCaptureEncoder final : public MediaCodec {
       }
       return;
     }
-    last_texture_ = Clock::now();
     auto* texture = static_cast<ID3D11Texture2D*>(frame->payload.d3d11_nv12.texture);
+    if (!texture) return;
+    last_texture_ = Clock::now();
     ComPtr<ID3D11Device> device;
     texture->GetDevice(&device);
     if (device.Get() == observed_device_.Get()) return;

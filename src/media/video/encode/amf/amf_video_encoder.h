@@ -7,7 +7,8 @@ struct ID3D11Device;
 
 namespace minirtc {
 
-std::shared_ptr<MediaCodec> CreateAmfVideoEncoder(
+// A null device selects an AMD adapter for CPU input.
+std::unique_ptr<MediaCodec> CreateAmfVideoEncoder(
     const std::shared_ptr<SystemClock>& clock, VideoCodecType codec,
     ID3D11Device* device, const MediaCodecConfig& config);
 

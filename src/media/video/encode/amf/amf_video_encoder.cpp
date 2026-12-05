@@ -2,6 +2,7 @@
 
 #include <d3d10_1.h>
 #include <d3d11.h>
+#include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <wrl/wrappers/corewrappers.h>
 #include <libyuv.h>
@@ -16,6 +17,7 @@
 #include <chrono>
 
 #include "av1_temporal_unit.h"
+#include "d3d11_capture_feedback.h"
 #include "encoder_input_timing.h"
 #include "h264_bitstream_parser.h"
 #include "wmf/wmf_utils.h"
@@ -62,6 +64,7 @@ struct AmfCodec {
   amf_int64 key_picture;
   const wchar_t* insert_header;
   const wchar_t* query_timeout;
+  const wchar_t* filler_data;
 };
 
 const AmfCodec& CodecProperties(VideoCodecType codec) {
@@ -74,7 +77,8 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_IDR_PERIOD, AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_BASELINE,
       AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE, AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR,
-      AMF_VIDEO_ENCODER_INSERT_SPS, AMF_VIDEO_ENCODER_QUERY_TIMEOUT};
+      AMF_VIDEO_ENCODER_INSERT_SPS, AMF_VIDEO_ENCODER_QUERY_TIMEOUT,
+      AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE};
   static constexpr AmfCodec hevc{
       AMFVideoEncoder_HEVC, "AMD AMF (H.265)", AMF_VIDEO_ENCODER_HEVC_USAGE,
       AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY,
@@ -84,7 +88,8 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN,
       AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE, AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR,
-      AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT};
+      AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT,
+      AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE};
   static constexpr AmfCodec av1{
       AMFVideoEncoder_AV1, "AMD AMF (AV1)", AMF_VIDEO_ENCODER_AV1_USAGE,
       AMF_VIDEO_ENCODER_AV1_USAGE_LOW_LATENCY, AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY,
@@ -94,15 +99,18 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_AV1_GOP_SIZE, AMF_VIDEO_ENCODER_AV1_PROFILE, AMF_VIDEO_ENCODER_AV1_PROFILE_MAIN,
       AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE, AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE_KEY,
-      AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER, AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT};
+      AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER, AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT,
+      AMF_VIDEO_ENCODER_AV1_FILLER_DATA};
   if (codec == VideoCodecType::AV1) return av1;
   return codec == VideoCodecType::H265 ? hevc : avc;
 }
 
 class AmfVideoEncoder final : public MediaCodec {
  public:
-  AmfVideoEncoder(std::shared_ptr<SystemClock> clock, VideoCodecType codec, ID3D11Device* device)
-      : clock_(std::move(clock)), codec_(codec), properties_(CodecProperties(codec)), device_(device) {}
+  AmfVideoEncoder(std::shared_ptr<SystemClock> clock, VideoCodecType codec, ID3D11Device* device,
+                  bool capture_device)
+      : clock_(std::move(clock)), codec_(codec), properties_(CodecProperties(codec)),
+        device_(device), capture_device_(capture_device) {}
 
   ~AmfVideoEncoder() override {
     ResetComponent();
@@ -119,23 +127,27 @@ class AmfVideoEncoder final : public MediaCodec {
     ComPtr<ID3D10Multithread> multithread;
     if (FAILED(immediate_.As(&multithread))) return -1;
     multithread->SetMultithreadProtected(TRUE);
-    if (factory->CreateContext(&context_) != AMF_OK ||
+    if (factory->CreateContext(&context_) != AMF_OK || !context_ ||
         context_->InitDX11(device_.Get()) != AMF_OK || context_->GetDX11Device() != device_.Get())
       return -1;
-    return Configure(config.init_width, config.init_height) ? 0 : -1;
+    return Configure(config.init_width, config.init_height, true) ? 0 : -1;
   }
 
   std::pair<int, int> PrepareEncodeResolution(int width, int height) override {
     std::lock_guard lock(mutex_);
-    if (component_ && size_ == std::make_pair(width, height)) return size_;
-    return Configure(width, height) ? size_ : std::pair<int, int>{};
+    const auto size = FitToCaps(width, height);
+    if (component_ && size_ == size) return size_;
+    return Configure(size.first, size.second) ? size_ : std::pair<int, int>{};
   }
 
   bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override {
-    return type == MiniRtcNativeVideoFrameD3D11Nv12;
+    return capture_device_ && type == MiniRtcNativeVideoFrameD3D11Nv12;
   }
 
-  VideoResolutionLimits GetEncoderResolutionLimits() const override { return {8192, 8192}; }
+  VideoResolutionLimits GetEncoderResolutionLimits() const override {
+    std::lock_guard lock(mutex_);
+    return resolution_limits_;
+  }
 
   std::string GetEncoderName() const override { return properties_.name; }
 
@@ -236,30 +248,65 @@ class AmfVideoEncoder final : public MediaCodec {
     return false;
   }
 
-  bool Configure(int width, int height) {
-    ResetComponent();
-    size_t bytes = 0;
-    if (!context_ || width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
-        !GetNv12FrameSize(width, height, &bytes) || config_.key_frame_interval <= 0 ||
+  void ReadResolutionCaps(amf::AMFComponent* component) {
+    amf::AMFCapsPtr caps;
+    amf::AMFIOCapsPtr input;
+    if (component->GetCaps(&caps) != AMF_OK || !caps ||
+        caps->GetInputCaps(&input) != AMF_OK || !input) return;
+    amf_int32 min_width = 0, max_width = 0, min_height = 0, max_height = 0;
+    input->GetWidthRange(&min_width, &max_width);
+    input->GetHeightRange(&min_height, &max_height);
+    if (max_width < 2 || max_height < 2 || min_width > max_width || min_height > max_height)
+      return;
+    resolution_limits_ = {max_width, max_height};
+    minimum_size_ = {std::max(2, min_width), std::max(2, min_height)};
+  }
+
+  std::pair<int, int> FitToCaps(int width, int height) const {
+    return FitVideoResolution(width, height, 0, 0, resolution_limits_, 8192 * 8192);
+  }
+
+  bool Configure(int width, int height, bool fit_initial_size = false) {
+    if (!context_ || width < 2 || height < 2 || config_.key_frame_interval <= 0 ||
         config_.max_frame_rate <= 0 || config_.max_frame_rate > 240) return false;
+    ResetComponent();
     amf::AMFComponentPtr component;
     auto result = AmfFactory()->CreateComponent(context_, properties_.component, &component);
-    if (result != AMF_OK) {
+    // Terminate before the AMF smart pointer releases the component, including
+    // when a property or Init fails partway through configuration.
+    auto terminate = [](amf::AMFComponent* failed) { failed->Terminate(); };
+    std::unique_ptr<amf::AMFComponent, decltype(terminate)> terminate_on_failure(component, terminate);
+    if (result != AMF_OK || !component) {
       LOG_WARN("{} unavailable (AMF status {})", properties_.name, static_cast<int>(result));
       return false;
     }
-    const int fps = config_.av1_level.FrameRate(width, height, config_.max_frame_rate);
-    const int bitrate = ClampEncoderTargetBitrate(config_.init_bitrate, config_.max_bitrate);
     const auto usage = config_.UseDesktopRealtimeRateControl()
                            ? properties_.ultra_low_latency : properties_.low_latency;
-    if (!SetProperty(component, properties_.usage, usage) ||
-        !SetProperty(component, properties_.profile, properties_.profile_value) ||
+    if (!SetProperty(component, properties_.usage, usage)) return false;
+    if (fit_initial_size) {
+      ReadResolutionCaps(component);
+      const auto size = FitToCaps(width, height);
+      width = size.first;
+      height = size.second;
+    }
+    size_t bytes = 0;
+    if (width < minimum_size_.first || height < minimum_size_.second ||
+        width > resolution_limits_.max_width || height > resolution_limits_.max_height ||
+        !GetNv12FrameSize(width, height, &bytes))
+      return false;
+    const int fps = config_.av1_level.FrameRate(width, height, config_.max_frame_rate);
+    const int bitrate = ClampEncoderTargetBitrate(config_.init_bitrate, config_.max_bitrate);
+    // The H.264 SDP advertises Baseline. Keep the encoded profile compatible
+    // until the negotiated profile is passed to the encoder.
+    if (!SetProperty(component, properties_.profile, properties_.profile_value) ||
         !SetProperty(component, properties_.rate_control, properties_.cbr) ||
         !SetProperty(component, properties_.bitrate, amf_int64(bitrate)) ||
         !SetProperty(component, properties_.frame_rate, AMFConstructRate(fps, 1)) ||
         !SetProperty(component, properties_.frame_size, AMFConstructSize(width, height)) ||
         !SetProperty(component, properties_.gop, amf_int64(config_.key_frame_interval)))
       return false;
+    if (config_.video_content_type == MiniRtcVideoContentType::ScreenContent)
+      SetProperty(component, properties_.filler_data, false);
     // The capture GPU converter and libyuv's CPU path produce studio-range BT.601.
     const amf_int64 bt601 = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
     if (!SetProperty(component, properties_.input_color, bt601) ||
@@ -285,6 +332,7 @@ class AmfVideoEncoder final : public MediaCodec {
       poll_timer_.Attach(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                TIMER_MODIFY_STATE | SYNCHRONIZE));
     component_ = std::move(component);
+    terminate_on_failure.release();
     size_ = {width, height};
     frame_rate_ = fps;
     force_idr_ = true;
@@ -302,8 +350,8 @@ class AmfVideoEncoder final : public MediaCodec {
   }
 
   int ChangeFrameRate(int fps) {
+    if (!component_ || size_.first <= 0 || size_.second <= 0) return -1;
     fps = config_.av1_level.FrameRate(size_.first, size_.second, std::min(fps, config_.max_frame_rate));
-    if (!component_) return -1;
     if (fps != frame_rate_ && component_->SetProperty(properties_.frame_rate, AMFConstructRate(fps, 1)) != AMF_OK)
       return -1;
     frame_rate_ = fps;
@@ -313,7 +361,9 @@ class AmfVideoEncoder final : public MediaCodec {
   bool FillSurface(const RawFrame& raw, amf::AMFSurfacePtr& surface) {
     const auto* native = raw.NativeFrame();
     if (!native) return UploadCpuSurface(raw, surface);
-    if (native->type != MiniRtcNativeVideoFrameD3D11Nv12 ||
+    if (!SupportsNativeFrameInput(native->type)) return false;
+    auto* texture = static_cast<ID3D11Texture2D*>(native->payload.d3d11_nv12.texture);
+    if (!texture ||
         context_->AllocSurface(amf::AMF_MEMORY_DX11, amf::AMF_SURFACE_NV12,
                                raw.Width(), raw.Height(), &surface) != AMF_OK)
       return false;
@@ -325,7 +375,6 @@ class AmfVideoEncoder final : public MediaCodec {
     target->GetDesc(&desc);
     if (desc.Format != DXGI_FORMAT_NV12 || desc.Width < raw.Width() || desc.Height < raw.Height()) return false;
     const D3D11_BOX box{0, 0, 0, raw.Width(), raw.Height(), 1};
-    auto* texture = static_cast<ID3D11Texture2D*>(native->payload.d3d11_nv12.texture);
     ComPtr<ID3D11Device> source_device;
     texture->GetDevice(&source_device);
     texture->GetDesc(&desc);
@@ -409,12 +458,15 @@ class AmfVideoEncoder final : public MediaCodec {
   const VideoCodecType codec_;
   const AmfCodec& properties_;
   const ComPtr<ID3D11Device> device_;
+  const bool capture_device_;
   ComPtr<ID3D11DeviceContext> immediate_;
   amf::AMFContextPtr context_;
   amf::AMFComponentPtr component_;
   Microsoft::WRL::Wrappers::HandleT<Microsoft::WRL::Wrappers::HandleTraits::HANDLENullTraits> poll_timer_;
   mutable std::mutex mutex_;
   MediaCodecConfig config_;
+  VideoResolutionLimits resolution_limits_{8192, 8192};
+  std::pair<int, int> minimum_size_{2, 2};
   std::pair<int, int> size_;
   Av1Sequence av1_sequence_;
   H264BitstreamParser h264_parser_;
@@ -425,10 +477,35 @@ class AmfVideoEncoder final : public MediaCodec {
 };
 }  // namespace
 
-std::shared_ptr<MediaCodec> CreateAmfVideoEncoder(
+std::unique_ptr<MediaCodec> CreateAmfVideoEncoder(
     const std::shared_ptr<SystemClock>& clock, VideoCodecType codec,
     ID3D11Device* device, const MediaCodecConfig& config) {
-  auto encoder = std::make_shared<AmfVideoEncoder>(clock, codec, device);
-  return encoder->Init(config) == 0 ? encoder : nullptr;
+  if (codec != VideoCodecType::H264 && codec != VideoCodecType::H265 &&
+      codec != VideoCodecType::AV1) return nullptr;
+  if (!AmfFactory()) return nullptr;
+  if (device) {
+    auto encoder = std::make_unique<AmfVideoEncoder>(clock, codec, device, true);
+    if (encoder->Init(config) == 0) return encoder;
+    return nullptr;
+  }
+
+  // CPU input still needs an AMD D3D11 device. Probe each adapter so an
+  // integrated GPU without the requested codec cannot mask a discrete GPU.
+  ComPtr<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return nullptr;
+  for (UINT index = 0;; ++index) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapters1(index, &adapter))) break;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc)) || desc.VendorId != kAmdAdapterVendorId) continue;
+    constexpr UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    ComPtr<ID3D11Device> amd_device;
+    if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                 flags, nullptr, 0, D3D11_SDK_VERSION, &amd_device,
+                                 nullptr, nullptr))) continue;
+    auto encoder = std::make_unique<AmfVideoEncoder>(clock, codec, amd_device.Get(), false);
+    if (encoder->Init(config) == 0) return encoder;
+  }
+  return nullptr;
 }
 }  // namespace minirtc
