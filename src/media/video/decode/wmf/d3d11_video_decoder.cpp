@@ -190,6 +190,8 @@ bool HasKeySlice(const ReceivedFrame& frame, bool hevc) {
 
 class D3D11VideoDecoder::Impl {
  public:
+  enum class Mode { Decode, Probe };
+
   Impl(std::shared_ptr<SystemClock> clock, bool native_output,
        VideoCodecType codec)
       : clock_(std::move(clock)),
@@ -257,7 +259,7 @@ class D3D11VideoDecoder::Impl {
     }
   }
 
-  HRESULT Initialize() {
+  HRESULT Initialize(Mode mode = Mode::Decode) {
     Reset();
     if (FAILED(worker_.Status())) return worker_.Status();
     const GUID& profile = codec_ == VideoCodecType::AV1 ? D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0
@@ -273,7 +275,7 @@ class D3D11VideoDecoder::Impl {
     if (codec_ == VideoCodecType::H264) {
       hr = CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr,
                             CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&decoder_));
-      return FAILED(hr) ? hr : Configure();
+      return FAILED(hr) ? hr : Configure(mode);
     }
 
     // The HEVC Video Extension registers a synchronous, DXVA-aware MFT.
@@ -290,7 +292,7 @@ class D3D11VideoDecoder::Impl {
     for (UINT32 i = 0; i < count; ++i) {
       if (FAILED(hr)) {
         hr = activations[i]->ActivateObject(IID_PPV_ARGS(&decoder_));
-        if (SUCCEEDED(hr)) hr = Configure();
+        if (SUCCEEDED(hr)) hr = Configure(mode);
         if (SUCCEEDED(hr)) {
           activations[i]->DetachObject();
         } else {
@@ -304,7 +306,7 @@ class D3D11VideoDecoder::Impl {
     return hr;
   }
 
-  HRESULT Configure() {
+  HRESULT Configure(Mode mode) {
     ComPtr<IMFAttributes> attributes;
     HRESULT hr = decoder_->GetAttributes(&attributes);
     if (FAILED(hr)) return hr;
@@ -343,9 +345,10 @@ class D3D11VideoDecoder::Impl {
     if (FAILED(hr)) return hr;
     hr = SetOutputType();
     if (FAILED(hr)) return hr;
-    // BEGIN_STREAMING is optional. The HEVC Video Extension allocates a
-    // semaphore on it that it never closes, leaking a handle per decoder.
-    if (codec_ != VideoCodecType::H265) {
+    // The HEVC Video Extension leaks a semaphore when streaming starts.
+    // Skip allocation for probes. During decoding, request it here so
+    // Initialize can try the next transform if allocation fails.
+    if (mode == Mode::Decode || codec_ != VideoCodecType::H265) {
       hr = decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
       if (FAILED(hr)) return hr;
     }
@@ -508,7 +511,8 @@ bool D3D11VideoDecoder::IsSupported(VideoCodecType codec) {
   if (codec != VideoCodecType::H264 && codec != VideoCodecType::H265 &&
       codec != VideoCodecType::AV1) return false;
   Impl probe(std::make_shared<SystemClock>(), false, codec);
-  return probe.worker_.Call([&] { return SUCCEEDED(probe.Initialize()); });
+  return probe.worker_.Call(
+      [&] { return SUCCEEDED(probe.Initialize(Impl::Mode::Probe)); });
 }
 
 int D3D11VideoDecoder::Init() {
