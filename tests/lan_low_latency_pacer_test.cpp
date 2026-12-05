@@ -230,33 +230,33 @@ int main() {
   {
     // 3 ms LAN + 20 ms receiver feedback wait => 23 ms feedback_rtt, 20 ms ATO => 3 ms wire RTT.
     const auto lan_wire = LanLowLatencyPolicy::ComputeWireRtt(
-        TimeDelta::Millis(23), TimeDelta::Millis(20), TimeDelta::Zero());
+        TimeDelta::Millis(23), TimeDelta::Millis(20));
     ok &= Expect(lan_wire == TimeDelta::Millis(3),
                  "wire RTT must deduct 20 ms receiver feedback wait");
 
     // Genuine 30 ms WAN + 20 ms ATO => 30 ms wire RTT (still triggers fallback).
     const auto wan_wire = LanLowLatencyPolicy::ComputeWireRtt(
-        TimeDelta::Millis(50), TimeDelta::Millis(20), TimeDelta::Zero());
+        TimeDelta::Millis(50), TimeDelta::Millis(20));
     ok &= Expect(wan_wire == TimeDelta::Millis(30),
                  "wire RTT must preserve genuine 30 ms WAN propagation delay");
 
     // 1/1024 s ATO rounding on sub-ms LAN clamps safely to 0 ms.
     const auto sub_ms = LanLowLatencyPolicy::ComputeWireRtt(
-        TimeDelta::Millis(0), TimeDelta::Millis(1), TimeDelta::Zero());
+        TimeDelta::Millis(0), TimeDelta::Millis(1));
     ok &= Expect(sub_ms == TimeDelta::Zero(),
                  "small ATO quantization overshoot should clamp to 0 ms");
 
-    // Implausibly large / corrupted ATO falls back instead of clamping to 0 ms.
+    // An implausible ATO provides no wire RTT sample.
     const auto bad_ato = LanLowLatencyPolicy::ComputeWireRtt(
-        TimeDelta::Millis(50), TimeDelta::Millis(500), TimeDelta::Millis(10));
-    ok &= Expect(bad_ato == TimeDelta::Millis(40),
-                 "corrupt oversized ATO must fall back to intra-report pending time");
+        TimeDelta::Millis(50), TimeDelta::Millis(500));
+    ok &= Expect(bad_ato.IsPlusInfinity(),
+                 "oversized ATO must not supply a wire RTT sample");
 
-    // Missing ATO falls back to intra-report pending time.
+    // Missing ATO provides no wire RTT sample.
     const auto no_ato = LanLowLatencyPolicy::ComputeWireRtt(
-        TimeDelta::Millis(25), TimeDelta::PlusInfinity(), TimeDelta::Millis(20));
-    ok &= Expect(no_ato == TimeDelta::Millis(5),
-                 "missing ATO should fall back to intra-report pending time");
+        TimeDelta::Millis(25), TimeDelta::PlusInfinity());
+    ok &= Expect(no_ato.IsPlusInfinity(),
+                 "missing ATO must not supply a wire RTT sample");
   }
 
   return ok ? 0 : 1;

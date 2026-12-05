@@ -85,6 +85,7 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   }
   relay_path_ = relay_path;
   host_direct_path_ = normalized_host_direct;
+  last_lan_feedback_time_ = Timestamp::MinusInfinity();
   last_lan_wire_rtt_ = TimeDelta::PlusInfinity();
   lan_low_latency_policy_.Reset();
   probe_controller_->SetRelayPath(relay_path);
@@ -336,12 +337,10 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     min_propagation_rtt = std::min(min_propagation_rtt, propagation_rtt);
     min_wire_rtt = std::min(
         min_wire_rtt, LanLowLatencyPolicy::ComputeWireRtt(
-                          feedback_rtt, feedback.arrival_time_offset,
-                          min_pending_time));
+                          feedback_rtt, feedback.arrival_time_offset));
   }
-  if (min_wire_rtt.IsFinite()) {
-    last_lan_wire_rtt_ = min_wire_rtt;
-  }
+  last_lan_wire_rtt_ = min_wire_rtt;
+  last_lan_feedback_time_ = report.feedback_time;
 
   if (max_feedback_rtt.IsFinite()) {
     feedback_max_rtts_.push_back(max_feedback_rtt.ms());
@@ -536,8 +535,11 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
       delay_based_bwe_->last_state());
   const bool cause_changed = last_probe_limited_cause_ != limited_cause;
 
+  const bool fresh_lan_feedback =
+      last_lan_feedback_time_.IsFinite() && at_time >= last_lan_feedback_time_ &&
+      at_time - last_lan_feedback_time_ <= LanLowLatencyPolicy::kMaxFeedbackAge;
   const TimeDelta lan_wire_rtt =
-      last_lan_wire_rtt_.IsFinite() ? last_lan_wire_rtt_ : round_trip_time;
+      fresh_lan_feedback ? last_lan_wire_rtt_ : TimeDelta::PlusInfinity();
   LanLowLatencyPolicy::Input lan_input;
   lan_input.at_time = at_time;
   lan_input.relay_path = relay_path_;

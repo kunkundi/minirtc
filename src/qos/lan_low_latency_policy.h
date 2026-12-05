@@ -24,6 +24,9 @@ class LanLowLatencyPolicy {
       webrtc::TimeDelta::Millis(15);
   static constexpr webrtc::TimeDelta kCooldownAfterFallback =
       webrtc::TimeDelta::Seconds(2);
+  // Allow four 250 ms feedback intervals before returning to normal pacing.
+  static constexpr webrtc::TimeDelta kMaxFeedbackAge =
+      webrtc::TimeDelta::Seconds(1);
   static constexpr webrtc::TimeDelta kMaxAtoOvershootTolerance =
       webrtc::TimeDelta::Millis(2);
   static constexpr webrtc::DataRate kMinPacingRate =
@@ -88,6 +91,8 @@ class LanLowLatencyPolicy {
           *transition_reason = "loss_based_decrease";
         } else if (in.encoding_rate_ratio < kMinEncodingRateRatio) {
           *transition_reason = "cwnd_pushback";
+        } else if (!in.round_trip_time.IsFinite()) {
+          *transition_reason = "wire_rtt_unavailable";
         } else {
           *transition_reason = "rtt_exceeded";
         }
@@ -121,22 +126,20 @@ class LanLowLatencyPolicy {
 
   // Deduct the receiver's reported feedback hold time (RFC 8888 ATO) from
   // feedback_rtt so batching delays on the receiver do not inflate wire RTT.
-  // Reject implausibly large ATO values that exceed feedback_rtt beyond clock
-  // quantization tolerance and fall back to intra-report pending time.
+  // Missing or inconsistent timing cannot qualify a path for LAN pacing.
   static webrtc::TimeDelta ComputeWireRtt(
-      webrtc::TimeDelta feedback_rtt, webrtc::TimeDelta arrival_time_offset,
-      webrtc::TimeDelta fallback_pending_time) {
-    if (arrival_time_offset.IsFinite() &&
-        arrival_time_offset >= webrtc::TimeDelta::Zero() &&
-        arrival_time_offset <= feedback_rtt + kMaxAtoOvershootTolerance) {
-      return std::max(webrtc::TimeDelta::Zero(),
-                      feedback_rtt - arrival_time_offset);
+      webrtc::TimeDelta feedback_rtt, webrtc::TimeDelta arrival_time_offset) {
+    if (!feedback_rtt.IsFinite() || feedback_rtt < webrtc::TimeDelta::Zero() ||
+        !arrival_time_offset.IsFinite() ||
+        arrival_time_offset < webrtc::TimeDelta::Zero() ||
+        arrival_time_offset - feedback_rtt > kMaxAtoOvershootTolerance) {
+      return webrtc::TimeDelta::PlusInfinity();
     }
     return std::max(webrtc::TimeDelta::Zero(),
-                    feedback_rtt - fallback_pending_time);
+                    feedback_rtt - arrival_time_offset);
   }
 
-  // Return true only when both host addresses indicate a local LAN route:
+  // Address eligibility filter. The selected ICE pair also needs an on-link route.
   // - IPv4: both in RFC 1918 private, link-local (169.254/16), or loopback
   //   (excludes public IPv4 and 100.64/10 CGNAT/overlay ranges).
   // - IPv6: both IPv4-mapped LAN, both local-scope (::1, fe80::/10, fc00::/7),

@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "common.h"
+#include "ice_route.h"
 #include "lan_low_latency_policy.h"
 #include "log.h"
 #include "rtp_extension_negotiation.h"
@@ -573,7 +574,8 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
       remote->type == NICE_CANDIDATE_TYPE_HOST &&
       local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
       remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
-      LanLowLatencyPolicy::IsLanAddressPair(local_ip, remote_ip);
+      LanLowLatencyPolicy::IsLanAddressPair(local_ip, remote_ip) &&
+      IsOnLinkIceRoute(local->addr.s.addr, remote->addr.s.addr);
   TraversalType previous;
   {
     std::lock_guard lock(selected_pair_mutex_);
