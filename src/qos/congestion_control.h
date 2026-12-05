@@ -11,6 +11,7 @@
 #include "api/transport/network_types.h"
 #include "bitrate_limits.h"
 #include "delay_based_bwe.h"
+#include "lan_low_latency_policy.h"
 #include "packet_loss_tracker.h"
 #include "probe_bitrate_estimator.h"
 #include "probe_controller.h"
@@ -47,7 +48,12 @@ class CongestionControl {
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
 
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,
-                                    bool route_changed = false);
+                                    bool route_changed = false,
+                                    bool host_direct_path = false);
+
+  bool IsLanDirectLowLatencyActive() const {
+    return lan_low_latency_policy_.active();
+  }
 
   void MaybeTriggerOnNetworkChanged(NetworkControlUpdate* update,
                                     Timestamp at_time);
@@ -98,10 +104,14 @@ class CongestionControl {
 
   uint8_t last_estimated_fraction_loss_ = 0;
   TimeDelta last_estimated_round_trip_time_ = TimeDelta::PlusInfinity();
+  Timestamp last_lan_feedback_time_ = Timestamp::MinusInfinity();
+  TimeDelta last_lan_wire_rtt_ = TimeDelta::PlusInfinity();
 
   bool previously_in_alr_ = false;
   bool last_reported_in_alr_ = false;
   bool relay_path_ = false;
+  bool host_direct_path_ = false;
+  LanLowLatencyPolicy lan_low_latency_policy_;
   std::optional<BandwidthLimitedCause> last_probe_limited_cause_;
   bool first_feedback_received_ = false;
   Timestamp last_diagnostic_time_ = Timestamp::MinusInfinity();

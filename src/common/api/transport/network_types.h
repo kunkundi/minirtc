@@ -170,6 +170,7 @@ struct PacketResult {
 
   SentPacket sent_packet;
   Timestamp receive_time = Timestamp::PlusInfinity();
+  TimeDelta arrival_time_offset = TimeDelta::PlusInfinity();
   bool previously_reported_lost = false;
   EcnMarking ecn = EcnMarking::kNotEct;
 };
@@ -216,6 +217,9 @@ struct PacerConfig {
   TimeDelta time_window = TimeDelta::PlusInfinity();
   // Pacer should send at least pad_window data over time_window duration.
   DataSize pad_window = DataSize::Zero();
+  // Optional overrides for burst size and hold-back coalescing window.
+  std::optional<DataSize> max_burst_size;
+  std::optional<TimeDelta> max_hold_back_window;
   DataRate data_rate() const { return data_window / time_window; }
   DataRate pad_rate() const { return pad_window / time_window; }
 };

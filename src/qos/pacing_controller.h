@@ -158,6 +158,8 @@ class PacingController {
   // packet "debt" that correspond to approximately the send rate during
   // 'burst_interval'.
   void SetSendBurstInterval(TimeDelta burst_interval);
+  void SetMaxBurstSize(DataSize max_burst_size);
+  DataSize max_burst_size() const { return max_burst_size_; }
 
   // A probe may be sent without first waing for a media packet.
   void SetAllowProbeWithoutMediaPacket(bool allow);
@@ -251,6 +253,7 @@ class PacingController {
   DataRate max_rate = DataRate::BitsPerSec(100'000'000);
   DataSize transport_overhead_per_packet_;
   TimeDelta send_burst_interval_;
+  DataSize max_burst_size_;
 
   // TODO(webrtc:9716): Remove this when we are certain clocks are monotonic.
   // The last millisecond timestamp returned by `clock_`.
