@@ -16,7 +16,9 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 
+#include "amd_hevc_adapter.h"
 #include "av1_temporal_unit.h"
 #include "avt/svt_av1_encoder.h"
 #include "d3d11_capture_feedback.h"
@@ -146,6 +148,7 @@ class WmfVideoEncoder::Impl {
   }
 
   void Reset() {
+    active_amd_pair_.reset();
     event_reader_.Reset();
     output_poll_timer_.Close();
     api_.Reset();
@@ -356,7 +359,8 @@ class WmfVideoEncoder::Impl {
     }
   }
 
-  HRESULT Configure(IMFActivate* activation, bool configure_buffer,
+  HRESULT Configure(IMFActivate* activation, ID3D11Device* encoder_device,
+                    bool configure_buffer,
                     bool* applied_tuning = nullptr,
                     bool* applied_reference_limit = nullptr) {
     WCHAR vendor[32]{};
@@ -386,20 +390,20 @@ class WmfVideoEncoder::Impl {
       event_reader_ = Microsoft::WRL::Make<MftEventReader>(events.Get());
       if (!event_reader_) return E_OUTOFMEMORY;
     }
-    if (capture_device_) {
+    if (encoder_device) {
       if (!MFGetAttributeUINT32(attributes.Get(), MF_SA_D3D11_AWARE, FALSE))
         return MF_E_UNSUPPORTED_D3D_TYPE;
-      if (capture_device_->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
+      if (encoder_device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
         return MF_E_UNSUPPORTED_D3D_TYPE;
       ComPtr<ID3D11DeviceContext> immediate;
       ComPtr<ID3D10Multithread> multithread;
-      capture_device_->GetImmediateContext(&immediate);
+      encoder_device->GetImmediateContext(&immediate);
       hr = immediate.As(&multithread);
       if (FAILED(hr)) return hr;
       multithread->SetMultithreadProtected(TRUE);
       UINT token = 0;
       hr = MFCreateDXGIDeviceManager(&token, &device_manager_);
-      if (SUCCEEDED(hr)) hr = device_manager_->ResetDevice(capture_device_.Get(), token);
+      if (SUCCEEDED(hr)) hr = device_manager_->ResetDevice(encoder_device, token);
       if (SUCCEEDED(hr)) hr = encoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
           reinterpret_cast<ULONG_PTR>(device_manager_.Get()));
       if (FAILED(hr)) return hr;
@@ -560,69 +564,105 @@ class WmfVideoEncoder::Impl {
     return codec_ == VideoCodecType::H265 ? "H.265" : "H.264";
   }
 
+  HRESULT OpenCandidate(const wmf::EncoderCandidate& candidate) {
+    auto* activation = candidate.activation.Get();
+    ComPtr<ID3D11Device> encoder_device = capture_device_;
+    if (candidate.adapter) {
+      const HRESULT hr = D3D11CreateDevice(candidate.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
+          nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+          &encoder_device, nullptr, nullptr);
+      if (FAILED(hr)) {
+        LOG_WARN("Could not create AMD HEVC D3D11 device (0x{:08x})", static_cast<uint32_t>(hr));
+        return MF_E_UNSUPPORTED_D3D_TYPE;
+      }
+    }
+    bool applied_tuning = false;
+    bool applied_reference_limit = false;
+    const auto retry = [&](bool configure_buffer, bool* tuning = nullptr) {
+      Reset();
+      const HRESULT shutdown_hr = activation->ShutdownObject();
+      return FAILED(shutdown_hr) ? shutdown_hr
+                                 : Configure(activation, encoder_device.Get(), configure_buffer, tuning);
+    };
+    HRESULT hr = Configure(activation, encoder_device.Get(), !use_driver_buffer_,
+                           &applied_tuning, &applied_reference_limit);
+    if (FAILED(hr) && applied_reference_limit) {
+      // A driver can accept the limit but reject the stream. Keep the
+      // balanced quality/speed preset on the retry with driver defaults.
+      applied_tuning = false;
+      hr = retry(!use_driver_buffer_, &applied_tuning);
+    }
+    if (FAILED(hr) && applied_tuning) hr = retry(!use_driver_buffer_);
+    if (FAILED(hr) && buffer_initialization_write_attempted_) {
+      // Even an accepted optional property can make subsequent media-type
+      // negotiation or stream start fail. Reactivate this same MFT once
+      // with no HRD writes before falling back to another encoder. This
+      // path runs only during initialization, never for dynamic updates.
+      LOG_DEBUG("WMF encoder retry without optional buffer control: "
+                "initialization_status=0x{:08x}",
+                static_cast<uint32_t>(hr));
+      hr = retry(false);
+    }
+    if (FAILED(hr)) {
+      Reset();
+      activation->ShutdownObject();
+      return hr;
+    }
+    WCHAR name[256]{};
+    activation->GetString(MFT_FRIENDLY_NAME_Attribute, name, 256, nullptr);
+    char utf8[1024]{};
+    WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8, sizeof(utf8), nullptr,
+                        nullptr);
+    LOG_INFO("Media Foundation hardware {} encoder: {}",
+             CodecName(), utf8);
+    if (candidate.adapter) {
+      active_amd_pair_ = candidate.pair;
+      DXGI_ADAPTER_DESC1 desc{};
+      if (SUCCEEDED(candidate.adapter->GetDesc1(&desc))) {
+        char device_name[256]{};
+        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, device_name,
+                            sizeof(device_name), nullptr, nullptr);
+        LOG_INFO("Bound AMD HEVC MFT to D3D11 adapter {} (LUID {:08x}:{:08x})",
+                 device_name, static_cast<uint32_t>(desc.AdapterLuid.HighPart),
+                 static_cast<uint32_t>(desc.AdapterLuid.LowPart));
+      }
+    }
+    activation->DetachObject();
+    return S_OK;
+  }
+
   HRESULT Initialize() {
     Reset();
+    const auto size = std::make_pair(config_.init_width, config_.init_height);
+    if (failed_amd_size_ != size) {
+      failed_amd_pairs_.clear();
+      failed_amd_size_ = size;
+    }
     if (FAILED(worker_.Status())) return worker_.Status();
     IMFActivate** activations = nullptr;
     UINT32 count = 0;
     HRESULT hr = EnumerateEncoders(codec_, &activations, &count, capture_device_.Get());
     if (FAILED(hr)) return hr;
-    hr = MF_E_TOPO_CODEC_NOT_FOUND;
-    bool format_rejected = false;
-    for (UINT32 i = 0; i < count; ++i) {
-      if (!encoder_) {
-        bool applied_tuning = false;
-        bool applied_reference_limit = false;
-        const auto retry = [&](bool configure_buffer, bool* tuning = nullptr) {
-          Reset();
-          const HRESULT shutdown_hr = activations[i]->ShutdownObject();
-          return FAILED(shutdown_hr) ? shutdown_hr
-                                     : Configure(activations[i], configure_buffer, tuning);
-        };
-        hr = Configure(activations[i], !use_driver_buffer_, &applied_tuning,
-                       &applied_reference_limit);
-        if (FAILED(hr) && applied_reference_limit) {
-          // A driver can accept the limit but reject the stream. Keep the
-          // balanced quality/speed preset on the retry with driver defaults.
-          applied_tuning = false;
-          hr = retry(!use_driver_buffer_, &applied_tuning);
-        }
-        if (FAILED(hr) && applied_tuning) hr = retry(!use_driver_buffer_);
-        if (FAILED(hr) && buffer_initialization_write_attempted_) {
-          // Even an accepted optional property can make subsequent media-type
-          // negotiation or stream start fail. Reactivate this same MFT once
-          // with no HRD writes before falling back to another encoder. This
-          // path runs only during initialization, never for dynamic updates.
-          LOG_DEBUG("WMF encoder retry without optional buffer control: "
-                    "initialization_status=0x{:08x}",
-                    static_cast<uint32_t>(hr));
-          hr = retry(false);
-        }
-        if (FAILED(hr)) {
-          format_rejected |= hr == MF_E_INVALIDMEDIATYPE || hr == E_INVALIDARG ||
-                             hr == E_OUTOFMEMORY;
-          LOG_DEBUG("Hardware {} MFT initialization failed: 0x{:08x}",
-                    CodecName(), static_cast<uint32_t>(hr));
-          Reset();
-          activations[i]->ShutdownObject();
-        } else {
-          WCHAR name[256]{};
-          activations[i]->GetString(MFT_FRIENDLY_NAME_Attribute, name, 256,
-                                    nullptr);
-          char utf8[1024]{};
-          WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8, sizeof(utf8), nullptr,
-                              nullptr);
-          LOG_INFO("Media Foundation hardware {} encoder: {}",
-                   CodecName(), utf8);
-          // The transform's lifetime is now owned by this codec.
-          activations[i]->DetachObject();
-        }
-      }
-      activations[i]->Release();
-    }
+    std::vector<wmf::EncoderCandidate> candidates(count);
+    for (UINT32 i = 0; i < count; ++i) candidates[i].activation.Attach(activations[i]);
     CoTaskMemFree(activations);
+    if (codec_ == VideoCodecType::H265 && !capture_device_)
+      wmf::BindAmdHevcAdapters(candidates);
+
     reconfigure_ = false;
-    if (encoder_) return S_OK;
+    bool format_rejected = false;
+    hr = MF_E_TOPO_CODEC_NOT_FOUND;
+    for (const auto& candidate : candidates) {
+      if (candidate.adapter && std::find(failed_amd_pairs_.begin(), failed_amd_pairs_.end(),
+                                         candidate.pair) != failed_amd_pairs_.end())
+        continue;
+      hr = OpenCandidate(candidate);
+      if (SUCCEEDED(hr)) return hr;
+      format_rejected |= hr == MF_E_INVALIDMEDIATYPE || hr == E_INVALIDARG ||
+                         hr == E_OUTOFMEMORY;
+      LOG_DEBUG("Hardware {} MFT initialization failed: 0x{:08x}",
+                CodecName(), static_cast<uint32_t>(hr));
+    }
     // An unavailable adapter must not mask a size rejection on another GPU.
     return format_rejected ? MF_E_INVALIDMEDIATYPE : hr;
   }
@@ -970,7 +1010,8 @@ class WmfVideoEncoder::Impl {
 
   HRESULT EncodeHardware(const RawFrame& raw,
                          std::vector<EncodedFrame>& frames,
-                         MediaEventType& event_type) {
+                         MediaEventType& event_type,
+                         std::chrono::steady_clock::time_point recovery_deadline) {
     bool restarted_stream = false;
     const bool bitrate_restart = ShouldRestartForBitrate();
     const bool change_fps = ShouldChangeFrameRate(bitrate_restart);
@@ -1014,8 +1055,8 @@ class WmfVideoEncoder::Impl {
     if (SUCCEEDED(hr) && restarted_stream)
       hr = input->SetUINT32(MFSampleExtension_Discontinuity, TRUE);
     if (FAILED(hr)) return hr;
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto deadline = std::min(recovery_deadline,
+        std::chrono::steady_clock::now() + std::chrono::seconds(2));
     bool submitted = false;
     // Low-latency, no-B-frame mode must produce this frame before accepting the
     // next one. A bounded wait also handles driver/device loss without hanging
@@ -1093,6 +1134,57 @@ class WmfVideoEncoder::Impl {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
+  HRESULT EncodeWithRecovery(const RawFrame& raw, std::vector<EncodedFrame>& frames) {
+    using SteadyClock = std::chrono::steady_clock;
+    auto deadline = SteadyClock::time_point::max();
+    MediaEventType event = MEUnknown;
+    if (codec_ != VideoCodecType::H265) return EncodeHardware(raw, frames, event, deadline);
+
+    // Allow two normal 2 s waits (explicit buffer and driver default) and a
+    // further 2 s for alternate pairs. All retries share the original frame.
+    const auto startup_deadline = SteadyClock::now() + std::chrono::seconds(6);
+    for (;;) {
+      event = MEUnknown;
+      const HRESULT hr = EncodeHardware(raw, frames, event, deadline);
+      const bool timeout = hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+      if (timeout) {
+        ++consecutive_hevc_timeouts_;
+        LOG_WARN("HEVC encoder timed out: outputs={} last_event={} input_credit={} attempt={}",
+                 sequence_, static_cast<unsigned>(event), input_credit_, consecutive_hevc_timeouts_);
+      } else {
+        consecutive_hevc_timeouts_ = 0;
+      }
+      if (SUCCEEDED(hr)) return hr;
+
+      const bool amd_startup = sequence_ == 0 && active_amd_pair_;
+      if (amd_startup) deadline = startup_deadline;
+      if (SteadyClock::now() >= deadline) return hr;
+
+      if ((event == MEError || (timeout && sequence_ == 0)) &&
+          buffer_initialization_write_attempted_ && !use_driver_buffer_) {
+        LOG_WARN("HEVC MFT failed with explicit buffer sizing; retrying the frame "
+                 "with the driver default (0x{:08x})", static_cast<uint32_t>(hr));
+        use_driver_buffer_ = true;
+        reconfigure_ = true;
+        continue;
+      }
+      if (!amd_startup) return hr;
+
+      // Configure can succeed even when the driver never emits a picture.
+      const auto pair = *active_amd_pair_;
+      failed_amd_pairs_.push_back(pair);
+      LOG_WARN("AMD HEVC first frame failed on LUID {:08x}:{:08x} (0x{:08x}); "
+               "trying the next encoder", static_cast<uint32_t>(pair.luid.HighPart),
+               pair.luid.LowPart, static_cast<uint32_t>(hr));
+      if (FAILED(Initialize())) {
+        // No alternative could start. Preserve the existing bounded timeout
+        // retry for this last pair if this was its first transient failure.
+        failed_amd_pairs_.pop_back();
+        return hr;
+      }
+    }
+  }
+
   wmf::CodecThread worker_;
   std::shared_ptr<SystemClock> clock_;
   const VideoCodecType codec_;
@@ -1123,6 +1215,9 @@ class WmfVideoEncoder::Impl {
   int recovery_frames_ = 0;
   bool cadence_changes_supported_ = true;
   int64_t last_rate_change_ms_ = 0, last_rate_restart_ms_ = -1;
+  std::optional<wmf::AmdHevcPair> active_amd_pair_;
+  std::vector<wmf::AmdHevcPair> failed_amd_pairs_;
+  std::pair<int, int> failed_amd_size_{};
   bool use_driver_buffer_ = false;
   // Counts encode attempts across transform resets, until output or a new Init.
   int consecutive_hevc_timeouts_ = 0;
@@ -1186,6 +1281,7 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
     impl_->fallback_.reset();
     impl_->using_svt_ = false;
     impl_->initialized_ = false;
+    impl_->failed_amd_pairs_.clear();
     impl_->use_driver_buffer_ = false;
     impl_->consecutive_hevc_timeouts_ = 0;
     impl_->hevc_timed_out_ = false;
@@ -1241,35 +1337,7 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_ || HasPersistentHevcTimeout()) return -1;
     if (!impl_->fallback_) {
-      MediaEventType event = MEUnknown;
-      const auto attempt = [&] {
-        event = MEUnknown;
-        const HRESULT hr = impl_->EncodeHardware(raw, frames, event);
-        if (impl_->codec_ == VideoCodecType::H265) {
-          if (hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT)) {
-            ++impl_->consecutive_hevc_timeouts_;
-            LOG_WARN("HEVC encoder timed out: outputs={} last_event={} input_credit={} attempt={}",
-                     impl_->sequence_, static_cast<unsigned>(event), impl_->input_credit_,
-                     impl_->consecutive_hevc_timeouts_);
-          } else {
-            impl_->consecutive_hevc_timeouts_ = 0;
-          }
-        }
-        return hr;
-      };
-      HRESULT hr = attempt();
-      const bool startup_timeout = hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT) && impl_->sequence_ == 0;
-      if (FAILED(hr) && (event == MEError || startup_timeout) && impl_->codec_ == VideoCodecType::H265 &&
-          impl_->buffer_initialization_write_attempted_ && !impl_->use_driver_buffer_) {
-        // A transform can accept the buffer size at startup, then fail on a
-        // large picture. Keep its default buffer across later reconfigurations.
-        LOG_WARN("HEVC MFT failed with explicit buffer sizing; "
-                 "retrying the frame with the driver default (0x{:08x})",
-                 static_cast<uint32_t>(hr));
-        impl_->use_driver_buffer_ = true;
-        impl_->reconfigure_ = true;
-        hr = attempt();
-      }
+      const HRESULT hr = impl_->EncodeWithRecovery(raw, frames);
       if (SUCCEEDED(hr)) return 0;
       if (impl_->capture_device_) {
         LOG_WARN("Capture-adapter surface encoding failed (0x{:08x})",
