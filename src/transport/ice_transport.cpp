@@ -563,6 +563,11 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
   LOG_DEBUG("Selected ICE addresses: local={} remote={}", local_address, remote_address);
   const bool relay = local->type == NICE_CANDIDATE_TYPE_RELAYED ||
                      remote->type == NICE_CANDIDATE_TYPE_RELAYED;
+  const bool host_direct =
+      !relay && local->type == NICE_CANDIDATE_TYPE_HOST &&
+      remote->type == NICE_CANDIDATE_TYPE_HOST &&
+      local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+      remote->transport == NICE_CANDIDATE_TRANSPORT_UDP;
   TraversalType previous;
   {
     std::lock_guard lock(selected_pair_mutex_);
@@ -597,7 +602,7 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     // and outstanding exchanges from the previous path, even for P2P -> P2P.
     receiver_rtt_.Reset();
     ice_transport_controller_->ResetTransportClockOffset();
-    ice_transport_controller_->SetRelayPath(relay);
+    ice_transport_controller_->SetRelayPath(relay, host_direct);
   }
   MiniRtcNetTrafficStats net_traffic_stats{};
   net_traffic_stats.srtp_active = ice_transport_controller_ &&
