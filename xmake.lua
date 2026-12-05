@@ -312,7 +312,7 @@ target("media")
         "src/media/video/decode/openh264",
         "src/media/video/encode/avt",
         "src/media/video/decode/dav1d", {public = true})
-        add_syslinks("d3d11", "dxgi", "dxguid", "mfplat", "mf", "mfuuid",
+        add_syslinks("d3d11", "dxgi", "dxguid", "gdi32", "cfgmgr32", "mfplat", "mf", "mfuuid",
             "wmcodecdspuuid", "ole32", "oleaut32", "strmiids", {public = true})
         if is_config("USE_CUDA", true) then
             add_files("src/media/video/encode/nvcodec/*.cpp",
