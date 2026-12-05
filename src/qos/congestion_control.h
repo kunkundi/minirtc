@@ -104,6 +104,7 @@ class CongestionControl {
 
   uint8_t last_estimated_fraction_loss_ = 0;
   TimeDelta last_estimated_round_trip_time_ = TimeDelta::PlusInfinity();
+  TimeDelta last_lan_wire_rtt_ = TimeDelta::PlusInfinity();
 
   bool previously_in_alr_ = false;
   bool last_reported_in_alr_ = false;

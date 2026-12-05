@@ -170,5 +170,94 @@ int main() {
                  "LAN mode should preserve 2.5x when it exceeds 100 Mbps");
   }
 
+  // 9. LAN route classification rejects public IPv6/IPv4 and CGNAT/overlay
+  //    host candidates while allowing private/local IPv4/IPv6 and same-/64 IPv6.
+  {
+    ok &= Expect(
+        LanLowLatencyPolicy::IsLanAddressPair("192.168.1.10", "192.168.1.20"),
+        "RFC 1918 192.168/16 pair should be classified as LAN");
+    ok &= Expect(LanLowLatencyPolicy::IsLanAddressPair("10.0.1.5", "10.0.2.8"),
+                 "RFC 1918 10/8 pair should be classified as LAN");
+    ok &= Expect(
+        LanLowLatencyPolicy::IsLanAddressPair("172.16.0.1", "172.31.255.2"),
+        "RFC 1918 172.16/12 pair should be classified as LAN");
+    ok &= Expect(LanLowLatencyPolicy::IsLanAddressPair("127.0.0.1", "127.0.0.1"),
+                 "IPv4 loopback should be classified as LAN");
+    ok &= Expect(
+        LanLowLatencyPolicy::IsLanAddressPair("169.254.1.1", "169.254.1.2"),
+        "IPv4 link-local should be classified as LAN");
+    ok &= Expect(
+        !LanLowLatencyPolicy::IsLanAddressPair("100.64.0.1", "100.64.0.2"),
+        "CGNAT/overlay 100.64/10 must not be classified as LAN");
+    ok &= Expect(
+        !LanLowLatencyPolicy::IsLanAddressPair("198.51.100.1", "203.0.113.2"),
+        "public IPv4 host pair must not be classified as LAN");
+    ok &= Expect(
+        !LanLowLatencyPolicy::IsLanAddressPair("192.168.1.10", "203.0.113.2"),
+        "private-to-public IPv4 pair must not be classified as LAN");
+
+    ok &= Expect(LanLowLatencyPolicy::IsLanAddressPair("fe80::1%en0", "fe80::2"),
+                 "IPv6 link-local pair should be classified as LAN");
+    ok &= Expect(LanLowLatencyPolicy::IsLanAddressPair("fd12:3456::1", "fd12:3456::2"),
+                 "IPv6 ULA pair should be classified as LAN");
+    ok &= Expect(LanLowLatencyPolicy::IsLanAddressPair("::1", "::1"),
+                 "IPv6 loopback should be classified as LAN");
+    ok &= Expect(
+        LanLowLatencyPolicy::IsLanAddressPair("::ffff:192.168.1.10",
+                                              "::ffff:192.168.1.20"),
+        "IPv4-mapped RFC 1918 pair should be classified as LAN");
+    ok &= Expect(
+        !LanLowLatencyPolicy::IsLanAddressPair("::ffff:192.168.1.10",
+                                               "::ffff:8.8.8.8"),
+        "IPv4-mapped public address must not be classified as LAN");
+    ok &= Expect(
+        LanLowLatencyPolicy::IsLanAddressPair("240e:3b1:1111:2222::10",
+                                              "240e:3b1:1111:2222::20"),
+        "global IPv6 pair in the same /64 LAN prefix should be classified as LAN");
+    ok &= Expect(
+        !LanLowLatencyPolicy::IsLanAddressPair("240e:3b1:1111:2222::10",
+                                               "2408:8207:3333:4444::20"),
+        "public WAN IPv6 host pair across different /64 prefixes must not be LAN");
+    ok &= Expect(
+        !LanLowLatencyPolicy::IsLanAddressPair("240e:3b1:1111:2222::10",
+                                               "240e:3b1:1111:2223::20"),
+        "global IPv6 pair in different /64 subnets must not be LAN");
+    ok &= Expect(!LanLowLatencyPolicy::IsLanAddressPair("2001:db8:::1", "::1"),
+                 "malformed IPv6 address must be rejected");
+  }
+
+  // 10. Wire RTT calculation deducts RFC 8888 receiver feedback wait (ATO).
+  {
+    // 3 ms LAN + 20 ms receiver feedback wait => 23 ms feedback_rtt, 20 ms ATO => 3 ms wire RTT.
+    const auto lan_wire = LanLowLatencyPolicy::ComputeWireRtt(
+        TimeDelta::Millis(23), TimeDelta::Millis(20), TimeDelta::Zero());
+    ok &= Expect(lan_wire == TimeDelta::Millis(3),
+                 "wire RTT must deduct 20 ms receiver feedback wait");
+
+    // Genuine 30 ms WAN + 20 ms ATO => 30 ms wire RTT (still triggers fallback).
+    const auto wan_wire = LanLowLatencyPolicy::ComputeWireRtt(
+        TimeDelta::Millis(50), TimeDelta::Millis(20), TimeDelta::Zero());
+    ok &= Expect(wan_wire == TimeDelta::Millis(30),
+                 "wire RTT must preserve genuine 30 ms WAN propagation delay");
+
+    // 1/1024 s ATO rounding on sub-ms LAN clamps safely to 0 ms.
+    const auto sub_ms = LanLowLatencyPolicy::ComputeWireRtt(
+        TimeDelta::Millis(0), TimeDelta::Millis(1), TimeDelta::Zero());
+    ok &= Expect(sub_ms == TimeDelta::Zero(),
+                 "small ATO quantization overshoot should clamp to 0 ms");
+
+    // Implausibly large / corrupted ATO falls back instead of clamping to 0 ms.
+    const auto bad_ato = LanLowLatencyPolicy::ComputeWireRtt(
+        TimeDelta::Millis(50), TimeDelta::Millis(500), TimeDelta::Millis(10));
+    ok &= Expect(bad_ato == TimeDelta::Millis(40),
+                 "corrupt oversized ATO must fall back to intra-report pending time");
+
+    // Missing ATO falls back to intra-report pending time.
+    const auto no_ato = LanLowLatencyPolicy::ComputeWireRtt(
+        TimeDelta::Millis(25), TimeDelta::PlusInfinity(), TimeDelta::Millis(20));
+    ok &= Expect(no_ato == TimeDelta::Millis(5),
+                 "missing ATO should fall back to intra-report pending time");
+  }
+
   return ok ? 0 : 1;
 }

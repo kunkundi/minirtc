@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "common.h"
+#include "lan_low_latency_policy.h"
 #include "log.h"
 #include "rtp_extension_negotiation.h"
 #include "rtp_fec.h"
@@ -561,13 +562,18 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
   const auto local_address = CandidateAddress(local->addr);
   const auto remote_address = CandidateAddress(remote->addr);
   LOG_DEBUG("Selected ICE addresses: local={} remote={}", local_address, remote_address);
+  char local_ip[NICE_ADDRESS_STRING_LEN] = {};
+  char remote_ip[NICE_ADDRESS_STRING_LEN] = {};
+  nice_address_to_string(&local->addr, local_ip);
+  nice_address_to_string(&remote->addr, remote_ip);
   const bool relay = local->type == NICE_CANDIDATE_TYPE_RELAYED ||
                      remote->type == NICE_CANDIDATE_TYPE_RELAYED;
   const bool host_direct =
       !relay && local->type == NICE_CANDIDATE_TYPE_HOST &&
       remote->type == NICE_CANDIDATE_TYPE_HOST &&
       local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
-      remote->transport == NICE_CANDIDATE_TRANSPORT_UDP;
+      remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+      LanLowLatencyPolicy::IsLanAddressPair(local_ip, remote_ip);
   TraversalType previous;
   {
     std::lock_guard lock(selected_pair_mutex_);

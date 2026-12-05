@@ -85,6 +85,7 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   }
   relay_path_ = relay_path;
   host_direct_path_ = normalized_host_direct;
+  last_lan_wire_rtt_ = TimeDelta::PlusInfinity();
   lan_low_latency_policy_.Reset();
   probe_controller_->SetRelayPath(relay_path);
   const DataRate start =
@@ -319,6 +320,7 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
 
   TimeDelta max_feedback_rtt = TimeDelta::MinusInfinity();
   TimeDelta min_propagation_rtt = TimeDelta::PlusInfinity();
+  TimeDelta min_wire_rtt = TimeDelta::PlusInfinity();
   Timestamp max_recv_time = Timestamp::MinusInfinity();
 
   std::vector<PacketResult> feedbacks = report.ReceivedWithSendInfo();
@@ -332,6 +334,13 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     TimeDelta propagation_rtt = feedback_rtt - min_pending_time;
     max_feedback_rtt = std::max(max_feedback_rtt, feedback_rtt);
     min_propagation_rtt = std::min(min_propagation_rtt, propagation_rtt);
+    min_wire_rtt = std::min(
+        min_wire_rtt, LanLowLatencyPolicy::ComputeWireRtt(
+                          feedback_rtt, feedback.arrival_time_offset,
+                          min_pending_time));
+  }
+  if (min_wire_rtt.IsFinite()) {
+    last_lan_wire_rtt_ = min_wire_rtt;
   }
 
   if (max_feedback_rtt.IsFinite()) {
@@ -527,12 +536,14 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
       delay_based_bwe_->last_state());
   const bool cause_changed = last_probe_limited_cause_ != limited_cause;
 
+  const TimeDelta lan_wire_rtt =
+      last_lan_wire_rtt_.IsFinite() ? last_lan_wire_rtt_ : round_trip_time;
   LanLowLatencyPolicy::Input lan_input;
   lan_input.at_time = at_time;
   lan_input.relay_path = relay_path_;
   lan_input.host_direct_path = host_direct_path_;
   lan_input.first_feedback_received = first_feedback_received_;
-  lan_input.round_trip_time = round_trip_time;
+  lan_input.round_trip_time = lan_wire_rtt;
   lan_input.rtt_above_limit = bandwidth_estimation_->IsRttAboveLimit();
   lan_input.overusing =
       delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
@@ -545,10 +556,11 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
       lan_low_latency_policy_.Evaluate(lan_input, &lan_transition_reason);
   if (lan_direct_changed) {
     LOG_INFO(
-        "LAN low-latency pacing {}: reason={} rtt_ms={} target_bps={} "
-        "fraction_loss={} settled_lost={}",
+        "LAN low-latency pacing {}: reason={} wire_rtt_ms={} bwe_rtt_ms={} "
+        "target_bps={} fraction_loss={} settled_lost={}",
         lan_low_latency_policy_.active() ? "enabled" : "disabled",
         lan_transition_reason ? lan_transition_reason : "unknown",
+        lan_wire_rtt.IsFinite() ? lan_wire_rtt.ms() : -1,
         round_trip_time.IsFinite() ? round_trip_time.ms() : -1,
         loss_based_target_rate.bps(), static_cast<int>(fraction_loss),
         lan_input.recent_settled_lost);
