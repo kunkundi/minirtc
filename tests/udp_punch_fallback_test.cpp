@@ -1,4 +1,3 @@
-#include <cassert>
 #include <iostream>
 #include <queue>
 #include <string>
@@ -9,6 +8,10 @@
 #include "punch_coordinator.h"
 #include "punch_protocol.h"
 #include "punch_scheduler.h"
+
+// Keep test assertions active after the library headers use the build's NDEBUG.
+#undef NDEBUG
+#include <cassert>
 
 namespace {
 
