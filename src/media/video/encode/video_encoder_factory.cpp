@@ -27,6 +27,11 @@
 
 #include "log.h"
 
+#if defined(_WIN32) && defined(MINIRTC_USE_AMF)
+#include "amf/amf_video_encoder.h"
+#include "d3d11_capture_feedback.h"
+#endif
+
 namespace minirtc {
 
 VideoEncoderFactory::VideoEncoderFactory() {}
@@ -156,6 +161,22 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
 }
 
 #ifdef _WIN32
+std::pair<std::shared_ptr<MediaCodec>, bool> VideoEncoderFactory::CreateWindowsCaptureAdapterEncoder(
+    const std::shared_ptr<SystemClock>& clock, const MediaCodecConfig& config,
+    VideoCodecType codec_type, ID3D11Device* device, bool try_amf) {
+  if (!device) return {};
+#if defined(MINIRTC_USE_AMF)
+  if (try_amf && D3D11AdapterVendorId(device) == kAmdAdapterVendorId) {
+    if (auto encoder = CreateAmfVideoEncoder(clock, codec_type, device, config))
+      return {std::move(encoder), true};
+  }
+#else
+  (void)try_amf;
+#endif
+  auto wmf = TryInitEncoder(std::make_unique<WmfVideoEncoder>(clock, codec_type, device), config);
+  return {std::move(wmf), false};
+}
+
 std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsDefaultEncoder(
     std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config, VideoCodecType codec_type) {
 #if MINIRTC_HAS_CUDA_ENCODER
@@ -174,19 +195,39 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsFallbackEncoder(
           std::make_unique<WmfVideoEncoder>(clock, codec_type), config)) {
     return encoder;
   }
-  return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
+  auto software = TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
+  if (software) return software;
+#if defined(MINIRTC_USE_AMF)
+  // HEVC has no software encoder. Allow the negotiated stream to start
+  // before we receive the first texture from the capture adapter.
+  if (codec_type == VideoCodecType::H265)
+    return CreateAmfVideoEncoder(clock, codec_type, nullptr, config);
+#endif
+  return nullptr;
 }
 #endif
 
 bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
     VideoCodecType codec_type) {
+#ifdef _WIN32
+  if (codec_type != VideoCodecType::H264 && codec_type != VideoCodecType::H265 &&
+      codec_type != VideoCodecType::AV1) return false;
+#if MINIRTC_HAS_CUDA_ENCODER
+  if (CheckIsCudaEncodeSupported(codec_type)) return true;
+#endif
+  if (WmfVideoEncoder::IsSupported(codec_type)) return true;
+#if defined(MINIRTC_USE_AMF)
+  return CreateAmfVideoEncoder(std::make_shared<SystemClock>(), codec_type, nullptr,
+                               MediaCodecConfig{}) != nullptr;
+#else
+  return false;
+#endif
+#else
   if (codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
 #if MINIRTC_HAS_CUDA_ENCODER
     if (CheckIsCudaEncodeSupported(codec_type)) return true;
 #endif
-#if defined(_WIN32) || defined(_WIN64)
-    return WmfVideoEncoder::IsSupported(codec_type);
-#elif defined(__APPLE__) && TARGET_OS_OSX
+#if defined(__APPLE__) && TARGET_OS_OSX
     return codec_type == VideoCodecType::H265 && VideoToolboxEncoder::IsHardwareHevcSupported();
 #elif defined(__ANDROID__)
     return codec_type == VideoCodecType::AV1 && !FindAndroidCodecs(codec_type, true).empty();
@@ -200,18 +241,14 @@ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
   if (codec_type != VideoCodecType::H264) {
     return false;
   }
-#if defined(_WIN32) || defined(_WIN64)
-#if USE_CUDA
-  if (CheckIsCudaEncodeSupported()) return true;
-#endif
-  return WmfVideoEncoder::IsSupported(codec_type);
-#elif defined(__APPLE__)
+#if defined(__APPLE__)
   return true;
 #elif defined(__linux__) && (defined(__x86_64__) || defined(__amd64__)) && \
     USE_CUDA
   return CheckIsCudaEncodeSupported();
 #else
   return false;
+#endif
 #endif
 #endif
 }
