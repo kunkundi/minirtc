@@ -868,6 +868,10 @@ MINIRTC_API int MiniRtcReconnectSignal(MiniRtcPeerPtr* peer_ptr);
  * login attempts and reconnect backoff continue on their original schedule. */
 MINIRTC_API int MiniRtcVerifySignal(MiniRtcPeerPtr* peer_ptr);
 
+/** Resume signaling after app suspension. Wake an ordinary reconnect delay or
+ * promptly probe an open socket. Preserve handshakes and server retry delays. */
+MINIRTC_API int MiniRtcResumeSignal(MiniRtcPeerPtr* peer_ptr);
+
 // -----------------------------------------------------------------------------
 // Stream registration
 // -----------------------------------------------------------------------------

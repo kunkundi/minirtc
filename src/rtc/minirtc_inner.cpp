@@ -492,6 +492,11 @@ int MiniRtcVerifySignal(MiniRtcPeerPtr* peer) {
   return peer->peer_connection->VerifySignal();
 }
 
+int MiniRtcResumeSignal(MiniRtcPeerPtr* peer) {
+  if (!peer || !peer->peer_connection) return -1;
+  return peer->peer_connection->VerifySignal(true);
+}
+
 int MiniRtcReconnectSignal(MiniRtcPeerPtr* peer_ptr) {
   if (!peer_ptr || !peer_ptr->peer_connection) {
     LOG_ERROR("Peer connection not created");

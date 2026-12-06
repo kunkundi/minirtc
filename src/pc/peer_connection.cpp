@@ -1112,9 +1112,11 @@ int PeerConnection::SendSignalMessage(const char* message, size_t size) {
   return 0;
 }
 
-int PeerConnection::VerifySignal() {
+int PeerConnection::VerifySignal(bool after_resume) {
   if (!ws_transport_) return -1;
-  if (GetSignalStatus() == MiniRtcSignalStatus::MiniRtcSignalConnected)
+  if (after_resume)
+    ws_transport_->ResumeConnection();
+  else if (GetSignalStatus() == MiniRtcSignalStatus::MiniRtcSignalConnected)
     ws_transport_->VerifyConnection();
   return 0;
 }

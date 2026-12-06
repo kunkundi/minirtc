@@ -72,6 +72,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   void RetryAfter(int seconds);
   void UseServerHeartbeat(int seconds);
   void VerifyConnection();
+  void ResumeConnection();
 
   void Close();
 
@@ -176,6 +177,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   ReconnectPhase reconnect_phase_ = ReconnectPhase::Idle;
   bool retry_requested_ = false;
   bool reconnect_now_ = false;
+  bool resume_can_skip_delay_ = false;
   std::mutex shutdown_mtx_;
 
   const std::string proxy_uri_;
@@ -192,6 +194,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   unsigned int ping_interval_seconds_ = 3;
   int server_heartbeat_seconds_ = 0;
   bool verify_requested_ = false;
+  Clock::time_point resume_probe_deadline_ = Clock::time_point::max();
   Clock::time_point last_server_activity_{};
   // Protected by ping_mtx_. A new ping is sent only after the matching pong.
   std::string pending_ping_payload_;

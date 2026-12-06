@@ -159,7 +159,7 @@ class PeerConnection {
   }
   int SendSignalMessage(const char* message, size_t size);
 
-  int VerifySignal();
+  int VerifySignal(bool after_resume = false);
   int ForceSignalReconnect();
 
  private:
