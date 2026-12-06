@@ -111,7 +111,8 @@ class DataChannelTransport
 
   void AddVideoStream(std::string stream_id, std::shared_ptr<Stream> stream);
 
-  void AddAudioStream(std::string stream_id, std::shared_ptr<Stream> stream);
+  void AddAudioStream(std::string stream_id, std::shared_ptr<Stream> stream,
+                      MiniRtcAudioContentType content_type);
 
   void AddDataStream(std::string stream_id,
                      std::shared_ptr<::rtc::DataChannel> stream);

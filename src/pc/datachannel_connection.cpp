@@ -555,14 +555,14 @@ DataChannelConnection::CreateDataChannelConnection(
                    }));
     }
 
-    for (auto& audio_stream_id : media_stream_ids_.audio) {
+    for (const auto& [audio_stream_id, content_type] : media_stream_ids_.audio) {
       dc_transport->AddAudioStream(
           audio_stream_id, AddAudio(peer_connection, rtp::PAYLOAD_TYPE::OPUS,
                                     GenerateUniqueSsrc(), "audio-stream",
-                                    audio_stream_id, [audio_stream_id]() {
-                                      LOG_INFO("Audio stream {} opened",
-                                               audio_stream_id);
-                                    }));
+                                    audio_stream_id, [id = audio_stream_id]() {
+                                      LOG_INFO("Audio stream {} opened", id);
+                                    }),
+          content_type);
     }
 
     // Keep existing control/input aliases interoperable with older browsers.

@@ -220,11 +220,19 @@ int MiniRtcAddVideoStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id) {
 }
 
 int MiniRtcAddAudioStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
+  return MiniRtcAddAudioStreamWithContentType(peer_ptr, stream_id,
+                                              MiniRtcAudioContentType::Speech);
+}
+
+int MiniRtcAddAudioStreamWithContentType(MiniRtcPeerPtr* peer_ptr,
+                                         const char* stream_id,
+                                         MiniRtcAudioContentType content_type) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
+      (content_type != MiniRtcAudioContentType::Speech &&
+       content_type != MiniRtcAudioContentType::SystemAudio)) {
     return -1;
   }
-  return peer_ptr->peer_connection->AddAudioStream(stream_id);
+  return peer_ptr->peer_connection->AddAudioStream(stream_id, content_type);
 }
 
 int MiniRtcAddDataStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id,
