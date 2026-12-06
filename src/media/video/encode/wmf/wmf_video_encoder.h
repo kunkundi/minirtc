@@ -13,8 +13,8 @@ struct ID3D11Device;
 
 namespace minirtc {
 
-// Prefers hardware MFTs registered by the graphics driver. Windows x64 builds
-// can also use the AMD driver for H.264 fallback. Accepts packed NV12 or capture-device DXGI
+// Uses only hardware MFTs registered by the graphics driver. No vendor SDK or
+// CUDA runtime is required. Accepts packed NV12 or capture-device DXGI
 // surfaces when bound to an adapter. Outputs Annex B H.264/HEVC or low-overhead AV1 OBUs.
 class WmfVideoEncoder final : public MediaCodec {
  public:
@@ -30,11 +30,13 @@ class WmfVideoEncoder final : public MediaCodec {
   int ForceIdr() override;
   int SetTargetBitrate(int bitrate) override;
   int SetTargetFrameRate(int frame_rate) override;
+  void UpdateCaptureFrameRateLimit(int frame_rate);
   bool SupportsInputFrameRateUpdates() const override;
   bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override;
   int SetInputFrameRate(int frame_rate) override;
   int GetResolution(int* width, int* height) const override;
   std::string GetEncoderName() const override;
+  bool HasPersistentHevcTimeout() const override;
 
  private:
   class Impl;

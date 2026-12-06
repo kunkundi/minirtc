@@ -32,6 +32,9 @@ inline constexpr char kUdpPunchAttribute[] = "a=x-minirtc-udp-punch:1";
 // the same sockets, sharing the original ICE deadline and replay state.
 inline constexpr char kUdpPunchRetryAttribute[] =
     "a=x-minirtc-udp-punch-retry:1";
+// Allows one offer-anchored attempt when both peers observe stable mappings.
+inline constexpr char kUdpPunchStablePairAttribute[] =
+    "a=x-minirtc-udp-punch-stable-pair:1";
 // A separate fingerprint advertises DTLS authentication without requesting
 // SRTP from peers that use the standard fingerprint as their media switch.
 inline constexpr char kUdpPunchFingerprintAttribute[] =
@@ -83,24 +86,35 @@ inline bool SupportsUdpPunchRetry(const std::string& sdp) {
              sdp, "a=x-minirtc-udp-punch-retry:", kUdpPunchRetryAttribute);
 }
 
+inline bool SupportsUdpPunchStablePair(const std::string& sdp) {
+  return SupportsUdpPunchRetry(sdp) &&
+         SupportsUniqueIceAttribute(sdp, "a=x-minirtc-udp-punch-stable-pair:",
+                                    kUdpPunchStablePairAttribute);
+}
+
 inline std::string PreserveUdpPunchCapability(const std::string& full,
                                               const std::string& extracted) {
   if (full.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       full.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
-      extracted.find("a=x-minirtc-udp-punch-retry:") == std::string::npos)
+      extracted.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
+      full.find("a=x-minirtc-udp-punch-stable-pair:") == std::string::npos &&
+      extracted.find("a=x-minirtc-udp-punch-stable-pair:") == std::string::npos)
     return extracted;
   std::istringstream lines(extracted);
   std::string line, result;
   while (std::getline(lines, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
-        line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0)
+        line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0 &&
+        line.rfind("a=x-minirtc-udp-punch-stable-pair:", 0) != 0)
       result += line + "\n";
   }
   if (SupportsUdpPunch(full)) result += std::string(kUdpPunchAttribute) + "\n";
   if (SupportsUdpPunchRetry(full))
     result += std::string(kUdpPunchRetryAttribute) + "\n";
+  if (SupportsUdpPunchStablePair(full))
+    result += std::string(kUdpPunchStablePairAttribute) + "\n";
   return result;
 }
 

@@ -145,7 +145,7 @@ class IceTransportController
   void FullIntraRequestAllVideoStreams();
 
   void UpdateNetworkAvaliablity(bool network_available);
-  void SetRelayPath(bool relay_path);
+  void SetRelayPath(bool relay_path, bool host_direct_path = false);
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
 
@@ -350,6 +350,7 @@ class IceTransportController
     std::atomic<uint64_t> pacer_rejected_expected_queue_only_total{0};
     std::atomic<uint64_t> pacer_rejected_oldest_wait_only_total{0};
     std::atomic<uint64_t> pacer_rejected_both_total{0};
+    bool encode_frame_queued = false;  // Protected by stream_senders_mutex_.
     std::atomic<uint64_t> encode_queue_dropped_frame_total{0};
     int64_t frame_admission_window_started_ms = 0;
     uint64_t frame_admission_window_capture_start = 0;
@@ -624,6 +625,7 @@ class IceTransportController
   std::atomic<bool> media_transport_ready_{false};
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
+  std::atomic<int> host_direct_path_state_{-1};
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.
   double cwnd_reduce_ratio_ = 0;  // Protected by stream_senders_mutex_.
   std::atomic<int64_t> video_transport_bitrate_bps_{MINIRTC_INIT_BITRATE};

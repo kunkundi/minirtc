@@ -68,8 +68,7 @@ int DataChannelConnection::Init() {
       peer_connection_config_.iceServers.emplace_back(server.host, server.port);
     }
   }
-  if (info_.turn_mode == MiniRtcTurnMode::MiniRtcTurnForceUdp ||
-      info_.turn_mode == MiniRtcTurnMode::MiniRtcTurnForceTcp) {
+  if (MiniRtcIsRelayOnly(info_.turn_mode)) {
     peer_connection_config_.iceTransportPolicy = ::rtc::TransportPolicy::Relay;
   }
   // use trickle ice by default
@@ -387,8 +386,7 @@ DataChannelConnection::CreateDataChannelConnection(
   auto resolved_config = config;
   const auto relays =
       ResolveTurnServerEndpoints(*info_.ice_config, info_.turn_mode);
-  const bool forced = info_.turn_mode == MiniRtcTurnMode::MiniRtcTurnForceUdp ||
-                      info_.turn_mode == MiniRtcTurnMode::MiniRtcTurnForceTcp;
+  const bool forced = MiniRtcIsRelayOnly(info_.turn_mode);
   if (!ConnectionIceConfigFresh(info_) || (forced && relays.empty())) {
     callbacks_.on_connection_status(
         MiniRtcConnectionStatus::MiniRtcConnectionFailed, remote_user_id.data(), remote_user_id.size(),

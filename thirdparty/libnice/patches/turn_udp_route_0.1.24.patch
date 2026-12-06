@@ -1,0 +1,335 @@
+diff --git a/agent/agent-priv.h b/agent/agent-priv.h
+index cf82f61..a2b5b4f 100644
+--- a/agent/agent-priv.h
++++ b/agent/agent-priv.h
+@@ -260,6 +260,14 @@ void agent_signal_initial_binding_request_received (NiceAgent *agent, NiceStream
+ 
+ guint64 agent_candidate_pair_priority (NiceAgent *agent, NiceCandidate *local, NiceCandidate *remote);
+ 
++/* RFC5245 TURN/UDP allocations use a component socket independent of hosts. */
++static inline gboolean
++agent_uses_routed_turn_udp (const NiceAgent *agent, NiceRelayType type)
++{
++  return agent->compatibility == NICE_COMPATIBILITY_RFC5245 &&
++      type == NICE_RELAY_TYPE_TURN_UDP;
++}
++
+ NiceSocket * agent_create_tcp_turn_socket (NiceAgent *agent,
+     NiceStream *stream, NiceComponent *component, NiceSocket *nicesock,
+     NiceAddress *server, NiceRelayType type, gboolean reliable_tcp);
+diff --git a/agent/agent.c b/agent/agent.c
+index b7d7a1e..bf4f9d6 100644
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -2563,6 +2563,18 @@ next_cand:
+     agent_signal_gathering_done (agent);
+ }
+ 
++static gboolean
++component_has_relay_candidate (const NiceComponent *component)
++{
++  GSList *item;
++  for (item = component->local_candidates; item; item = item->next) {
++    const NiceCandidate *candidate = item->data;
++    if (candidate->type == NICE_CANDIDATE_TYPE_RELAYED)
++      return TRUE;
++  }
++  return FALSE;
++}
++
+ void agent_signal_gathering_done (NiceAgent *agent)
+ {
+   GSList *i;
+@@ -2573,6 +2585,16 @@ void agent_signal_gathering_done (NiceAgent *agent)
+       stream->gathering = FALSE;
+       agent_queue_signal (agent, signals[SIGNAL_CANDIDATE_GATHERING_DONE],
+           stream->id);
++      /* No remote trickle candidate can make a pair without a local relay. */
++      if (agent->force_relay) {
++        GSList *item;
++        for (item = stream->components; item; item = item->next) {
++          NiceComponent *component = item->data;
++          if (!component_has_relay_candidate (component))
++            agent_signal_component_state_change (agent, stream->id,
++                component->id, NICE_COMPONENT_STATE_FAILED);
++        }
++      }
+     }
+   }
+ }
+@@ -3103,7 +3125,7 @@ agent_create_tcp_turn_socket (NiceAgent *agent, NiceStream *stream,
+       agent_to_turn_socket_compatibility (agent));
+ }
+ 
+-static void
++static gboolean
+ priv_add_new_candidate_discovery_turn (NiceAgent *agent,
+     NiceSocket *nicesock, TurnServer *turn,
+     NiceStream *stream, guint component_id, gboolean turn_tcp)
+@@ -3202,10 +3224,54 @@ priv_add_new_candidate_discovery_turn (NiceAgent *agent,
+   agent->discovery_list = g_slist_append (agent->discovery_list, cdisco);
+   ++agent->discovery_unsched_items;
+ 
+-  return;
++  return TRUE;
+ 
+ skip:
+   g_slice_free (CandidateDiscovery, cdisco);
++  return FALSE;
++}
++
++static gboolean
++priv_gather_turn_server (NiceAgent *agent, NiceStream *stream,
++    NiceComponent *component, TurnServer *turn)
++{
++  GSList *item;
++  gboolean added = FALSE;
++
++  if (agent_uses_routed_turn_udp (agent, turn->type)) {
++    NiceAddress any;
++    NiceSocket *socket;
++
++    if (!agent->use_ice_udp)
++      return FALSE;
++
++    /* Let the kernel select the source for each destination, including a
++     * TURN alternate server reached through a different interface. */
++    if (!nice_address_set_from_string (&any,
++            nice_address_ip_version (&turn->server) == 6 ? "::" : "0.0.0.0"))
++      return FALSE;
++    socket = nice_udp_bsd_socket_new (agent->main_context, &any,
++        agent->recv_tos, NULL);
++    if (!socket)
++      return FALSE;
++    _priv_set_socket_tos (agent, socket, stream->tos);
++    nice_component_attach_socket (component, socket);
++    return priv_add_new_candidate_discovery_turn (agent, socket, turn,
++        stream, component->id, FALSE);
++  }
++
++  for (item = component->local_candidates; item; item = item->next) {
++    NiceCandidateImpl *host = item->data;
++
++    if (host->c.type != NICE_CANDIDATE_TYPE_HOST ||
++        host->c.transport == NICE_CANDIDATE_TRANSPORT_TCP_PASSIVE ||
++        nice_address_is_linklocal (&host->c.addr) ||
++        nice_address_ip_version (&host->c.addr) != nice_address_ip_version (&turn->server))
++      continue;
++    added |= priv_add_new_candidate_discovery_turn (agent, host->sockptr, turn,
++        stream, component->id, host->c.transport != NICE_CANDIDATE_TRANSPORT_UDP);
++  }
++  return added;
+ }
+ 
+ NICEAPI_EXPORT guint
+@@ -3316,7 +3382,6 @@ turn_server_resolved_cb (GObject *src, GAsyncResult *result,
+   for (item = addresses; item; item = item->next) {
+     GInetAddress *addr = item->data;
+     const guint8 *addr_bytes = g_inet_address_to_bytes (addr);
+-    GSList *citem;
+ 
+     if (nice_debug_is_enabled ()) {
+       char *resolved_addr = g_inet_address_to_string (addr);
+@@ -3352,29 +3417,8 @@ turn_server_resolved_cb (GObject *src, GAsyncResult *result,
+ 
+     first_filled = TRUE;
+ 
+-    if (stream->gathering_started) {
+-      for (citem = component->local_candidates; citem; citem = citem->next) {
+-        NiceCandidateImpl *host_candidate = citem->data;
+-
+-        if (host_candidate->c.type != NICE_CANDIDATE_TYPE_HOST)
+-          continue;
+-
+-        if (nice_address_is_linklocal (&host_candidate->c.addr))
+-          continue;
+-
+-        /* TODO: Add server-reflexive support for TCP candidates */
+-        if (host_candidate->c.transport ==
+-            NICE_CANDIDATE_TRANSPORT_TCP_PASSIVE)
+-          continue;
+-        if (nice_address_ip_version (&host_candidate->c.addr) !=
+-            nice_address_ip_version (&turn->server))
+-          continue;
+-
+-        priv_add_new_candidate_discovery_turn (agent,
+-            host_candidate->sockptr, turn, stream, component->id,
+-            host_candidate->c.transport != NICE_CANDIDATE_TRANSPORT_UDP);
+-      }
+-    }
++    if (stream->gathering_started)
++      priv_gather_turn_server (agent, stream, component, turn);
+   }
+ 
+   if (agent->discovery_unsched_items)
+@@ -3495,24 +3539,10 @@ nice_agent_set_relay_info(NiceAgent *agent,
+   }
+ 
+   if (stream->gathering_started) {
+-    GSList *i;
+-
+     stream->gathering = TRUE;
+ 
+     if (nice_address_is_valid (&turn->server)) {
+-      for (i = component->local_candidates; i; i = i->next) {
+-        NiceCandidateImpl *c = i->data;
+-
+-        if  (c->c.type == NICE_CANDIDATE_TYPE_HOST &&
+-            c->c.transport != NICE_CANDIDATE_TRANSPORT_TCP_PASSIVE &&
+-            nice_address_ip_version (&c->c.addr) ==
+-            nice_address_ip_version (&turn->server)) {
+-          priv_add_new_candidate_discovery_turn (agent,
+-              c->sockptr, turn, stream, component_id,
+-              c->c.transport != NICE_CANDIDATE_TRANSPORT_UDP);
+-        }
+-      }
+-
++      priv_gather_turn_server (agent, stream, component, turn);
+       if (agent->discovery_unsched_items)
+         discovery_schedule (agent);
+     }
+@@ -3992,7 +4022,7 @@ nice_agent_gather_candidates (
+ 
+   for (cid = 1; cid <= stream->n_components; cid++) {
+     NiceComponent *component = nice_stream_find_component_by_id (stream, cid);
+-    gboolean found_local_address = FALSE;
++    gboolean can_gather = FALSE;
+     enum {
+       ADD_HOST_MIN = 0,
+       ADD_HOST_UDP = ADD_HOST_MIN,
+@@ -4081,46 +4111,30 @@ nice_agent_gather_candidates (
+           goto error;
+         }
+ 
+-        found_local_address = TRUE;
++        can_gather = TRUE;
+         nice_address_set_port (addr, 0);
+ 
+         nice_socket_set_writable_callback (host_candidate->sockptr,
+             _tcp_sock_is_writable, component);
+ 
+         priv_add_upnp_discovery (agent, stream, (NiceCandidate *) host_candidate);
++      }
++    }
+ 
+-        if (agent->full_mode && component && !nice_address_is_linklocal (addr) &&
+-            transport != NICE_CANDIDATE_TRANSPORT_TCP_PASSIVE) {
+-          GList *item;
+-          int host_ip_version = nice_address_ip_version (&host_candidate->c.addr);
+-
+-          for (item = component->turn_servers; item; item = item->next) {
+-            TurnServer *turn = item->data;
+-
+-            if (!nice_address_is_valid (&turn->server)) {
+-              if (!turn->resolution_failed)
+-                resolving_turn = TRUE;
+-              continue;
+-            }
+-
+-            if (host_ip_version != nice_address_ip_version (&turn->server)) {
+-              continue;
+-            }
+-
+-            priv_add_new_candidate_discovery_turn (agent,
+-                host_candidate->sockptr,
+-                turn,
+-                stream,
+-                cid,
+-                host_candidate->c.transport != NICE_CANDIDATE_TRANSPORT_UDP);
+-          }
++    if (agent->full_mode) {
++      GList *item;
++      for (item = component->turn_servers; item; item = item->next) {
++        TurnServer *turn = item->data;
++        if (nice_address_is_valid (&turn->server)) {
++          can_gather |= priv_gather_turn_server (agent, stream, component, turn);
++        } else if (!turn->resolution_failed) {
++          resolving_turn = TRUE;
++          if (agent->use_ice_udp && agent_uses_routed_turn_udp (agent, turn->type))
++            can_gather = TRUE;
+         }
+       }
+     }
+-    /* Go to error if we could not find a local address for a given
+-     * component
+-     */
+-    if (!found_local_address) {
++    if (!can_gather) {
+       ret = FALSE;
+       goto error;
+     }
+diff --git a/agent/conncheck.c b/agent/conncheck.c
+index fe5b97e..95fd6d8 100644
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -2742,6 +2742,9 @@ gboolean conn_check_add_for_candidate_pair (NiceAgent *agent,
+   g_assert (local != NULL);
+   g_assert (remote != NULL);
+ 
++  if (agent->force_relay && local->type != NICE_CANDIDATE_TYPE_RELAYED)
++    return FALSE;
++
+   /* note: do not create pairs where the local candidate is a srv-reflexive
+    * or peer-reflexive (ICE 6.1.2.4. "Pruning the pairs" RFC 8445)
+    */
+@@ -2804,9 +2807,6 @@ int conn_check_add_for_candidate (NiceAgent *agent, guint stream_id, NiceCompone
+   for (i = component->local_candidates; i ; i = i->next) {
+     NiceCandidate *local = i->data;
+ 
+-    if (agent->force_relay && local->type != NICE_CANDIDATE_TYPE_RELAYED)
+-        continue;
+-
+     ret = conn_check_add_for_candidate_pair (agent, stream_id, component, local, remote);
+ 
+     if (ret) {
+@@ -4362,7 +4362,9 @@ static gboolean priv_map_reply_to_relay_request (NiceAgent *agent, StunMessage *
+ 
+           nice_address_set_from_sockaddr (&niceaddr, &relayaddr.addr);
+ 
+-          if (res == STUN_USAGE_TURN_RETURN_MAPPED_SUCCESS) {
++          /* Only host-bound sockets can supply mappings for direct ICE. */
++          if (res == STUN_USAGE_TURN_RETURN_MAPPED_SUCCESS &&
++              !agent_uses_routed_turn_udp (agent, d->turn->type)) {
+             NiceAddress mappedniceaddr;
+ 
+             /* We also received our mapped address */
+diff --git a/agent/discovery.c b/agent/discovery.c
+index cb35dd2..2764e83 100644
+--- a/agent/discovery.c
++++ b/agent/discovery.c
+@@ -456,6 +456,13 @@ static gboolean priv_add_local_candidate_pruned (NiceAgent *agent, guint stream_
+   for (i = component->local_candidates; i ; i = i->next) {
+     NiceCandidate *c = i->data;
+ 
++    /* Allocations on the same relay IP can use different client transports.
++     * Keep both paths available for connectivity checks and nomination. */
++    if (c->type == NICE_CANDIDATE_TYPE_RELAYED &&
++        candidate->type == NICE_CANDIDATE_TYPE_RELAYED &&
++        ((NiceCandidateImpl *) c)->turn->type != ((NiceCandidateImpl *) candidate)->turn->type)
++      continue;
++
+     if (nice_address_equal (&c->base_addr, &candidate->base_addr) &&
+         nice_address_equal (&c->addr, &candidate->addr) &&
+         c->transport == candidate->transport) {
+@@ -533,7 +540,8 @@ priv_compare_turn_servers (TurnServer *turn1, TurnServer *turn2)
+   if (turn1 == NULL || turn2 == NULL)
+     return FALSE;
+ 
+-  return nice_address_equal_no_port (&turn1->server, &turn2->server);
++  return turn1->type == turn2->type &&
++      nice_address_equal_no_port (&turn1->server, &turn2->server);
+ }
+ 
+ /*
+@@ -1013,7 +1021,10 @@ discovery_add_relay_candidate (
+     goto errors;
+ 
+   c->sockptr = relay_socket;
+-  candidate->base_addr = base_socket->addr;
++  /* A routed socket has no host candidate. Use the relayed address as
++   * its ICE base and omit the wildcard bind address from SDP. */
++  candidate->base_addr = agent_uses_routed_turn_udp (agent, turn->type) ?
++      *address : base_socket->addr;
+ 
+   if (agent->compatibility == NICE_COMPATIBILITY_GOOGLE) {
+     candidate->priority = nice_candidate_jingle_priority (candidate);

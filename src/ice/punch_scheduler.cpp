@@ -148,14 +148,20 @@ PunchMapping ClassifyHello(const Json& h) {
   return ClassifyPunchMapping(s, 1, 15000);
 }
 }  // namespace
-std::optional<Json> MakePunchPlan(const Json& offer, const Json& answer) {
+std::optional<Json> MakePunchPlan(const Json& offer, const Json& answer,
+                                  bool allow_stable_pair) {
   if (ControlPayload(Kind::Hello, offer).empty() ||
       ControlPayload(Kind::Hello, answer).empty() ||
       offer["mode"] != answer["mode"])
     return {};
   const auto a = ClassifyHello(offer), b = ClassifyHello(answer);
+  const bool stable_pair =
+      allow_stable_pair && offer["mode"] == "pool-wide-retry" &&
+      a == PunchMapping::StableObserved && b == PunchMapping::StableObserved;
   bool anchor_offer;
-  if (a == PunchMapping::StableObserved && b == PunchMapping::DependentObserved)
+  if (stable_pair ||
+      (a == PunchMapping::StableObserved &&
+       b == PunchMapping::DependentObserved))
     anchor_offer = true;
   else if (b == PunchMapping::StableObserved &&
            a == PunchMapping::DependentObserved)
@@ -188,6 +194,7 @@ std::optional<Json> MakePunchPlan(const Json& offer, const Json& answer) {
                {"duration_ms", duration},
                {"offer_hello", Digest(ControlPayload(Kind::Hello, offer))},
                {"answer_hello", Digest(ControlPayload(Kind::Hello, answer))}};
+  if (stable_pair) plan["max_attempts"] = 1;
   return ControlPayload(Kind::Prepare, plan).empty()
              ? std::nullopt
              : std::optional<Json>(plan);

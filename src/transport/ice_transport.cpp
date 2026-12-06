@@ -16,6 +16,8 @@
 #include <thread>
 
 #include "common.h"
+#include "ice_route.h"
+#include "lan_low_latency_policy.h"
 #include "log.h"
 #include "rtp_extension_negotiation.h"
 #include "rtp_fec.h"
@@ -53,6 +55,23 @@ const char* CandidateTransportName(NiceCandidateTransport transport) {
       return "tcp-so";
   }
   return "unknown";
+}
+
+const char* CandidateRelayProtocol(const NiceCandidate* candidate)
+{
+    NiceRelayType type;
+    if (!nice_candidate_relay_type(candidate, &type)) {
+        return "";
+    }
+    switch (type) {
+        case NICE_RELAY_TYPE_TURN_UDP:
+            return "UDP";
+        case NICE_RELAY_TYPE_TURN_TCP:
+            return "TCP";
+        case NICE_RELAY_TYPE_TURN_TLS:
+            return "TLS";
+    }
+    return "";
 }
 
 std::string CandidateAddress(const NiceAddress& address) {
@@ -558,17 +577,30 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
            CandidateTransportName(local->transport),
            CandidateTypeName(remote->type),
            CandidateTransportName(remote->transport));
+  LOG_INFO("Selected local TURN transport: {}", CandidateRelayProtocol(local));
   const auto local_address = CandidateAddress(local->addr);
   const auto remote_address = CandidateAddress(remote->addr);
   LOG_DEBUG("Selected ICE addresses: local={} remote={}", local_address, remote_address);
+  char local_ip[NICE_ADDRESS_STRING_LEN] = {};
+  char remote_ip[NICE_ADDRESS_STRING_LEN] = {};
+  nice_address_to_string(&local->addr, local_ip);
+  nice_address_to_string(&remote->addr, remote_ip);
   const bool relay = local->type == NICE_CANDIDATE_TYPE_RELAYED ||
                      remote->type == NICE_CANDIDATE_TYPE_RELAYED;
+  const bool host_direct =
+      !relay && local->type == NICE_CANDIDATE_TYPE_HOST &&
+      remote->type == NICE_CANDIDATE_TYPE_HOST &&
+      local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+      remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+      LanLowLatencyPolicy::IsLanAddressPair(local_ip, remote_ip) &&
+      IsOnLinkIceRoute(local->addr.s.addr, remote->addr.s.addr);
   TraversalType previous;
   {
     std::lock_guard lock(selected_pair_mutex_);
     previous = traversal_type_;
     traversal_type_ = relay ? TraversalType::TRelay : TraversalType::TP2P;
     local_endpoint_ = relay ? "" : local_address;
+    relay_protocol_ = CandidateRelayProtocol(local);
     remote_endpoint_ = relay ? "" : remote_address;
   }
   if (on_selected_route_ && previous != (relay ? TraversalType::TRelay : TraversalType::TP2P))
@@ -597,7 +629,7 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     // and outstanding exchanges from the previous path, even for P2P -> P2P.
     receiver_rtt_.Reset();
     ice_transport_controller_->ResetTransportClockOffset();
-    ice_transport_controller_->SetRelayPath(relay);
+    ice_transport_controller_->SetRelayPath(relay, host_direct);
   }
   MiniRtcNetTrafficStats net_traffic_stats{};
   net_traffic_stats.srtp_active = ice_transport_controller_ &&
@@ -612,6 +644,7 @@ void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
   {
     std::lock_guard lock(selected_pair_mutex_);
     mode = static_cast<MiniRtcTraversalMode>(traversal_type_);
+    std::snprintf(stats.relay_protocol, sizeof(stats.relay_protocol), "%s", relay_protocol_.c_str());
     std::snprintf(stats.local_endpoint, sizeof(stats.local_endpoint), "%s",
                   local_endpoint_.c_str());
     std::snprintf(stats.remote_endpoint, sizeof(stats.remote_endpoint), "%s",

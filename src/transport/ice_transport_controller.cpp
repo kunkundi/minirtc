@@ -187,10 +187,13 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
         DataRate::BitsPerSec(video_bitrate_limit_bps_));
   const int relay_path_state =
       relay_path_state_.load(std::memory_order_acquire);
+  const int host_direct_path_state =
+      host_direct_path_state_.load(std::memory_order_acquire);
   if (relay_path_state >= 0) {
     controller_->SetRelayPath(
         relay_path_state == 1,
-        webrtc::Timestamp::Millis(webrtc_clock_->TimeInMilliseconds()));
+        webrtc::Timestamp::Millis(webrtc_clock_->TimeInMilliseconds()),
+        /*route_changed=*/false, host_direct_path_state == 1);
   }
   paced_sender_ = std::make_shared<PacedSender>(
       ice_agent_, webrtc_clock_, task_queue_pacer_,
@@ -911,10 +914,9 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
     }
 
-    // Reject coalesced frames before copying the full desktop buffer. At 4K,
-    // copying frames that are known to be dropped can consume hundreds of MB/s
-    // and slow the capture callback itself below its configured frame rate.
-    if (task_queue_encode_->PendingTasks() > 0) {
+    // Bound copies to one waiting frame per stream. Simultaneous monitor
+    // captures must each get a turn on the shared encoder queue.
+    if (context->encode_frame_queued) {
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
       return 0;
@@ -1045,6 +1047,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         context->target_width.value_or(source_width),
         context->target_height.value_or(source_height), {},
         resolution_adapter_->GetMaxPixelsForQuality());
+    context->encode_frame_queued = true;
     encode_queue->PostTask([weak_self, weak_context, encode_queue, channel_name,
                             force_i_frame, target_resolution, settings_generation,
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
@@ -1058,7 +1061,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
 
       {
-        std::shared_lock lock(self->stream_senders_mutex_);
+        std::unique_lock lock(self->stream_senders_mutex_);
+        context->encode_frame_queued = false;
         if (self->video_send_paused_ ||
             context->video_settings_generation != settings_generation) return;
       }
@@ -2582,8 +2586,12 @@ void IceTransportController::UpdateNetworkAvaliablity(bool network_available) {
   UpdateMediaTransportState();
 }
 
-void IceTransportController::SetRelayPath(bool relay_path) {
-  relay_path_state_.store(relay_path ? 1 : 0);
+void IceTransportController::SetRelayPath(bool relay_path,
+                                          bool host_direct_path) {
+  const bool normalized_host_direct = host_direct_path && !relay_path;
+  host_direct_path_state_.store(normalized_host_direct ? 1 : 0,
+                                std::memory_order_release);
+  relay_path_state_.store(relay_path ? 1 : 0, std::memory_order_release);
   if (!task_queue_cc_ || !controller_) return;
 
   // Queue the reset while holding the adapter lock, before any packet on the
@@ -2593,18 +2601,23 @@ void IceTransportController::SetRelayPath(bool relay_path) {
   route.connected = true;
   route.local = route.local.CreateWithTurn(relay_path);
   const uint64_t route_id = transport_feedback_adapter_.SetNetworkRoute(route);
-  task_queue_cc_->PostTask([this, relay_path, route_id] {
-    if (!controller_) return;
-    cc_route_id_ = route_id;
-    ResetFecAdaptation(false);
-    const auto now = webrtc_clock_->CurrentTime();
-    if (paced_sender_) {
-      paced_sender_->PauseProbingUntil(now);
-      paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
-          relay_path ? kRelayPacerBurstIntervalMs : 40));
-    }
-    PostUpdates(controller_->SetRelayPath(relay_path, now, true));
-  });
+  task_queue_cc_->PostTask(
+      [this, relay_path, normalized_host_direct, route_id] {
+        if (!controller_) return;
+        cc_route_id_ = route_id;
+        ResetFecAdaptation(false);
+        const auto now = webrtc_clock_->CurrentTime();
+        if (paced_sender_) {
+          paced_sender_->PauseProbingUntil(now);
+          paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
+              relay_path ? kRelayPacerBurstIntervalMs : 40));
+          paced_sender_->SetMaxBurstSize(PacingController::kMaxBurstSize);
+          paced_sender_->SetMaxHoldBackWindow(
+              PacedSender::kDefaultMaxHoldBackWindow);
+        }
+        PostUpdates(controller_->SetRelayPath(relay_path, now, true,
+                                              normalized_host_direct));
+      });
 }
 
 bool IceTransportController::CanProbeWithoutMedia() {
@@ -2798,16 +2811,20 @@ int IceTransportController::OnReceiveVideoRtpPacket(const char* data,
 int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
                                                     size_t size,
                                                     uint32_t ssrc) {
-  if (ssrc_to_name_.find(ssrc) != ssrc_to_name_.end()) {
-    std::string channel_name = ssrc_to_name_[ssrc];
+  std::shared_ptr<MediaChannel> transceiver;
+  {
     std::shared_lock lock(stream_receivers_mutex_);
-    if (stream_receivers_.find(channel_name) != stream_receivers_.end()) {
-      return stream_receivers_[channel_name]->transceiver->OnReceiveRtpPacket(
-          data, size);
+    auto name = ssrc_to_name_.find(ssrc);
+    if (name == ssrc_to_name_.end()) return -1;
+    auto it = stream_receivers_.find(name->second);
+    if (it == stream_receivers_.end() || !it->second ||
+        it->second->type != StreamType::kAudio) {
+      return -1;
     }
+    transceiver = it->second->transceiver;
   }
-
-  return -1;
+  // OnReceiveCompleteAudio synchronously acquires stream_receivers_mutex_.
+  return transceiver ? transceiver->OnReceiveRtpPacket(data, size) : -1;
 }
 
 int IceTransportController::OnReceiveDataRtpPacket(const char* data,
@@ -3262,6 +3279,7 @@ int IceTransportController::UpdateVideoSettings(
       int width = 0;
       int height = 0;
       bool speed_priority = false;
+      std::function<void()> apply_frame_rate_limit;
     };
     std::vector<PreparedEncoder> encoders;
     std::vector<std::shared_ptr<MediaCodec>> retired_encoders;
@@ -3273,6 +3291,8 @@ int IceTransportController::UpdateVideoSettings(
       return;
     }
     const auto& current_config = self->media_config_;
+    const bool frame_rate_only = self->video_quality_ == quality &&
+        current_config.video_degradation_preference == preference;
     ResolutionAdapter adapter(quality, frame_rate, current_config.video_content_type,
                               preference);
     for (auto& [name, context] : self->stream_senders_) {
@@ -3298,6 +3318,11 @@ int IceTransportController::UpdateVideoSettings(
       // Apply settings and invalidate queued frames for every display, but
       // only recreate an encoder if this display has already needed one.
       if (!prepared.previous) continue;
+      if (frame_rate_only) {
+        prepared.apply_frame_rate_limit =
+            prepared.previous->PrepareFrameRateLimitUpdate(frame_rate);
+        if (prepared.apply_frame_rate_limit) continue;
+      }
       prepared.codec = VideoEncoderFactory::CreateInitializedVideoEncoder(
           self->clock_, prepared.config, self->video_codec_hardware_,
           self->video_codec_type_);
@@ -3341,6 +3366,9 @@ int IceTransportController::UpdateVideoSettings(
     for (auto& prepared : encoders) {
       const auto& name = prepared.name;
       auto& context = prepared.context;
+      // Frames already admitted remain valid on the same encoder. Preserve
+      // its reference pictures, bitrate budget and pending recovery requests.
+      if (prepared.apply_frame_rate_limit) continue;
       if (prepared.previous) {
         retired_encoders.push_back(std::move(context->codec));
         context->codec = std::move(prepared.codec);
@@ -3388,6 +3416,13 @@ int IceTransportController::UpdateVideoSettings(
       self->FullIntraRequest(name);
     }
     lock.unlock();
+    for (auto& prepared : encoders) {
+      if (prepared.apply_frame_rate_limit) {
+        prepared.apply_frame_rate_limit();
+        LOG_INFO("Updated video frame-rate limit in place: stream={} fps={}",
+                 prepared.name, frame_rate);
+      }
+    }
     encoders.clear();
     retired_encoders.clear();
     LOG_INFO("Live video settings: quality={}, fps={}, preference={}",
@@ -3410,12 +3445,26 @@ void IceTransportController::PopulateVideoCodecStats(
   // Copy ownership before asking a backend for its name. Some backends query
   // their worker thread, so never hold a stream lock while doing that work.
   std::vector<std::shared_ptr<MediaCodec>> encoders, decoders;
+  std::shared_ptr<MediaCodec> latest_encoder;
+  std::string latest_stream;
   {
     std::shared_lock lock(stream_senders_mutex_);
-    for (const auto& [_, context] : stream_senders_)
-      if (context && context->type == StreamType::kVideo && context->codec)
-        encoders.push_back(context->codec);
+    std::optional<int64_t> latest_capture;
+    for (const auto& [stream, context] : stream_senders_) {
+      if (!context || context->type != StreamType::kVideo) continue;
+      if (context->codec) encoders.push_back(context->codec);
+      if (context->last_capture_time > latest_capture) {
+        latest_capture = context->last_capture_time;
+        latest_encoder = context->codec;
+        latest_stream = stream;
+      }
+    }
   }
+  stats.hevc_timeout_stream[0] = '\0';
+  if (latest_encoder && latest_encoder->HasPersistentHevcTimeout() &&
+      latest_stream.size() < sizeof(stats.hevc_timeout_stream))
+    std::snprintf(stats.hevc_timeout_stream, sizeof(stats.hevc_timeout_stream),
+                  "%s", latest_stream.c_str());
   {
     std::shared_lock lock(stream_receivers_mutex_);
     for (const auto& [_, context] : stream_receivers_)
@@ -3804,9 +3853,19 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
   if (update.pacer_config && task_queue_pacer_ && paced_sender_) {
     const DataRate data_rate = update.pacer_config->data_rate();
     const DataRate pad_rate = update.pacer_config->pad_rate();
-    task_queue_pacer_->PostTask([this, data_rate, pad_rate]() {
-      paced_sender_->SetPacingRates(data_rate, pad_rate);
-    });
+    const auto max_burst_size = update.pacer_config->max_burst_size;
+    const auto max_hold_back_window =
+        update.pacer_config->max_hold_back_window;
+    task_queue_pacer_->PostTask(
+        [this, data_rate, pad_rate, max_burst_size, max_hold_back_window]() {
+          if (max_burst_size) {
+            paced_sender_->SetMaxBurstSize(*max_burst_size);
+          }
+          if (max_hold_back_window) {
+            paced_sender_->SetMaxHoldBackWindow(*max_hold_back_window);
+          }
+          paced_sender_->SetPacingRates(data_rate, pad_rate);
+        });
   }
 
   if (!update.probe_cluster_configs.empty() && task_queue_pacer_ &&

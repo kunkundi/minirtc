@@ -138,26 +138,26 @@ bool CheckIsCudaEncodeSupported() {
   return true;
 }
 
-GUID NvEncoderGuid(MiniRtcVideoCodec codec) {
+GUID NvEncoderGuid(VideoCodecType codec) {
   switch (codec) {
-    case MiniRtcVideoCodec::AV1: return NV_ENC_CODEC_AV1_GUID;
-    case MiniRtcVideoCodec::H265: return NV_ENC_CODEC_HEVC_GUID;
-    case MiniRtcVideoCodec::H264: return NV_ENC_CODEC_H264_GUID;
+    case VideoCodecType::AV1: return NV_ENC_CODEC_AV1_GUID;
+    case VideoCodecType::H265: return NV_ENC_CODEC_HEVC_GUID;
+    case VideoCodecType::H264: return NV_ENC_CODEC_H264_GUID;
   }
   return {};
 }
 
-cudaVideoCodec CudaDecoderCodec(MiniRtcVideoCodec codec) {
+cudaVideoCodec CudaDecoderCodec(VideoCodecType codec) {
   switch (codec) {
-    case MiniRtcVideoCodec::AV1: return cudaVideoCodec_AV1;
-    case MiniRtcVideoCodec::H265: return cudaVideoCodec_HEVC;
-    case MiniRtcVideoCodec::H264: return cudaVideoCodec_H264;
+    case VideoCodecType::AV1: return cudaVideoCodec_AV1;
+    case VideoCodecType::H265: return cudaVideoCodec_HEVC;
+    case VideoCodecType::H264: return cudaVideoCodec_H264;
   }
   return cudaVideoCodec_NumCodecs;
 }
 
-bool CheckIsCudaEncodeSupported(MiniRtcVideoCodec codec) {
-  if (codec == MiniRtcVideoCodec::H264) return CheckIsCudaEncodeSupported();
+bool CheckIsCudaEncodeSupported(VideoCodecType codec) {
+  if (codec == VideoCodecType::H264) return CheckIsCudaEncodeSupported();
   const auto probe = [](GUID guid) {
     if (!CheckIsCudaEncodeSupported()) return false;
     CUdevice device;
@@ -179,11 +179,11 @@ bool CheckIsCudaEncodeSupported(MiniRtcVideoCodec codec) {
     cuCtxDestroy_ld(context);
     return available;
   };
-  if (codec == MiniRtcVideoCodec::AV1) {
+  if (codec == VideoCodecType::AV1) {
     static const bool av1 = probe(NV_ENC_CODEC_AV1_GUID);
     return av1;
   }
-  if (codec == MiniRtcVideoCodec::H265) {
+  if (codec == VideoCodecType::H265) {
     static const bool hevc = probe(NV_ENC_CODEC_HEVC_GUID);
     return hevc;
   }
