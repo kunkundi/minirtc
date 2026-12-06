@@ -68,6 +68,17 @@ HRESULT CreateVideoDevice(const GUID& profile, ComPtr<ID3D11Device>& device,
   return MF_E_UNSUPPORTED_D3D_TYPE;
 }
 
+void CopyNv12Rows(const uint8_t* source, size_t pitch, UINT coded_height,
+                  UINT x, UINT y, UINT width, UINT height, uint8_t* destination) {
+  const auto* luma = source + y * pitch + x;
+  const auto* chroma = source + (coded_height + y / 2) * pitch + x;
+  auto* uv = destination + size_t(width) * height;
+  for (UINT row = 0; row < height; ++row)
+    std::memcpy(destination + size_t(row) * width, luma + row * pitch, width);
+  for (UINT row = 0; row < height / 2; ++row)
+    std::memcpy(uv + size_t(row) * width, chroma + row * pitch, width);
+}
+
 // Readback is shared by CPU output and snapshots of a retained native frame.
 HRESULT ReadNv12(ID3D11Texture2D* texture, UINT subresource, UINT x, UINT y,
                  UINT width, UINT height, SdrColor color,
@@ -100,13 +111,7 @@ HRESULT ReadNv12(ID3D11Texture2D* texture, UINT subresource, UINT x, UINT y,
     return MF_E_BUFFERTOOSMALL;
   }
   const auto* source = static_cast<const uint8_t*>(mapped.pData);
-  const auto* luma = source + y * pitch + x;
-  const auto* chroma = source + (desc.Height + y / 2) * pitch + x;
-  auto* uv = destination + size_t(width) * height;
-  for (UINT row = 0; row < height; ++row)
-    std::memcpy(destination + size_t(row) * width, luma + row * pitch, width);
-  for (UINT row = 0; row < height / 2; ++row)
-    std::memcpy(uv + size_t(row) * width, chroma + row * pitch, width);
+  CopyNv12Rows(source, pitch, desc.Height, x, y, width, height, destination);
   context->Unmap(staging.Get(), 0);
   color.Normalize(destination, width, height);
   return S_OK;
@@ -190,7 +195,7 @@ bool HasKeySlice(const ReceivedFrame& frame, bool hevc) {
 
 class D3D11VideoDecoder::Impl {
  public:
-  enum class Mode { Decode, Probe };
+  enum class Mode { Hardware, Probe, SoftwareHevc };
 
   Impl(std::shared_ptr<SystemClock> clock, bool native_output,
        VideoCodecType codec)
@@ -230,6 +235,9 @@ class D3D11VideoDecoder::Impl {
       if (FAILED(hr)) continue;
       hr = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width_, &height_);
       if (FAILED(hr)) return hr;
+      coded_width_ = width_;
+      coded_height_ = height_;
+      stride_ = MFGetAttributeUINT32(type.Get(), MF_MT_DEFAULT_STRIDE, coded_width_);
       color_ = {
           MFGetAttributeUINT32(type.Get(), MF_MT_VIDEO_NOMINAL_RANGE, 0) == MFNominalRange_0_255,
           MFGetAttributeUINT32(type.Get(), MF_MT_YUV_MATRIX, 0) == MFVideoTransferMatrix_BT709};
@@ -259,19 +267,22 @@ class D3D11VideoDecoder::Impl {
     }
   }
 
-  HRESULT Initialize(Mode mode = Mode::Decode) {
+  HRESULT Initialize(Mode mode = Mode::Hardware) {
     Reset();
     if (FAILED(worker_.Status())) return worker_.Status();
-    const GUID& profile = codec_ == VideoCodecType::AV1 ? D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0
-                          : codec_ == VideoCodecType::H265 ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN
-                                : D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
-    HRESULT hr = CreateVideoDevice(profile, device_, context_);
-    if (FAILED(hr)) return hr;
-    UINT token = 0;
-    hr = MFCreateDXGIDeviceManager(&token, &manager_);
-    if (FAILED(hr)) return hr;
-    hr = manager_->ResetDevice(device_.Get(), token);
-    if (FAILED(hr)) return hr;
+    HRESULT hr;
+    if (mode != Mode::SoftwareHevc) {
+      const GUID& profile = codec_ == VideoCodecType::AV1 ? D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0
+                            : codec_ == VideoCodecType::H265 ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN
+                                  : D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
+      hr = CreateVideoDevice(profile, device_, context_);
+      if (FAILED(hr)) return hr;
+      UINT token = 0;
+      hr = MFCreateDXGIDeviceManager(&token, &manager_);
+      if (FAILED(hr)) return hr;
+      hr = manager_->ResetDevice(device_.Get(), token);
+      if (FAILED(hr)) return hr;
+    }
     if (codec_ == VideoCodecType::H264) {
       hr = CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr,
                             CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&decoder_));
@@ -309,13 +320,15 @@ class D3D11VideoDecoder::Impl {
   HRESULT Configure(Mode mode) {
     ComPtr<IMFAttributes> attributes;
     HRESULT hr = decoder_->GetAttributes(&attributes);
-    if (FAILED(hr)) return hr;
-    if (!MFGetAttributeUINT32(attributes.Get(), MF_SA_D3D11_AWARE, FALSE))
-      return MF_E_UNSUPPORTED_D3D_TYPE;
-    attributes->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
-    hr = decoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
-                                  reinterpret_cast<ULONG_PTR>(manager_.Get()));
-    if (FAILED(hr)) return hr;
+    if (SUCCEEDED(hr)) attributes->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
+    if (mode != Mode::SoftwareHevc) {
+      if (FAILED(hr)) return hr;
+      if (!MFGetAttributeUINT32(attributes.Get(), MF_SA_D3D11_AWARE, FALSE))
+        return MF_E_UNSUPPORTED_D3D_TYPE;
+      hr = decoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                    reinterpret_cast<ULONG_PTR>(manager_.Get()));
+      if (FAILED(hr)) return hr;
+    }
     // AV1 MFTs may require av1C and the actual stream dimensions up front.
     // Capability probes can validate the adapter and D3D manager before the
     // first sequence header arrives.
@@ -348,14 +361,75 @@ class D3D11VideoDecoder::Impl {
     // The HEVC Video Extension leaks a semaphore when streaming starts.
     // Skip allocation for probes. During decoding, request it here so
     // Initialize can try the next transform if allocation fails.
-    if (mode == Mode::Decode || codec_ != VideoCodecType::H265) {
+    if (mode != Mode::Probe || codec_ != VideoCodecType::H265) {
       hr = decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
       if (FAILED(hr)) return hr;
     }
     return decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
   }
 
-  HRESULT CopyFrame(IMFSample* sample, FrameOutput& output) {
+  uint8_t* AllocateCpuFrame(FrameOutput& output, size_t size) {
+    if (!native_output_) {
+      output.frame = DecodedFrame(size, width_, height_);
+      return output.frame.MutableBuffer();
+    }
+    auto* cpu = pool_->Acquire(width_, height_);
+    if (!cpu) return nullptr;
+    output.native = NativeVideoFrameRef(cpu->Descriptor());
+    auto* pixels = cpu->YPlane();
+    cpu->Release();
+    return pixels;
+  }
+
+  HRESULT CopySoftwareFrame(IMFSample* sample, FrameOutput& output, size_t size) {
+    size_t coded_size = 0;
+    if (coded_width_ > 8192 || coded_height_ > 8192 ||
+        !GetNv12FrameSize(coded_width_, coded_height_, &coded_size) ||
+        width_ > coded_width_ || height_ > coded_height_ ||
+        crop_x_ > coded_width_ - width_ || crop_y_ > coded_height_ - height_)
+      return MF_E_INVALIDMEDIATYPE;
+
+    ComPtr<IMFMediaBuffer> buffer;
+    HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
+    if (FAILED(hr)) return hr;
+    auto* destination = AllocateCpuFrame(output, size);
+    if (!destination) return E_OUTOFMEMORY;
+
+    ComPtr<IMF2DBuffer> image;
+    if (SUCCEEDED(buffer.As(&image))) {
+      // A 2D surface may have driver-specific padding between its planes.
+      // Let the MFT pack it before applying the visible aperture.
+      DWORD length = 0;
+      hr = image->GetContiguousLength(&length);
+      if (FAILED(hr)) return hr;
+      if (length != coded_size) return MF_E_INVALIDMEDIATYPE;
+      if (size != coded_size) packed_nv12_.resize(coded_size);
+      auto* packed = size == coded_size ? destination : packed_nv12_.data();
+      hr = image->ContiguousCopyTo(packed, length);
+      if (FAILED(hr)) return hr;
+      if (packed != destination)
+        CopyNv12Rows(packed, coded_width_, coded_height_, crop_x_, crop_y_,
+                     width_, height_, destination);
+    } else {
+      BYTE* pixels = nullptr;
+      DWORD length = 0;
+      hr = buffer->Lock(&pixels, nullptr, &length);
+      if (FAILED(hr)) return hr;
+      const uint64_t last_row = coded_height_ + (crop_y_ + height_) / 2 - 1;
+      if (!pixels || stride_ < coded_width_ ||
+          last_row * stride_ + crop_x_ + width_ > length) {
+        buffer->Unlock();
+        return MF_E_BUFFERTOOSMALL;
+      }
+      CopyNv12Rows(pixels, stride_, coded_height_, crop_x_, crop_y_,
+                   width_, height_, destination);
+      buffer->Unlock();
+    }
+    color_.Normalize(destination, width_, height_);
+    return S_OK;
+  }
+
+  HRESULT CopyHardwareFrame(IMFSample* sample, FrameOutput& output, size_t size) {
     ComPtr<IMFMediaBuffer> buffer;
     HRESULT hr = sample->GetBufferByIndex(0, &buffer);
     if (FAILED(hr)) return hr;
@@ -375,8 +449,6 @@ class D3D11VideoDecoder::Impl {
         height_ > desc.Height || crop_x_ > desc.Width - width_ ||
         crop_y_ > desc.Height - height_)
       return MF_E_INVALIDMEDIATYPE;
-    size_t size = 0;
-    GetNv12FrameSize(width_, height_, &size);
     if (native_output_ && native_textures_supported_) {
       for (auto& slot : textures_) {
         if (!slot) slot.Attach(new DecodedTexture);
@@ -390,23 +462,21 @@ class D3D11VideoDecoder::Impl {
         break;
       }
     }
-    output.frame.SetSize(size);
-    if (!output.native) {
-      uint8_t* destination;
-      if (native_output_) {
-        auto* cpu = pool_->Acquire(width_, height_);
-        if (!cpu) return E_OUTOFMEMORY;
-        output.native = NativeVideoFrameRef(cpu->Descriptor());
-        destination = cpu->YPlane();
-        cpu->Release();
-      } else {
-        output.frame = DecodedFrame(size, width_, height_);
-        destination = output.frame.MutableBuffer();
-      }
-      hr = ReadNv12(texture.Get(), subresource, crop_x_, crop_y_, width_,
+    if (output.native) return S_OK;
+    auto* destination = AllocateCpuFrame(output, size);
+    if (!destination) return E_OUTOFMEMORY;
+    return ReadNv12(texture.Get(), subresource, crop_x_, crop_y_, width_,
                     height_, color_, staging_, destination);
-      if (FAILED(hr)) return hr;
-    }
+  }
+
+  HRESULT CopyFrame(IMFSample* sample, FrameOutput& output) {
+    size_t size = 0;
+    if (!GetNv12FrameSize(width_, height_, &size)) return MF_E_INVALIDMEDIATYPE;
+    HRESULT hr = hevc_mode_ == Mode::SoftwareHevc
+                     ? CopySoftwareFrame(sample, output, size)
+                     : CopyHardwareFrame(sample, output, size);
+    if (FAILED(hr)) return hr;
+    output.frame.SetSize(size);
     LONGLONG time = 0;
     hr = sample->GetSampleTime(&time);
     if (FAILED(hr)) return hr;
@@ -444,8 +514,8 @@ class D3D11VideoDecoder::Impl {
     return E_UNEXPECTED;
   }
 
-  HRESULT DecodeHardware(const ReceivedFrame& frame,
-                         std::vector<FrameOutput>& output, bool clean_point) {
+  HRESULT SubmitFrame(const ReceivedFrame& frame,
+                      std::vector<FrameOutput>& output, bool clean_point) {
     if (!decoder_) return MF_E_NOT_INITIALIZED;
     ComPtr<IMFSample> sample;
     const LONGLONG time = next_time_;
@@ -467,6 +537,44 @@ class D3D11VideoDecoder::Impl {
     return ReadFrames(output);
   }
 
+  bool StartSoftwareHevc(HRESULT hardware_error) {
+    hevc_needs_key_ = true;
+    const HRESULT hr = Initialize(Mode::SoftwareHevc);
+    if (FAILED(hr)) {
+      LOG_WARN("H.265 D3D11VA failed (0x{:08x}); software decoder unavailable (0x{:08x})",
+               static_cast<uint32_t>(hardware_error), static_cast<uint32_t>(hr));
+      return false;
+    }
+    hevc_mode_ = Mode::SoftwareHevc;
+    LOG_WARN("H.265 D3D11VA failed (0x{:08x}); using Media Foundation software decoding",
+             static_cast<uint32_t>(hardware_error));
+    return true;
+  }
+
+  int DecodeHevc(const ReceivedFrame& frame, std::vector<FrameOutput>& output) {
+    // An established MFT reads picture types from the Annex B stream itself.
+    // Only inspect the NAL units when a decoder needs a random-access point.
+    const bool recovery_key = hevc_needs_key_ && HasKeySlice(frame, true);
+    if (hevc_needs_key_ && !recovery_key) return -1;
+    if (!decoder_ && FAILED(Initialize(hevc_mode_))) return -1;
+    HRESULT hr = SubmitFrame(frame, output, recovery_key);
+    if (FAILED(hr) && hevc_mode_ == Mode::Hardware) {
+      if (!StartSoftwareHevc(hr)) return -1;
+      if (!recovery_key && !HasKeySlice(frame, true)) return -1;
+      // The failing input can seed the fresh decoder if it is a key frame.
+      hr = SubmitFrame(frame, output, true);
+    }
+    if (FAILED(hr)) {
+      LOG_WARN("Media Foundation software H.265 decoding failed (0x{:08x})",
+               static_cast<uint32_t>(hr));
+      Reset();
+      hevc_needs_key_ = true;
+      return -1;
+    }
+    hevc_needs_key_ = false;
+    return 0;
+  }
+
   int StartFallback() {
     Reset();
     if (codec_ == VideoCodecType::AV1)
@@ -485,6 +593,8 @@ class D3D11VideoDecoder::Impl {
   Av1Sequence av1_sequence_;
   bool av1_needs_config_ = true;
   bool initialized_ = false;
+  Mode hevc_mode_ = Mode::Hardware;
+  bool hevc_needs_key_ = false;
   std::shared_ptr<NativeNv12FramePool> pool_;
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3D11DeviceContext> context_;
@@ -495,6 +605,8 @@ class D3D11VideoDecoder::Impl {
   bool native_textures_supported_ = true;
   SdrColor color_;
   UINT width_ = 0, height_ = 0, crop_x_ = 0, crop_y_ = 0;
+  UINT coded_width_ = 0, coded_height_ = 0, stride_ = 0;
+  std::vector<uint8_t> packed_nv12_;
   LONGLONG next_time_ = 0;
   std::map<LONGLONG, std::pair<int64_t, int64_t>> timestamps_;
   std::unique_ptr<MediaCodec> fallback_;
@@ -520,16 +632,16 @@ int D3D11VideoDecoder::Init() {
     impl_->fallback_.reset();
     impl_->av1_sequence_ = {};
     impl_->av1_needs_config_ = true;
+    impl_->hevc_mode_ = Impl::Mode::Hardware;
+    impl_->hevc_needs_key_ = false;
     const HRESULT hr = impl_->Initialize();
     if (SUCCEEDED(hr)) {
       impl_->initialized_ = true;
       return 0;
     }
     if (impl_->codec_ == VideoCodecType::H265) {
-      LOG_WARN("D3D11VA HEVC initialization failed (0x{:08x})",
-               static_cast<uint32_t>(hr));
-      impl_->initialized_ = false;
-      return -1;
+      impl_->initialized_ = impl_->StartSoftwareHevc(hr);
+      return impl_->initialized_ ? 0 : -1;
     }
     LOG_WARN("D3D11VA initialization failed (0x{:08x}); using software decoding",
              static_cast<uint32_t>(hr));
@@ -547,10 +659,8 @@ int D3D11VideoDecoder::Decode(
   std::vector<FrameOutput> output;
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
+    if (impl_->codec_ == VideoCodecType::H265) return impl_->DecodeHevc(*frame, output);
     if (!impl_->fallback_) {
-      if (impl_->codec_ == VideoCodecType::H265 && !impl_->decoder_ &&
-          (!HasKeySlice(*frame, true) || FAILED(impl_->Initialize())))
-        return -1;
       Av1TemporalUnit av1;
       HRESULT hr = S_OK;
       if (impl_->codec_ == VideoCodecType::AV1) {
@@ -564,14 +674,8 @@ int D3D11VideoDecoder::Decode(
           impl_->av1_needs_config_ = FAILED(hr);
         }
       }
-      if (SUCCEEDED(hr)) hr = impl_->DecodeHardware(*frame, output, av1.key_frame);
+      if (SUCCEEDED(hr)) hr = impl_->SubmitFrame(*frame, output, av1.key_frame);
       if (SUCCEEDED(hr)) return 0;
-      if (impl_->codec_ == VideoCodecType::H265) {
-        LOG_WARN("D3D11VA HEVC decoding failed (0x{:08x})",
-                 static_cast<uint32_t>(hr));
-        impl_->Reset();
-        return -1;
-      }
       LOG_WARN("D3D11VA decoding failed (0x{:08x}); using software decoding",
                static_cast<uint32_t>(hr));
       if (impl_->StartFallback() != 0) return -1;
@@ -600,6 +704,7 @@ int D3D11VideoDecoder::Decode(
 std::string D3D11VideoDecoder::GetDecoderName() const {
   return impl_->worker_.Call([&]() -> std::string {
     if (impl_->fallback_) return impl_->fallback_->GetDecoderName();
+    if (impl_->hevc_mode_ == Impl::Mode::SoftwareHevc) return "Media Foundation (H.265, SW)";
     if (impl_->codec_ == VideoCodecType::AV1) return "D3D11VA (AV1)";
     return impl_->codec_ == VideoCodecType::H265 ? "D3D11VA (H.265)" : "D3D11VA (H.264)";
   });
