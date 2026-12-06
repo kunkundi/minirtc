@@ -54,6 +54,7 @@ typedef struct {
   bool use_cfg_file;
   const char* cfg_path;
 
+  std::string signaling_proxy;
   const char* signal_server_ip;
   int signal_server_port;
   bool hardware_acceleration;

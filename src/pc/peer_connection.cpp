@@ -414,7 +414,8 @@ int PeerConnection::Init(PeerConnectionParams params) {
   };
 
   clock_ = std::make_shared<SystemClock>();
-  ws_transport_ = std::make_shared<WsClient>(on_receive_ws_msg_, on_ws_status_);
+  ws_transport_ = std::make_shared<WsClient>(on_receive_ws_msg_, on_ws_status_,
+                                             std::move(params.signaling_proxy));
   signal_sender_ = std::make_shared<CallbackSignalSender>(
       [ws = ws_transport_](const std::string& message) {
         if (ws->GetStatus() != WsStatus::WsOpened) return -1;

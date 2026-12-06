@@ -1,6 +1,7 @@
 #include "minirtc_inner.h"
 #include "video_frame_rate.h"
 
+#include <cstring>
 #include <iostream>
 #include <nlohmann/json.hpp>
 
@@ -95,6 +96,17 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
   peer_ptr->pc_params.user_data = params->user_data;
 
   return peer_ptr;
+}
+
+MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(const MiniRtcParams* params,
+    const char* log_directory, MiniRtcVideoCodec codec, const char* proxy) {
+  char normalized[MiniRtcSignalingProxyCapacity];
+  if (!proxy || MiniRtcNormalizeSignalingProxy(proxy, std::strlen(proxy),
+                                               normalized, sizeof(normalized)) != 0)
+    return nullptr;
+  auto* peer = MiniRtcCreatePeerWithVideoCodec(params, log_directory, codec);
+  if (peer) peer->pc_params.signaling_proxy = normalized;
+  return peer;
 }
 
 void MiniRtcDestroyPeer(MiniRtcPeerPtr** peer_ptr) {

@@ -415,7 +415,8 @@ bool LoadMacSystemAnchorCertificates(SSL_CTX* ssl_ctx) {
 #endif
 
 bool IsTrustError(int error) {
-  return error == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN ||
+  return error == X509_V_ERR_HOSTNAME_MISMATCH ||
+         error == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN ||
          error == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT ||
          error == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
          error == X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE;

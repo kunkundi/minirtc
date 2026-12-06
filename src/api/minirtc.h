@@ -759,6 +759,13 @@ MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithLogDirectory(
 MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(
     const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec);
 
+/// Create a peer whose signaling connections use an HTTP CONNECT proxy.
+/// Empty proxy selects direct signaling. Returns nullptr for invalid proxy text.
+/// The proxy is copied during creation and reused for every signaling retry.
+MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(
+    const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec,
+    const char* proxy);
+
 /**
  * @brief Read configuration and start asynchronous signaling/login.
  * @return -1 for an invalid peer; otherwise 0 in the current wrapper, which
@@ -1100,6 +1107,15 @@ MINIRTC_API int MiniRtcCloseDirectSession(MiniRtcPeerPtr* peer);
 /// output pointers return -1. Input is borrowed for the call and read by size.
 MINIRTC_API int MiniRtcParseSignalServerAddress(
     const char* input, size_t input_size, MiniRtcSignalServerAddress* output);
+
+/// Buffer size for a normalized HTTP proxy URL including the terminating NUL.
+enum { MiniRtcSignalingProxyCapacity = 272 };
+
+/// Normalize host:port or an http:// proxy URL. An empty input selects direct
+/// signaling. MiniRtcSignalingProxyCapacity accommodates every supported URL.
+/// Returns -1 for invalid input, credentials, paths, or insufficient space.
+MINIRTC_API int MiniRtcNormalizeSignalingProxy(
+    const char* input, size_t input_size, char* output, size_t output_capacity);
 
 /// Validate a numeric unicast direct-peer address and write canonical text with
 /// a numeric IPv6 scope. Link-local IPv6 requires a local zone. output_capacity

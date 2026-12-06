@@ -53,7 +53,7 @@ namespace minirtc {
 class WsClient : public std::enable_shared_from_this<WsClient> {
  public:
   WsClient(std::function<void(const std::string&)> on_receive_msg_cb,
-           std::function<void(WsStatus)> on_ws_status_cb);
+           std::function<void(WsStatus)> on_ws_status_cb, std::string proxy_uri = {});
 
   ~WsClient();
 
@@ -178,6 +178,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   bool reconnect_now_ = false;
   std::mutex shutdown_mtx_;
 
+  const std::string proxy_uri_;
   std::string uri_;
   std::shared_ptr<CallbackQueue> callbacks_ = std::make_shared<CallbackQueue>();
   std::thread callback_thread_;
