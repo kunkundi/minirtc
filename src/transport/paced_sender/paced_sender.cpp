@@ -36,7 +36,7 @@ PacedSender::PacedSender(std::shared_ptr<IceAgent> ice_agent,
       pacing_controller_(clock.get(), this,
                          LowLatencyPacingConfiguration(bounded_video_queue)),
       clock_(clock),
-      max_hold_back_window_(webrtc::TimeDelta::Millis(5)),
+      max_hold_back_window_(kDefaultMaxHoldBackWindow),
       max_hold_back_window_in_packets_(3),
       next_process_time_(webrtc::Timestamp::MinusInfinity()),
       is_started_(false),
@@ -341,6 +341,26 @@ PacedSender::GeneratePadding(webrtc::DataSize size) {
 void PacedSender::SetSendBurstInterval(webrtc::TimeDelta burst_interval) {
   RunOrPost([this, burst_interval] {
     pacing_controller_.SetSendBurstInterval(burst_interval);
+  });
+}
+
+void PacedSender::SetMaxBurstSize(webrtc::DataSize max_burst_size) {
+  RunOrPost([this, max_burst_size] {
+    const auto effective = max_burst_size > webrtc::DataSize::Zero()
+                               ? max_burst_size
+                               : webrtc::PacingController::kMaxBurstSize;
+    if (pacing_controller_.max_burst_size() == effective) return;
+    pacing_controller_.SetMaxBurstSize(effective);
+    MaybeScheduleProcessPackets();
+  });
+}
+
+void PacedSender::SetMaxHoldBackWindow(webrtc::TimeDelta window) {
+  RunOrPost([this, window] {
+    const auto clamped = std::max(webrtc::TimeDelta::Zero(), window);
+    if (max_hold_back_window_ == clamped) return;
+    max_hold_back_window_ = clamped;
+    MaybeScheduleProcessPackets();
   });
 }
 

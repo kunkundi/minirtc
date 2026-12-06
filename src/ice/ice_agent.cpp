@@ -196,6 +196,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   punch_early_control_seen_ = false;
   punch_remote_supported_ = false;
   punch_retry_supported_ = false;
+  punch_stable_pair_supported_ = false;
   punch_negotiated_once_ = false;
   punch_mapping_updated_ = false;
   punch_attempted_ = false;
@@ -669,6 +670,7 @@ std::string IceAgent::GenerateLocalSdp() {
   if (CanAdvertiseUdpPunch()) {
     local_sdp_ += std::string(kUdpPunchAttribute) + "\r\n" +
                   kUdpPunchRetryAttribute + "\r\n" +
+                  kUdpPunchStablePairAttribute + "\r\n" +
                   kUdpPunchFingerprintAttribute + "sha-256 " +
                   dtls_fingerprint_ + "\r\n";
   }
@@ -787,14 +789,17 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
       (enable_srtp_ || !fingerprints->punch_fingerprint.empty());
   punch_retry_supported_ =
       punch_remote_supported_ && SupportsUdpPunchRetry(remote_sdp);
+  punch_stable_pair_supported_ =
+      punch_retry_supported_ && SupportsUdpPunchStablePair(remote_sdp);
   LOG_DEBUG(
       "ICE punch session={:016x} event=negotiated sdp_role={} "
       "upgrade_window_ms={} peer_upgrade={} forced_relay={} reliable={} "
-      "local_support={} peer_support={} enabled={} retry={}",
+      "local_support={} peer_support={} enabled={} retry={} stable_pair={}",
       log_id, punch_offer_peer_ ? "offer" : "answer", upgrade ? 30000 : 0,
       SupportsRelayUpgrade(remote_sdp), MiniRtcIsRelayOnly(turn_mode_),
       use_reliable_ice_, local_punch, peer_punch,
-      punch_remote_supported_.load(), punch_retry_supported_.load());
+      punch_remote_supported_.load(), punch_retry_supported_.load(),
+      punch_stable_pair_supported_.load());
   int ret = nice_agent_parse_remote_sdp(agent_, fingerprints->sdp.c_str());
   if (ret >= 0) {
     if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
@@ -804,6 +809,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   } else {
     punch_remote_supported_ = false;
     punch_retry_supported_ = false;
+    punch_stable_pair_supported_ = false;
     LOG_ERROR("Failed to parse remote SDP");
     return -1;
   }
@@ -1801,7 +1807,8 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
             self->agent_, self->stream_id_, self->punch_offer_peer_,
             self->punch_epoch_, self->punch_config_, keys, generation,
             std::move(*chosen), deadline, self->punch_log_id_.load(),
-            self->punch_retry_supported_.load());
+            self->punch_retry_supported_.load(),
+            self->punch_stable_pair_supported_.load());
         keep = self->punch_runtime_->Begin(now);
       } else {
         const char* reason = deadline <= now ? "upgrade-window-unavailable"

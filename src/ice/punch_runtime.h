@@ -22,14 +22,16 @@ class PunchRuntime {
   PunchRuntime(NiceAgent*, guint stream, bool offer, uint64_t epoch,
                const PunchConfig&, const punch::Keys&, punch::Id,
                PunchMappingSnapshot snapshot, int64_t deadline_ms,
-               uint64_t log_id, bool retry_enabled = false);
+               uint64_t log_id, bool retry_enabled = false,
+               bool allow_stable_pair = false);
   ~PunchRuntime();
   bool Begin(int64_t now_ms);
   bool Tick(int64_t now_ms);
   void Control(const uint8_t*, size_t, int64_t now_ms);
   void Direct(uint64_t epoch, uint64_t handle, const NiceCandidate*,
               const uint8_t*, size_t, int64_t now_ms);
-  void Stop(const std::string& reason, bool notify = true);
+  void Stop(const std::string& reason, bool notify = true,
+            bool prune_checks = true);
 
  private:
   struct Endpoint {
@@ -64,6 +66,7 @@ class PunchRuntime {
   guint stream_;
   bool offer_, pool_ = false, stopped_ = false, draining_ = false;
   const bool retry_enabled_;
+  bool stable_pair_ = false;
   uint32_t attempt_ = 0;
   uint64_t epoch_;
   const uint64_t log_id_;

@@ -34,8 +34,10 @@ Key Tag(const uint8_t* data, size_t size, const Key& key) {
     throw std::runtime_error("UDP punch HMAC failed");
   return out;
 }
-bool Fields(const Json& j, std::initializer_list<const char*> fields) {
-  if (!j.is_object() || j.size() != fields.size()) return false;
+bool Fields(const Json& j, std::initializer_list<const char*> fields,
+            const char* optional = nullptr) {
+  const size_t optional_count = optional && j.contains(optional) ? 1 : 0;
+  if (!j.is_object() || j.size() != fields.size() + optional_count) return false;
   for (auto f : fields)
     if (!j.contains(f)) return false;
   return true;
@@ -109,7 +111,9 @@ bool Schema(Kind kind, const Json& j) {
     }
     case Kind::Prepare:
       return Fields(j, {"anchor", "anchor_endpoint", "peer_ip", "budget",
-                        "duration_ms", "offer_hello", "answer_hello"}) &&
+                        "duration_ms", "offer_hello", "answer_hello"},
+                    "max_attempts") &&
+             (!j.contains("max_attempts") || Number(j["max_attempts"], 1, 1)) &&
              (j["anchor"] == "offer" || j["anchor"] == "answer") &&
              Endpoint(j["anchor_endpoint"]) && Ip(j["peer_ip"]) &&
              Budget(j["budget"]) && Number(j["duration_ms"], 1, 15000) &&

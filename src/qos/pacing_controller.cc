@@ -62,6 +62,7 @@ PacingController::PacingController(Clock* clock, PacketSender* packet_sender,
       keyframe_flushing_(configuration.keyframe_flushing),
       transport_overhead_per_packet_(DataSize::Zero()),
       send_burst_interval_(configuration.send_burst_interval),
+      max_burst_size_(kMaxBurstSize),
       last_timestamp_(clock->CurrentTime()),
       paused_(false),
       media_debt_(DataSize::Zero()),
@@ -257,6 +258,11 @@ void PacingController::SetSendBurstInterval(TimeDelta burst_interval) {
   send_burst_interval_ = burst_interval;
 }
 
+void PacingController::SetMaxBurstSize(DataSize max_burst_size) {
+  max_burst_size_ =
+      max_burst_size > DataSize::Zero() ? max_burst_size : kMaxBurstSize;
+}
+
 void PacingController::SetAllowProbeWithoutMediaPacket(bool allow) {
   prober_.SetAllowProbeWithoutMediaPacket(allow);
   if (allow && prober_.is_probing()) {
@@ -373,10 +379,10 @@ Timestamp PacingController::NextSendTime() const {
     // debt is allowed to grow up to one packet more than what can be sent
     // during 'send_burst_period_'.
     TimeDelta drain_time = media_debt_ / adjusted_media_rate_;
-    // Ensure that a burst of sent packet is not larger than kMaxBurstSize in
+    // Ensure that a burst of sent packet is not larger than max_burst_size_ in
     // order to not risk overfilling socket buffers at high bitrate.
     TimeDelta send_burst_interval =
-        std::min(send_burst_interval_, kMaxBurstSize / adjusted_media_rate_);
+        std::min(send_burst_interval_, max_burst_size_ / adjusted_media_rate_);
     next_send_time =
         last_process_time_ +
         ((send_burst_interval > drain_time) ? TimeDelta::Zero() : drain_time);

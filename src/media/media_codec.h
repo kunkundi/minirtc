@@ -48,7 +48,8 @@ using EncodedAudioCallback =
     std::function<int(char* encoded_audio_buffer, size_t size,
                       uint32_t samples_per_channel)>;
 
-using VideoCodecType = MiniRtcVideoCodec;
+// An actual media format after negotiation. Peer preferences live in MiniRtcVideoCodec.
+enum class VideoCodecType : uint8_t { H264, AV1, H265 };
 
 inline const char* VideoCodecMime(VideoCodecType type) {
   switch (type) {
@@ -174,6 +175,12 @@ class MediaCodec {
   // FPS. Unsupported encoders retain their configured rate.
   virtual int SetTargetFrameRate(int frame_rate) { return -1; }
 
+  // Prepare a ceiling-only update on the encode queue. An empty callback
+  // requires a replacement encoder. Apply only after all streams are ready.
+  virtual std::function<void()> PrepareFrameRateLimitUpdate(int frame_rate) {
+    return {};
+  }
+
   // Advisory rate of frames actually admitted to Encode(), independent of the
   // configured capture ceiling. Implementations must not rebuild their codec
   // for routine measurement updates. Unsupported encoders keep their settings.
@@ -229,6 +236,9 @@ class MediaCodec {
   virtual std::string GetEncoderName() const { return ""; }
 
   virtual std::string GetDecoderName() const { return ""; }
+
+  // May be queried by the statistics thread while encoding.
+  virtual bool HasPersistentHevcTimeout() const { return false; }
 };
 }  // namespace minirtc
 

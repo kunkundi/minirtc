@@ -279,6 +279,11 @@ void RtpVideoReceiver::SetFecEnabled(bool enabled) {
 }
 
 void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
+  // Count each received RTP packet before RTX restoration or FEC reconstruction.
+  if (io_statistics_) {
+    io_statistics_->UpdateVideoInboundBytes(static_cast<uint32_t>(packet.Size()));
+    io_statistics_->IncrementVideoInboundRtpPacketCount();
+  }
   const bool repair = packet.PayloadType() == rtp::PAYLOAD_TYPE::RS_FEC;
   const bool obsolete_repair = repair && IsFrameTimestampObsolete(packet.Timestamp());
   FecSymbols recovered;
@@ -305,8 +310,6 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
       received.SetAbsoluteSendTimeExtensionId(abs_send_time_ext_id_);
       receive_side_congestion_controller_.OnReceivedPacket(received,
                                                            MediaType::VIDEO);
-      if (repair && io_statistics_)
-        io_statistics_->UpdateVideoInboundBytes(static_cast<uint32_t>(packet.Size()));
     }
   }
   for (const auto& bytes : recovered) {
@@ -387,13 +390,6 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     // sequence tracker or create an unrepairable media NACK gap.
     receive_side_congestion_controller_.OnReceivedPacket(
         rtp_packet_received, MediaType::VIDEO);
-    last_recv_bytes_ = static_cast<uint32_t>(rtp_packet.PayloadSize());
-    total_rtp_payload_recv_ += last_recv_bytes_;
-    ++total_rtp_packets_recv_;
-    if (io_statistics_) {
-      io_statistics_->UpdateVideoInboundBytes(last_recv_bytes_);
-      io_statistics_->IncrementVideoInboundRtpPacketCount();
-    }
     return;
   }
 
@@ -441,17 +437,8 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     has_received_media_packet_.store(true);
   }
 
-  last_recv_bytes_ = static_cast<uint32_t>(rtp_packet.PayloadSize());
-  total_rtp_payload_recv_ += static_cast<uint32_t>(rtp_packet.PayloadSize());
-  total_rtp_packets_recv_++;
-
-  if (io_statistics_) {
-    io_statistics_->UpdateVideoInboundBytes(last_recv_bytes_);
-    io_statistics_->IncrementVideoInboundRtpPacketCount();
-    if (!is_recovered) {
-      io_statistics_->UpdateVideoPacketLossCount(
-          media_packet->SequenceNumber());
-    }
+  if (io_statistics_ && !is_recovered) {
+    io_statistics_->UpdateVideoPacketLossCount(media_packet->SequenceNumber());
   }
 
   const bool is_media_padding =

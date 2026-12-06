@@ -11,6 +11,10 @@
 
 #include "media_codec.h"
 
+#ifdef _WIN32
+struct ID3D11Device;
+#endif
+
 namespace minirtc {
 
 class VideoEncoderFactory {
@@ -36,6 +40,10 @@ class VideoEncoderFactory {
   static std::unique_ptr<MediaCodec> CreateWindowsFallbackEncoder(
       std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config,
       VideoCodecType codec_type);
+  // Returns the capture-adapter encoder and whether it selected AMF.
+  static std::pair<std::shared_ptr<MediaCodec>, bool> CreateWindowsCaptureAdapterEncoder(
+      const std::shared_ptr<SystemClock>& clock, const MediaCodecConfig& config,
+      VideoCodecType codec_type, ID3D11Device* device, bool try_amf);
 #endif
 
   static bool CheckIsHardwareAccelerationSupported(VideoCodecType codec_type);

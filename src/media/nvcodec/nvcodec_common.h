@@ -19,7 +19,7 @@
 #include "NvEncoderCuda.h"
 #include "log.h"
 #include "nvcodec_api.h"
-#include "minirtc.h"
+#include "media_codec.h"
 
 namespace minirtc {
 
@@ -49,9 +49,9 @@ void ParseCommandLine(int argc, char *argv[], char *szInputFileName,
 
 bool CheckIsCudaEncodeSupported();
 
-bool CheckIsCudaEncodeSupported(MiniRtcVideoCodec codec);
-GUID NvEncoderGuid(MiniRtcVideoCodec codec);
-cudaVideoCodec CudaDecoderCodec(MiniRtcVideoCodec codec);
+bool CheckIsCudaEncodeSupported(VideoCodecType codec);
+GUID NvEncoderGuid(VideoCodecType codec);
+cudaVideoCodec CudaDecoderCodec(VideoCodecType codec);
 
 bool CheckIsCudaDecodeSupported(cudaVideoCodec codec = cudaVideoCodec_H264);
 

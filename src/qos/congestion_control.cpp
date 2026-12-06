@@ -6,6 +6,7 @@
 
 #include "bitrate_limits.h"
 #include "log.h"
+#include "pacing_controller.h"
 
 namespace minirtc {
 namespace {
@@ -74,10 +75,19 @@ CongestionControl::~CongestionControl() {}
 
 NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
                                                      Timestamp at_time,
-                                                     bool route_changed) {
+                                                     bool route_changed,
+                                                     bool host_direct_path) {
   NetworkControlUpdate update;
-  if (relay_path_ == relay_path && !route_changed) return update;
+  const bool normalized_host_direct = host_direct_path && !relay_path;
+  if (relay_path_ == relay_path &&
+      host_direct_path_ == normalized_host_direct && !route_changed) {
+    return update;
+  }
   relay_path_ = relay_path;
+  host_direct_path_ = normalized_host_direct;
+  last_lan_feedback_time_ = Timestamp::MinusInfinity();
+  last_lan_wire_rtt_ = TimeDelta::PlusInfinity();
+  lan_low_latency_policy_.Reset();
   probe_controller_->SetRelayPath(relay_path);
   const DataRate start =
       DataRate::BitsPerSec(relay_path ? starting_bitrates_.relay_bps
@@ -132,8 +142,10 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   MaybeTriggerOnNetworkChanged(&update, at_time);
   // Also publish when the new route happens to start at the previous target.
   update.pacer_config = GetPacingRates(at_time);
-  LOG_INFO("Congestion-control route reset: path={} starting_bitrate_bps={}",
-           relay_path ? "relay" : "direct", start.bps());
+  LOG_INFO(
+      "Congestion-control route reset: path={} host_direct={} "
+      "starting_bitrate_bps={}",
+      relay_path ? "relay" : "direct", host_direct_path_, start.bps());
   return update;
 }
 
@@ -178,12 +190,13 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
     const auto pacing = GetPacingRates(msg.at_time);
     LOG_DEBUG("BWE state: target_bps={} ack_bps={} in_alr={} limited_cause={} "
               "settled_lost={} settled_packets={} pacing_bps={} padding_bps={} "
-              "feedback={}",
+              "feedback={} lan_direct={}",
               last_loss_based_target_rate_.bps(), ack ? ack->bps() : 0,
               start_time_ms.has_value(),
               last_probe_limited_cause_ ? static_cast<int>(*last_probe_limited_cause_) : -1,
               loss.lost, loss.packets, pacing.data_rate().bps(),
-              pacing.pad_rate().bps(), first_feedback_received_);
+              pacing.pad_rate().bps(), first_feedback_received_,
+              lan_low_latency_policy_.active());
     probe_controller_->LogState(msg.at_time);
   }
 
@@ -308,6 +321,7 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
 
   TimeDelta max_feedback_rtt = TimeDelta::MinusInfinity();
   TimeDelta min_propagation_rtt = TimeDelta::PlusInfinity();
+  TimeDelta min_wire_rtt = TimeDelta::PlusInfinity();
   Timestamp max_recv_time = Timestamp::MinusInfinity();
 
   std::vector<PacketResult> feedbacks = report.ReceivedWithSendInfo();
@@ -321,7 +335,12 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     TimeDelta propagation_rtt = feedback_rtt - min_pending_time;
     max_feedback_rtt = std::max(max_feedback_rtt, feedback_rtt);
     min_propagation_rtt = std::min(min_propagation_rtt, propagation_rtt);
+    min_wire_rtt = std::min(
+        min_wire_rtt, LanLowLatencyPolicy::ComputeWireRtt(
+                          feedback_rtt, feedback.arrival_time_offset));
   }
+  last_lan_wire_rtt_ = min_wire_rtt;
+  last_lan_feedback_time_ = report.feedback_time;
 
   if (max_feedback_rtt.IsFinite()) {
     feedback_max_rtts_.push_back(max_feedback_rtt.ms());
@@ -516,6 +535,39 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
       delay_based_bwe_->last_state());
   const bool cause_changed = last_probe_limited_cause_ != limited_cause;
 
+  const bool fresh_lan_feedback =
+      last_lan_feedback_time_.IsFinite() && at_time >= last_lan_feedback_time_ &&
+      at_time - last_lan_feedback_time_ <= LanLowLatencyPolicy::kMaxFeedbackAge;
+  const TimeDelta lan_wire_rtt =
+      fresh_lan_feedback ? last_lan_wire_rtt_ : TimeDelta::PlusInfinity();
+  LanLowLatencyPolicy::Input lan_input;
+  lan_input.at_time = at_time;
+  lan_input.relay_path = relay_path_;
+  lan_input.host_direct_path = host_direct_path_;
+  lan_input.first_feedback_received = first_feedback_received_;
+  lan_input.round_trip_time = lan_wire_rtt;
+  lan_input.rtt_above_limit = bandwidth_estimation_->IsRttAboveLimit();
+  lan_input.overusing =
+      delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
+  lan_input.loss_decreasing = loss_based_state == LossBasedState::kDecreasing;
+  lan_input.fraction_loss = fraction_loss;
+  lan_input.recent_settled_lost = loss_tracker_.recent().lost;
+  lan_input.encoding_rate_ratio = encoding_rate_ratio_;
+  const char* lan_transition_reason = nullptr;
+  const bool lan_direct_changed =
+      lan_low_latency_policy_.Evaluate(lan_input, &lan_transition_reason);
+  if (lan_direct_changed) {
+    LOG_INFO(
+        "LAN low-latency pacing {}: reason={} wire_rtt_ms={} bwe_rtt_ms={} "
+        "target_bps={} fraction_loss={} settled_lost={}",
+        lan_low_latency_policy_.active() ? "enabled" : "disabled",
+        lan_transition_reason ? lan_transition_reason : "unknown",
+        lan_wire_rtt.IsFinite() ? lan_wire_rtt.ms() : -1,
+        round_trip_time.IsFinite() ? round_trip_time.ms() : -1,
+        loss_based_target_rate.bps(), static_cast<int>(fraction_loss),
+        lan_input.recent_settled_lost);
+  }
+
   if ((loss_based_target_rate != last_loss_based_target_rate_) ||
       cause_changed || in_alr != last_reported_in_alr_ ||
       (loss_based_state != last_loss_base_state_) ||
@@ -559,6 +611,8 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
     update->probe_cluster_configs.insert(update->probe_cluster_configs.end(),
                                          probes.begin(), probes.end());
     update->pacer_config = GetPacingRates(at_time);
+  } else if (lan_direct_changed) {
+    update->pacer_config = GetPacingRates(at_time);
   }
 }
 
@@ -572,8 +626,9 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   // Keep the WebRTC default multiplier for the whole session. The delay-based
   // estimator still reacts to the larger bursts, and the admission guard above
   // still bounds the queue when the path is genuinely saturated.
-  const DataRate pacing_rate =
-      last_loss_based_target_rate_ * kDefaultPaceMultiplier;
+  const bool lan_direct_active = lan_low_latency_policy_.active();
+  const DataRate pacing_rate = LanLowLatencyPolicy::ComputePacingRate(
+      last_loss_based_target_rate_, kDefaultPaceMultiplier, lan_direct_active);
   const DataRate padding_rate =
       last_loss_base_state_ == LossBasedState::kIncreaseUsingPadding
           ? last_pushback_target_rate_
@@ -583,6 +638,11 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   msg.time_window = TimeDelta::Seconds(1);
   msg.data_window = pacing_rate * msg.time_window;
   msg.pad_window = padding_rate * msg.time_window;
+  msg.max_burst_size = lan_direct_active ? LanLowLatencyPolicy::kMaxBurstSize
+                                         : PacingController::kMaxBurstSize;
+  msg.max_hold_back_window =
+      lan_direct_active ? LanLowLatencyPolicy::kMaxHoldBackWindow
+                        : LanLowLatencyPolicy::kDefaultMaxHoldBackWindow;
   return msg;
 }
 }  // namespace minirtc

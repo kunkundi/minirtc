@@ -21,6 +21,10 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
       info_(info),
       media_stream_ids_(media_stream_ids),
       callbacks_(callbacks) {
+  if (info_.video_codec == MiniRtcVideoCodec::H264Only) {
+    video_payload_types_ = {rtp::H264};
+    return;
+  }
   const bool sends_video = !media_stream_ids_.video.empty();
   const bool receives_video = callbacks_.on_receive_video_frame != nullptr;
   // The encoded-frame callback promises H.264 Annex B to its consumer.

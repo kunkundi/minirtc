@@ -34,7 +34,8 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
                            uint64_t epoch, const PunchConfig& config,
                            const Keys& keys, Id generation,
                            PunchMappingSnapshot snapshot, int64_t deadline,
-                           uint64_t log_id, bool retry_enabled)
+                           uint64_t log_id, bool retry_enabled,
+                           bool allow_stable_pair)
     : agent_(a),
       stream_(stream),
       offer_(offer),
@@ -66,8 +67,9 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
     remote_snapshot_deadline_ =
         now + local_config_.mapping_sample_max_age_ms - age;
   };
-  hooks.plan = [this](const Json& local, const Json& remote) {
-    return offer_ ? MakePunchPlan(local, remote) : MakePunchPlan(remote, local);
+  hooks.plan = [this, allow_stable_pair](const Json& local, const Json& remote) {
+    return MakePunchPlan(offer_ ? local : remote, offer_ ? remote : local,
+                         allow_stable_pair);
   };
   hooks.prepare = [this](const Json& p) { return Prepare(p); };
   hooks.poll_prepare = [this]() { return PrepareBatch(); };
@@ -145,6 +147,8 @@ bool PunchRuntime::Prepare(const Json& p) {
   if (!BaseAlive(true)) return reject("base-unavailable");
   if (!observation_valid) return reject("local-mapping-unusable");
   if (now >= remote_snapshot_deadline_) return reject("peer-mapping-expired");
+  // Both peers independently computed this plan from their authenticated HELLOs.
+  stable_pair_ = p.value("max_attempts", 0u) == 1;
   pool_ = (p["anchor"] == "offer") != offer_;
   anchor_ = Address(p["anchor_endpoint"]["ip"], p["anchor_endpoint"]["port"]);
   peer_ip_ = pool_ ? Ip(anchor_) : p["peer_ip"].get<std::string>();
@@ -199,9 +203,10 @@ bool PunchRuntime::Prepare(const Json& p) {
   prepare_socket_count_ = pool_ ? agreed_.sockets() : 1;
   LOG_DEBUG(
       "ICE punch session={:016x} event=prepare role={} anchor={}:{} "
-      "socket_target={} sampled_ports={}",
+      "socket_target={} sampled_ports={} stable_pair={}",
       log_id_, pool_ ? "pool" : "anchor", Ip(anchor_),
-      nice_address_get_port(&anchor_), prepare_socket_count_, ports_.size());
+      nice_address_get_port(&anchor_), prepare_socket_count_, ports_.size(),
+      stable_pair_);
   return true;
 }
 PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
@@ -278,8 +283,8 @@ void PunchRuntime::Start(const Id& round, int64_t now) {
     return;
   }
   attempt_ = 1;
-  budget_ = std::make_unique<PunchProbeBudget>(agreed_, now, retry_enabled_,
-                                               kAckReserve);
+  budget_ = std::make_unique<PunchProbeBudget>(
+      agreed_, now, retry_enabled_ && !stable_pair_, kAckReserve);
   schedule_ = std::make_unique<PunchRoundRobin>(
       pool_ ? endpoints_.size() : ports_.size(),
       pool_ ? agreed_.pool_probe_rounds : 1, now);
@@ -333,7 +338,8 @@ bool PunchRuntime::StartRetry(int64_t now) {
       pool_ ? agreed_.pool_probe_rounds : 1, now);
   return true;
 }
-void PunchRuntime::Stop(const std::string& reason, bool notify) {
+void PunchRuntime::Stop(const std::string& reason, bool notify,
+                        bool prune_checks) {
   if (stopped_) return;
   stopped_ = true;
   if (negotiation_) negotiation_->Stop(reason, notify);
@@ -345,7 +351,7 @@ void PunchRuntime::Stop(const std::string& reason, bool notify) {
       log_id_, reason, attempt_, endpoints_.size(), control_tx_,
       control_tx_errors_, control_rx_, direct_rx_, probes_tx_, probes_rx_,
       acks_tx_, acks_matched_, send_errors_, promoted_, promotion_failures_);
-  nice_agent_punch_stop(agent_, stream_, 1, epoch_, TRUE);
+  nice_agent_punch_stop(agent_, stream_, 1, epoch_, prune_checks);
   if (lease_) lease_->Reset();
   acks_.clear();
   ack_cache_.clear();
@@ -377,6 +383,12 @@ bool PunchRuntime::Tick(int64_t now) {
   if (stopped_) return false;
   if (!budget_) return true;
   if (now >= deadlines_.finish) {
+    if (stable_pair_) {
+      // End discovery on both peers without cancelling an in-flight nomination.
+      // libnice releases unselected promoted sockets at the ICE upgrade deadline.
+      Stop("round-complete", /*notify=*/false, /*prune_checks=*/false);
+      return false;
+    }
     if (!StartRetry(now)) {
       Stop("timeout");
       return false;

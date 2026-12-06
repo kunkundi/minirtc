@@ -55,10 +55,6 @@ void AudioChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
 void AudioChannelReceive::Destroy() {}
 
 int AudioChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
-  if (ice_io_statistics_) {
-    ice_io_statistics_->UpdateAudioInboundBytes((uint32_t)size);
-  }
-
   if (rtp_audio_receiver_) {
     if (size < kFixedHeaderSize) {
       LOG_ERROR("Received RTP packet is too small, size={}", size);
