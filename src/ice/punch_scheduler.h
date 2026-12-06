@@ -47,7 +47,8 @@ std::optional<punch::Json> PunchHello(const PunchMappingSnapshot&,
 // Inputs are already schema/authentication checked. Agreement is deterministic
 // from both HELLOs; each endpoint still enforces its own actual deadline.
 std::optional<punch::Json> MakePunchPlan(const punch::Json& offer,
-                                         const punch::Json& answer);
+                                         const punch::Json& answer,
+                                         bool allow_stable_pair = false);
 using PunchRandom = std::function<bool(uint32_t&)>;
 // Uniform sampling without replacement from unexcluded ports in 1024..65535;
 // return the randomly chosen subset in ascending order for probe scheduling.
