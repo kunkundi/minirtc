@@ -223,10 +223,10 @@ MiniRtcParams MakeParams(const char* login_identity,
 | CUDA 编译或链接失败 | 检查平台 / 架构、SDK 路径、驱动、依赖与最终应用的链接设置 |
 | UPnP / libnice 符号或扩展缺失 | 检查是否使用当前包配方与补丁，避免混用旧缓存或另一套 GLib / GUPnP |
 
-当前 [xmake.lua](../xmake.lua) 构建静态库及对象目标，没有为 `tests/` 注册可直接运行的测试目标。尤其 [旧 PeerConnection 示例](../tests/peerconnection/host.cpp) 仍使用已移除的接口，不应作为当前 API 教程或直接宣称能够运行。
+用 `xmake build turn_policy_test` 构建并执行 `xmake run turn_policy_test` 验证 TURN 模式，并按 [ICE 测试说明](../tests/ice/README.md) 运行 Coturn 联调。[旧 PeerConnection 示例](../tests/peerconnection/host.cpp) 使用已移除的接口。
 
 验证集成时，至少构建目标平台并完成两端登录、直连 / 强制 TURN、媒体收发、数据收发与退出重连。公开头文件的编译检查不能替代这些网络和媒体测试。实际应用可参考 CrossDesk 的 [桌面集成](https://github.com/kunkundi/crossdesk/blob/HEAD/apps/desktop/src/gui/runtime/gui_runtime.cpp) 和 [iOS 桥接](https://github.com/kunkundi/crossdesk/blob/HEAD/apps/ios/CrossDeskMobile/Bridge/CrossDeskRTCBridge.h)。
 
-### Selected relay protocol
+### 当前中继协议
 
-`MiniRtcNetTrafficStats::relay_protocol` reports the selected local client-to-TURN transport (`UDP`, `TCP`, or `TLS`). It is empty before selection, on a direct path, or when only the remote peer relays. Do not infer it from `NiceCandidate::transport`, the configured list, or the outer VPN transport. Rebuild all consumers when updating this statistics struct.
+原生传输的网络统计通过 `MiniRtcNetTrafficStats::relay_protocol` 报告本机到 TURN 服务器实际使用的协议（`UDP`、`TCP` 或 `TLS`）。选定候选对之前、直连时或仅对端使用中继时，该字段为空。更新 SDK 后需重新编译使用此统计结构的程序。

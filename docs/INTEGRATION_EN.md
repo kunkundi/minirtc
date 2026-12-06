@@ -222,10 +222,10 @@ With `use_cfg_file=true`, server and media settings are read from the INI file a
 | CUDA build or link failure | Verify platform / architecture, SDK path, driver, dependencies, and final application link settings |
 | Missing UPnP / libnice symbols or extensions | Use the current recipes and patches; avoid mixing old caches or a different GLib / GUPnP stack |
 
-The current [xmake.lua](../xmake.lua) defines static-library and object targets, with no directly runnable targets registered for `tests/`. In particular, the [old PeerConnection sample](../tests/peerconnection/host.cpp) uses removed APIs and should not be treated as a current integration tutorial or a runnable example.
+Build with `xmake build turn_policy_test`, then run `xmake run turn_policy_test` to check TURN policy and follow the [ICE test instructions](../tests/ice/README.md) for the Coturn integration tests. The [legacy PeerConnection sample](../tests/peerconnection/host.cpp) uses removed APIs.
 
 Validate on the target platform with two-peer login, direct / forced TURN sessions, media and data transfer, and teardown/reconnection. Compiling against the public header does not replace network and media tests. See CrossDesk's [desktop integration](https://github.com/kunkundi/crossdesk/blob/HEAD/apps/desktop/src/gui/runtime/gui_runtime.cpp) and [iOS bridge](https://github.com/kunkundi/crossdesk/blob/HEAD/apps/ios/CrossDeskMobile/Bridge/CrossDeskRTCBridge.h) for application code.
 
 ### Selected relay protocol
 
-`MiniRtcNetTrafficStats::relay_protocol` reports the selected local client-to-TURN transport (`UDP`, `TCP`, or `TLS`). It is empty before selection, on a direct path, or when only the remote peer relays. Do not infer it from `NiceCandidate::transport`, the configured list, or the outer VPN transport. Rebuild all consumers when updating this statistics struct.
+`MiniRtcNetTrafficStats::relay_protocol` reports the native transport’s selected local client-to-TURN protocol (`UDP`, `TCP`, or `TLS`). It is empty before selection, on a direct path, or when only the remote peer relays. Do not infer it from `NiceCandidate::transport`, the configured list, or the outer VPN transport. Rebuild all consumers when updating this statistics struct.
