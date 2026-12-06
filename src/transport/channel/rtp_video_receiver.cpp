@@ -1207,20 +1207,27 @@ bool RtpVideoReceiver::Process() {
           nack_ ? nack_->FirstMissingTime(it->second.last_sequence_number)
                 : std::nullopt;
       const bool has_blocking_nacks = missing_since.has_value();
-      // Separate packet serialization from loss repair. A gap discovered late
-      // in a large frame still gets an RTT-based repair window. Forward
-      // progress and promotion to the head of the queue never restart it.
-      const int64_t recovery_age_ms =
+      int64_t recovery_age_ms =
           missing_since
               ? now_ms - missing_since->ms()
               : (!it->second.is_complete
                      ? now_ms - it->second.last_progress_time
                      : frame_age_ms);
+      const bool waiting_for_sync =
+          awaiting_keyframe_ || !last_complete_frame_ts_;
+      if (waiting_for_sync && it->second.is_keyframe &&
+          !it->second.is_complete && has_blocking_nacks) {
+        // A paced keyframe can still be arriving at the first gap's deadline.
+        // Give RTX a repair window after forward progress, within the absolute
+        // assembly limit. Duplicates do not advance last_progress_time.
+        recovery_age_ms =
+            std::min(recovery_age_ms, now_ms - it->second.last_progress_time);
+      }
       const bool is_older_than_decoded_frame =
           last_complete_frame_ts_.has_value() &&
           !webrtc::AheadOf(it->first, *last_complete_frame_ts_);
       bool newer_complete_keyframe_available = false;
-      if ((awaiting_keyframe_ || it->second.recovery_escalated) &&
+      if ((waiting_for_sync || it->second.recovery_escalated) &&
           !(it->second.is_complete && it->second.is_keyframe)) {
         for (auto keyframe_it = std::next(it);
              keyframe_it != pending_frames_.end(); ++keyframe_it) {
@@ -1254,7 +1261,7 @@ bool RtpVideoReceiver::Process() {
         MarkFrameDiscardedLocked(dropped_timestamp);
         pending_frames_.erase(it);
       } else if (it->second.is_complete &&
-                 (!has_blocking_nacks || (awaiting_keyframe_ && it->second.is_keyframe)) &&
+                 (!has_blocking_nacks || it->second.is_keyframe) &&
                  (it->second.is_keyframe || frame_age_ms <= kMaxFrameAssemblyMs)) {
         if (frame_admission_ && !frame_admission_(it->second.is_keyframe)) {
           recovery_admission_stalls_.fetch_add(1, std::memory_order_relaxed);
@@ -1269,7 +1276,9 @@ bool RtpVideoReceiver::Process() {
           if (now_ms - *since < video_recovery::kDecodeOutputTimeoutMs) break;
           recovery_timed_out = true;
         } else {
-          if (awaiting_keyframe_ && nack_ && it->second.last_sequence_number) {
+          // All packets of this keyframe have been assembled. Earlier losses
+          // cannot invalidate it or the deltas that reference it.
+          if (it->second.is_keyframe && nack_ && it->second.last_sequence_number) {
             nack_->ClearUpTo(*it->second.last_sequence_number);
           }
           awaiting_keyframe_ = false;
