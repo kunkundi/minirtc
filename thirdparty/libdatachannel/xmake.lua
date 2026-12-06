@@ -16,6 +16,7 @@ package("libdatachannel")
     add_configs("gnutls", {description = "Use GnuTLS instead of OpenSSL", default = false, type = "boolean", readonly = true})
     add_configs("mbedtls", {description = "Use Mbed TLS instead of OpenSSL", default = false, type = "boolean"})
     add_configs("nice", {description = "Use libnice instead of libjuice", default = true, type = "boolean"})
+    add_configs("nice_force_relay_revision", {description = "Relay-only ICE behavior revision", default = "2", type = "string", readonly = true})
     add_configs("multi_stun", {description = "Use MiniRTC multi-endpoint STUN extension", default = true, type = "boolean", readonly = true})
     add_configs("websocket", {description = "Enable WebSocket support", default = false, type = "boolean"})
     add_configs("media", {description = "Enable media transport support", default = true, type = "boolean"})
@@ -104,7 +105,8 @@ package("libdatachannel")
     for (auto &server : servers) {
         if (multiStun) break;]], {plain = true})
             io.replace("src/impl/icetransport.cpp", '"upnp", FALSE, nullptr',
-                '"upnp", config.iceTransportPolicy == TransportPolicy::Relay ? FALSE : TRUE, nullptr',
+                [["force-relay", config.iceTransportPolicy == TransportPolicy::Relay ? TRUE : FALSE,
+                 "upnp", config.iceTransportPolicy == TransportPolicy::Relay ? FALSE : TRUE, nullptr]],
                 {plain = true})
             io.replace("src/impl/icetransport.cpp", '"upnp-timeout", 200, nullptr',
                 '"upnp-timeout", 3000u, nullptr', {plain = true})

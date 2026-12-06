@@ -91,27 +91,6 @@ bool AddTurnRelay(NiceAgent* agent, guint stream_id, const std::string& address,
   return false;
 }
 
-const char* TurnModeName(MiniRtcTurnMode mode) {
-  switch (mode) {
-    case MiniRtcTurnMode::MiniRtcTurnDisabled:
-      return "disabled";
-    case MiniRtcTurnMode::MiniRtcTurnAutoUdpTcp:
-      return "auto_udp_tcp";
-    case MiniRtcTurnMode::MiniRtcTurnForceUdp:
-      return "force_udp";
-    case MiniRtcTurnMode::MiniRtcTurnForceTcp:
-      return "force_tcp";
-    default:
-      return "invalid";
-  }
-}
-
-bool IsTurnEnabled(MiniRtcTurnMode mode) { return mode != MiniRtcTurnMode::MiniRtcTurnDisabled; }
-
-bool IsTurnForced(MiniRtcTurnMode mode) {
-  return mode == MiniRtcTurnMode::MiniRtcTurnForceUdp || mode == MiniRtcTurnMode::MiniRtcTurnForceTcp;
-}
-
 }  // namespace
 
 auto log_openssl_errors = []() {
@@ -311,7 +290,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
         "Nice agent init with [trickle ice|{}], [reliable mode|{}], "
         "[nomination|regular], [renomination|true], "
         "[consent freshness|true], [turn mode|{}]",
-        use_trickle_ice_, use_reliable_ice_, TurnModeName(turn_mode_));
+        use_trickle_ice_, use_reliable_ice_, MiniRtcTurnModeName(turn_mode_));
 
     if (agent == nullptr) {
       LOG_ERROR("Failed to create agent_");
@@ -371,7 +350,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       if (!server.turn) stun_endpoints.push_back({server.host, server.port});
     }
     if (!direct_policy_.enabled() && !stun_endpoints.empty() &&
-        !IsTurnForced(turn_mode_)) {
+        !MiniRtcIsRelayOnly(turn_mode_)) {
       if (g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
                                        "stun-servers")) {
         std::string endpoints;
@@ -401,7 +380,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
 #else
     // Enable port mapping unless the caller explicitly requires relay-only ICE.
     const bool enable_upnp =
-        !direct_policy_.enabled() && !IsTurnForced(turn_mode_);
+        !direct_policy_.enabled() && !MiniRtcIsRelayOnly(turn_mode_);
     g_object_set(agent, "upnp", enable_upnp,
                  "upnp-timeout", 3000u, nullptr);
     LOG_DEBUG("ICE UPnP mapping [{}], discovery timeout 3000 ms",
@@ -450,7 +429,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       nice_agent_set_stream_name(agent, stream_id_, "video");
     }
 
-    if (IsTurnEnabled(turn_mode_)) {
+    if (turn_mode_ != MiniRtcTurnDisabled) {
       bool relay_registered = false;
       for (const auto& server :
            ResolveTurnServerEndpoints(ice_config_, turn_mode_)) {
@@ -463,7 +442,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
 
       if (!relay_registered || !ice_config_.Fresh()) {
         LOG_WARN("No TURN endpoint could be registered from signaling configuration");
-        if (IsTurnForced(turn_mode_) || !ice_config_.Fresh()) {
+        if (MiniRtcIsRelayOnly(turn_mode_) || !ice_config_.Fresh()) {
           init_failed_.store(true);
           g_object_unref(agent);
           agent_.store(nullptr);
@@ -479,7 +458,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       }
     }
 
-    if (IsTurnForced(turn_mode_)) {
+    if (MiniRtcIsRelayOnly(turn_mode_)) {
       g_object_set(agent, "force-relay", true, NULL);
     }
 
@@ -679,7 +658,7 @@ std::string IceAgent::GenerateLocalSdp() {
     local_sdp_ += data_stream_sdp_;
   }
 
-  if (!use_reliable_ice_ && !IsTurnForced(turn_mode_) &&
+  if (!use_reliable_ice_ && !MiniRtcIsRelayOnly(turn_mode_) &&
       g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
                                    "relay-upgrade-timeout") != nullptr) {
     local_sdp_ += std::string(kRelayUpgradeAttribute) + "\r\n";
@@ -785,7 +764,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
                                    "relay-upgrade-timeout") != nullptr;
   const bool upgrade = !direct_policy_.enabled() && has_upgrade_extension &&
                        !use_reliable_ice_ && SupportsRelayUpgrade(remote_sdp) &&
-                       !IsTurnForced(turn_mode_);
+                       !MiniRtcIsRelayOnly(turn_mode_);
   p2p_enhancement_enabled_.store(
       upgrade && SupportsP2pEnhancement(remote_sdp) &&
       g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
@@ -817,7 +796,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
       "upgrade_window_ms={} peer_upgrade={} forced_relay={} reliable={} "
       "local_support={} peer_support={} enabled={} retry={} stable_pair={}",
       log_id, punch_offer_peer_ ? "offer" : "answer", upgrade ? 30000 : 0,
-      SupportsRelayUpgrade(remote_sdp), IsTurnForced(turn_mode_),
+      SupportsRelayUpgrade(remote_sdp), MiniRtcIsRelayOnly(turn_mode_),
       use_reliable_ice_, local_punch, peer_punch,
       punch_remote_supported_.load(), punch_retry_supported_.load(),
       punch_stable_pair_supported_.load());

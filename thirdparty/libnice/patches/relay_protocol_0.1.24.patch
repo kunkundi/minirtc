@@ -1,0 +1,40 @@
+--- a/agent/candidate.h
++++ b/agent/candidate.h
+@@ -269,6 +269,18 @@
+ nice_candidate_relay_address (const NiceCandidate *candidate, NiceAddress *addr);
+ 
+ /**
++ * nice_candidate_relay_type:
++ * @candidate: A local candidate
++ * @type: (out): The transport to its TURN server
++ *
++ * Returns: TRUE for a local TURN allocation, FALSE for direct or remote
++ * candidates. The ICE candidate's peer-side transport is a separate value.
++ */
++gboolean
++nice_candidate_relay_type (const NiceCandidate *candidate, NiceRelayType *type);
++
++
++/**
+  * nice_candidate_stun_server_address:
+  * @candidate: A server-reflexive candidate
+  * @addr: The #NiceAddress to fill
+--- a/agent/candidate.c
++++ b/agent/candidate.c
+@@ -497,3 +497,16 @@
+     return FALSE;
+   }
+ }
++
++NICEAPI_EXPORT gboolean
++nice_candidate_relay_type (const NiceCandidate *candidate, NiceRelayType *type)
++{
++    const NiceCandidateImpl *impl = (const NiceCandidateImpl *) candidate;
++    g_return_val_if_fail (candidate != NULL, FALSE);
++    g_return_val_if_fail (type != NULL, FALSE);
++    if (candidate->type != NICE_CANDIDATE_TYPE_RELAYED || impl->turn == NULL) {
++        return FALSE;
++    }
++    *type = impl->turn->type;
++    return TRUE;
++}
