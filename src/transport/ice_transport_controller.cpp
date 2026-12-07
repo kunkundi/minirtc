@@ -2506,7 +2506,7 @@ int IceTransportController::OnVideoEncoded(
     const auto it = stream_senders_.find(channel_name);
     if (it != stream_senders_.end() && it->second == context &&
         context->video_settings_generation == settings_generation &&
-        encoded_capture_us >= context->last_encoded_capture_us) {
+        encoded_capture_us > context->last_encoded_capture_us) {
       context->last_encoded_capture_us = encoded_capture_us;
       context->last_encoded_width =
           static_cast<int>(encoded_frame.EncodedWidth());
