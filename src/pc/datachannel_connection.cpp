@@ -28,8 +28,9 @@ DataChannelConnection::DataChannelConnection(
       info_(info),
       media_stream_ids_(media_stream_ids),
       callbacks_(callbacks) {
-  InitLogger(SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG ? ::rtc::LogLevel::Debug
-                                                    : ::rtc::LogLevel::Info,
+  InitLogger(get_logger()->should_log(spdlog::level::debug)
+                 ? ::rtc::LogLevel::Debug
+                 : ::rtc::LogLevel::Info,
              [](::rtc::LogLevel level, std::string message) {
                switch (level) {
                  case ::rtc::LogLevel::Verbose:
