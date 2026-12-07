@@ -12,14 +12,15 @@
 #include "h265_decoder_config.h"
 #include <multimedia/player_framework/native_avcodec_videodecoder.h>
 #include <atomic>
+#include <condition_variable>
 #include <map>
 
 namespace minirtc {
 // API 20 synchronous codec queues are drained on a dedicated output thread.
-// The public frame contract remains packed NV12, shared with GLES and previews.
+struct HarmonyDecoderSurface;
 class HarmonyVideoDecoder final : public MediaCodec {
  public:
-  HarmonyVideoDecoder(std::shared_ptr<SystemClock> clock, VideoCodecType type);
+  HarmonyVideoDecoder(std::shared_ptr<SystemClock> clock, VideoCodecType type, bool surface_output);
   ~HarmonyVideoDecoder() override;
   int Init() override;
   void RecoverAtKeyFrame() override;
@@ -34,14 +35,17 @@ class HarmonyVideoDecoder final : public MediaCodec {
   int Fallback(const char* reason);
   int DecodeSoftware(std::unique_ptr<ReceivedFrame> frame, std::function<void(const DecodedFrame*)> callback);
   void Drain();
-  bool Output(uint32_t index);
+  bool Output(uint32_t index, bool& transferred, bool& format_changed);
   std::shared_ptr<SystemClock> clock_;
   VideoCodecType type_;
   mutable std::mutex mutex_, pending_mutex_;
+  std::condition_variable pending_ready_;
   H264BitstreamParser parser_;
   H265DecoderConfig hevc_config_;
   std::unique_ptr<MediaCodec> software_;
   OH_AVCodec* codec_ = nullptr;
+  bool use_surface_;
+  std::shared_ptr<HarmonyDecoderSurface> surface_;
   std::atomic<bool> stop_{true}, failed_{false};
   bool initialized_ = false;
   int configured_width_ = 0, configured_height_ = 0;

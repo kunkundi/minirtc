@@ -516,13 +516,9 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
   if (!GetNv12FrameSize(width, height, &frame_size)) return;
   DecodedFrame decoded_frame;
   MiniRtcNativeVideoFrame native_frame{};
-  bool native_output = impl->native_video_output_;
-#if defined(MINIRTC_IOS)
-  native_output = native_output && !PixelColor(pixel_buffer).NeedsConversion();
-#endif
-  if (native_output) {
-    // All Apple consumers can present the IOSurface-backed image directly.
-    // The descriptor remains borrowed and is valid only during this callback.
+  if (impl->native_video_output_) {
+    // The IOSurface carries its range and color attachments to the display
+    // layer. Only consumers requesting untagged NV12 need CPU normalization.
     native_frame = DescribePixelBuffer(pixel_buffer);
     decoded_frame.SetNativeFrame(&native_frame);
     decoded_frame.SetSize(frame_size);

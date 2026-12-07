@@ -66,7 +66,7 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
   if (hardware_acceleration &&
       (codec_type == VideoCodecType::H264 || codec_type == VideoCodecType::H265 ||
        codec_type == VideoCodecType::AV1))
-    return std::make_unique<HarmonyVideoDecoder>(clock, codec_type);
+    return std::make_unique<HarmonyVideoDecoder>(clock, codec_type, native_video_output);
 #endif
 #if defined(__ANDROID__)
   if (hardware_acceleration && (codec_type == VideoCodecType::H264 ||
