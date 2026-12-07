@@ -203,6 +203,13 @@ void SendSideBandwidthEstimation::SetSendBitrate(DataRate bitrate,
   min_bitrate_history_.clear();
 }
 
+void SendSideBandwidthEstimation::OverrideTargetBitrate(DataRate bitrate,
+                                                        Timestamp at_time) {
+  SetSendBitrate(bitrate, at_time);
+  loss_based_bwe_->SetBandwidthEstimate(current_target_);
+  loss_based_state_ = LossBasedState::kDelayBasedEstimate;
+}
+
 void SendSideBandwidthEstimation::SetMinMaxBitrate(DataRate min_bitrate,
                                                    DataRate max_bitrate) {
   min_bitrate_configured_ =

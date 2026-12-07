@@ -87,6 +87,7 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   host_direct_path_ = normalized_host_direct;
   last_lan_feedback_time_ = Timestamp::MinusInfinity();
   last_lan_wire_rtt_ = TimeDelta::PlusInfinity();
+  lan_target_ceiling_ = DataRate::PlusInfinity();
   lan_low_latency_policy_.Reset();
   probe_controller_->SetRelayPath(relay_path);
   const DataRate start =
@@ -136,7 +137,10 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   TargetRateConstraints constraints;
   constraints.at_time = at_time;
   constraints.min_data_rate = min_data_rate_;
-  constraints.max_data_rate = max_data_rate_;
+  constraints.max_data_rate =
+      configured_target_bitrate_ > DataRate::Zero()
+          ? configured_target_bitrate_
+          : DataRate::BitsPerSec(kDefaultMaxNetworkBitrateBps);
   constraints.starting_rate = start;
   update.probe_cluster_configs = ResetConstraints(constraints);
   MaybeTriggerOnNetworkChanged(&update, at_time);
@@ -279,7 +283,38 @@ void CongestionControl::OnVideoSendPaused(bool paused, Timestamp /*at_time*/) {
 }
 
 void CongestionControl::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
+  max_total_allocated_bitrate_ = std::max(bitrate, DataRate::Zero());
   probe_controller_->SetMaxTotalAllocatedBitrate(bitrate);
+}
+
+NetworkControlUpdate CongestionControl::SetVideoTargetBitrate(
+    DataRate target_bitrate, Timestamp at_time) {
+  NetworkControlUpdate update;
+  configured_target_bitrate_ = std::max(target_bitrate, DataRate::Zero());
+  lan_target_ceiling_ = DataRate::PlusInfinity();
+  const DataRate effective_max =
+      configured_target_bitrate_ > DataRate::Zero()
+          ? configured_target_bitrate_
+          : DataRate::BitsPerSec(kDefaultMaxNetworkBitrateBps);
+  if (initial_constraints_) {
+    initial_constraints_->max_data_rate = effective_max;
+    return update;
+  }
+
+  max_data_rate_ = effective_max;
+  ClampConstraints();
+  bandwidth_estimation_->SetMinMaxBitrate(min_data_rate_, max_data_rate_);
+  if (bandwidth_estimation_->target_rate() > max_data_rate_) {
+    bandwidth_estimation_->OverrideTargetBitrate(max_data_rate_, at_time);
+    delay_based_bwe_->SetStartBitrate(max_data_rate_);
+    bandwidth_estimation_->UpdateDelayBasedEstimate(at_time, max_data_rate_);
+  }
+  MaybeTriggerOnNetworkChanged(&update, at_time);
+  auto probes = probe_controller_->SetBitrates(
+      min_data_rate_, DataRate::Zero(), max_data_rate_, at_time);
+  update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
+                                      probes.begin(), probes.end());
+  return update;
 }
 
 void CongestionControl::UpdatePacketLoss(Timestamp at_time) {
@@ -520,7 +555,7 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
     else
       encoding_rate_ratio_ = std::min(1.0, encoding_rate_ratio_ * 1.05);
   }
-  const DataRate pushback_target_rate = std::min(
+  DataRate pushback_target_rate = std::min(
       loss_based_target_rate,
       std::max(min_data_rate_, loss_based_target_rate * encoding_rate_ratio_));
 
@@ -566,6 +601,61 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
         round_trip_time.IsFinite() ? round_trip_time.ms() : -1,
         loss_based_target_rate.bps(), static_cast<int>(fraction_loss),
         lan_input.recent_settled_lost);
+    if (!lan_low_latency_policy_.active() && lan_input.host_direct_path &&
+        !lan_input.relay_path) {
+      const bool congestion_exit =
+          lan_input.overusing || lan_input.loss_decreasing ||
+          lan_input.fraction_loss > 0 || lan_input.recent_settled_lost > 0 ||
+          lan_input.encoding_rate_ratio <
+              LanLowLatencyPolicy::kMinEncodingRateRatio ||
+          (lan_wire_rtt.IsFinite() &&
+           lan_wire_rtt > LanLowLatencyPolicy::kExitMaxRtt);
+      if (congestion_exit) {
+        const auto ack = acknowledged_bitrate_estimator_->bitrate();
+        DataRate congestion_cap = loss_based_target_rate * 0.85;
+        if (ack && *ack > DataRate::Zero()) {
+          congestion_cap = std::min(loss_based_target_rate, *ack);
+        }
+        congestion_cap = std::max(congestion_cap, min_data_rate_);
+        lan_target_ceiling_ = std::min(lan_target_ceiling_, congestion_cap);
+      }
+    }
+  }
+
+  // On a verified healthy host-direct LAN path with an explicit user target
+  // bitrate, lift BWE toward that target (capped by any congestion-observed
+  // ceiling until GCC/probing proves higher capacity) so motion bursts do not
+  // wait on slow AIMD recovery.
+  if (lan_low_latency_policy_.active() &&
+      configured_target_bitrate_ > DataRate::Zero()) {
+    if (!lan_direct_changed &&
+        last_loss_based_target_rate_ <= lan_target_ceiling_ &&
+        loss_based_target_rate > lan_target_ceiling_) {
+      lan_target_ceiling_ = loss_based_target_rate;
+    }
+    DataRate desired_lan_target =
+        std::min(configured_target_bitrate_, lan_target_ceiling_);
+    if (max_total_allocated_bitrate_ > DataRate::Zero()) {
+      desired_lan_target =
+          std::min(desired_lan_target, max_total_allocated_bitrate_);
+    }
+    desired_lan_target =
+        std::clamp(desired_lan_target, min_data_rate_, max_data_rate_);
+    if (loss_based_target_rate < desired_lan_target) {
+      bandwidth_estimation_->OverrideTargetBitrate(desired_lan_target, at_time);
+      delay_based_bwe_->SetStartBitrate(desired_lan_target);
+      bandwidth_estimation_->UpdateDelayBasedEstimate(at_time,
+                                                      desired_lan_target);
+      loss_based_target_rate = bandwidth_estimation_->target_rate();
+      loss_based_state = bandwidth_estimation_->loss_based_state();
+      pushback_target_rate = std::min(
+          loss_based_target_rate,
+          std::max(min_data_rate_,
+                   loss_based_target_rate * encoding_rate_ratio_));
+      stable_target_rate = std::min(
+          bandwidth_estimation_->GetEstimatedLinkCapacity(),
+          pushback_target_rate);
+    }
   }
 
   if ((loss_based_target_rate != last_loss_based_target_rate_) ||

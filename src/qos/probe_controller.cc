@@ -72,15 +72,28 @@ std::vector<ProbeClusterConfig> ProbeController::SetBitrates(
     case State::kWaitingForProbingResult:
       break;
 
-    case State::kProbingComplete:
+    case State::kProbingComplete: {
       // If the new max bitrate is higher than both the old max bitrate and the
-      // estimate then initiate probing.
+      // estimate then initiate probing. Step up using
+      // further_exponential_probe_scale when the new ceiling is far above the
+      // current estimate instead of blasting a single oversized burst.
+      const DataRate effective_max =
+          max_total_allocated_bitrate_ > DataRate::Zero()
+              ? std::min(max_bitrate_, max_total_allocated_bitrate_)
+              : max_bitrate_;
       if (!estimated_bitrate_.IsZero() && old_max_bitrate < max_bitrate_ &&
-          estimated_bitrate_ < max_bitrate_) {
-        return InitiateProbing(at_time, std::vector<DataRate>{max_bitrate_},
+          estimated_bitrate_ < effective_max) {
+        const DataRate step_target =
+            estimated_bitrate_ * config_.further_exponential_probe_scale;
+        if (step_target > estimated_bitrate_ && step_target < effective_max) {
+          return InitiateProbing(at_time, std::vector<DataRate>{step_target},
+                                 true);
+        }
+        return InitiateProbing(at_time, std::vector<DataRate>{effective_max},
                                false);
       }
       break;
+    }
   }
   return std::vector<ProbeClusterConfig>();
 }

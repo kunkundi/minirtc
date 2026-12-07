@@ -128,6 +128,29 @@ void LossBasedBweV2::SetMinMaxBitrate(DataRate min_bitrate,
   }
 }
 
+void LossBasedBweV2::SetBandwidthEstimate(DataRate bandwidth_estimate) {
+  if (!IsValid(bandwidth_estimate)) {
+    LOG_WARN("The bandwidth estimate must be finite: {}",
+             ToString(bandwidth_estimate));
+    return;
+  }
+  DataRate bounded = bandwidth_estimate;
+  if (IsValid(min_bitrate_)) {
+    bounded = std::max(bounded, min_bitrate_);
+  }
+  if (IsValid(max_bitrate_)) {
+    bounded = std::min(bounded, max_bitrate_);
+  }
+  current_best_estimate_.loss_limited_bandwidth = bounded;
+  delay_based_estimate_ = bounded;
+  loss_based_result_ = {bounded, LossBasedState::kDelayBasedEstimate};
+  last_hold_info_ = {Timestamp::MinusInfinity(), kInitHoldDuration,
+                     DataRate::PlusInfinity()};
+  last_padding_info_ = PaddingInfo();
+  bandwidth_limit_in_current_window_ = DataRate::PlusInfinity();
+  recovering_after_loss_timestamp_ = Timestamp::MinusInfinity();
+}
+
 void LossBasedBweV2::UpdateBandwidthEstimate(
     const std::vector<PacketResult>& packet_results,
     DataRate delay_based_estimate, bool in_alr) {

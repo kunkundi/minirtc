@@ -72,6 +72,7 @@ class LossBasedBweV2 {
 
   void SetAcknowledgedBitrate(DataRate acknowledged_bitrate);
   void SetMinMaxBitrate(DataRate min_bitrate, DataRate max_bitrate);
+  void SetBandwidthEstimate(DataRate bandwidth_estimate);
   void UpdateBandwidthEstimate(const std::vector<PacketResult>& packet_results,
                                DataRate delay_based_estimate, bool in_alr);
 

@@ -112,6 +112,7 @@ class SendSideBandwidthEstimation {
   void SetBitrates(std::optional<DataRate> send_bitrate, DataRate min_bitrate,
                    DataRate max_bitrate, Timestamp at_time);
   void SetSendBitrate(DataRate bitrate, Timestamp at_time);
+  void OverrideTargetBitrate(DataRate bitrate, Timestamp at_time);
   void SetMinMaxBitrate(DataRate min_bitrate, DataRate max_bitrate);
   int GetMinBitrate() const;
   void SetAcknowledgedRate(std::optional<DataRate> acknowledged_rate,
