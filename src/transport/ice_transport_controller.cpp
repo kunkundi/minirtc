@@ -2249,6 +2249,10 @@ int IceTransportController::OnVideoEncoded(
   }
 
   const bool keyframe = encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey;
+  const int64_t encoded_capture_us =
+      encoded_frame.CapturedTimestamp() > 0
+          ? encoded_frame.CapturedTimestamp()
+          : clock_->CurrentTimeUs();
   // Both callers hold the sender lock. Keep ordinary delta packetization
   // concurrent across streams; a keyframe commits its reference state atomically.
   auto enqueue = [&](uint32_t* rtp_timestamp) {
@@ -2424,6 +2428,13 @@ int IceTransportController::OnVideoEncoded(
         context->awaiting_budget_keyframe = true;
         return result;
       }
+      if (encoded_capture_us > context->last_encoded_capture_us) {
+        context->last_encoded_capture_us = encoded_capture_us;
+        context->last_encoded_width =
+            static_cast<int>(encoded_frame.EncodedWidth());
+        context->last_encoded_height =
+            static_cast<int>(encoded_frame.EncodedHeight());
+      }
       if (context->startup_keyframe_pending) {
         context->FinishStartupKeyframe();
       }
@@ -2475,18 +2486,35 @@ int IceTransportController::OnVideoEncoded(
   }
 
   if (keyframe) return 0;
-  std::shared_lock lock(stream_senders_mutex_);
-  const auto it = stream_senders_.find(channel_name);
-  if (!is_running_.load() || it == stream_senders_.end() || it->second != context ||
-      !context->transceiver || context->video_settings_generation != settings_generation) {
-    return -1;
+  int result = -1;
+  {
+    std::shared_lock lock(stream_senders_mutex_);
+    const auto it = stream_senders_.find(channel_name);
+    if (!is_running_.load() || it == stream_senders_.end() || it->second != context ||
+        !context->transceiver || context->video_settings_generation != settings_generation) {
+      return -1;
+    }
+    if (video_send_paused_ || context->awaiting_budget_keyframe ||
+        (encoded_frame.CapturedTimestamp() > 0 &&
+         encoded_frame.CapturedTimestamp() <= context->discarded_keyframe_capture_us)) {
+      return 0;
+    }
+    result = enqueue(nullptr);
   }
-  if (video_send_paused_ || context->awaiting_budget_keyframe ||
-      (encoded_frame.CapturedTimestamp() > 0 &&
-       encoded_frame.CapturedTimestamp() <= context->discarded_keyframe_capture_us)) {
-    return 0;
+  if (result >= 0) {
+    std::unique_lock lock(stream_senders_mutex_);
+    const auto it = stream_senders_.find(channel_name);
+    if (it != stream_senders_.end() && it->second == context &&
+        context->video_settings_generation == settings_generation &&
+        encoded_capture_us >= context->last_encoded_capture_us) {
+      context->last_encoded_capture_us = encoded_capture_us;
+      context->last_encoded_width =
+          static_cast<int>(encoded_frame.EncodedWidth());
+      context->last_encoded_height =
+          static_cast<int>(encoded_frame.EncodedHeight());
+    }
   }
-  return enqueue(nullptr);
+  return result;
 }
 
 int IceTransportController::SendAudio(const MiniRtcAudioFrame* audio_frame,
@@ -3454,14 +3482,39 @@ void IceTransportController::PopulateVideoCodecStats(
   int pacer_rejection_percent = -1;
   {
     std::shared_lock lock(stream_senders_mutex_);
-    std::optional<int64_t> latest_capture;
+    std::optional<int64_t> latest_capture_ms;
+    const int64_t now_us = clock_->CurrentTimeUs();
     for (const auto& [stream, context] : stream_senders_) {
       if (!context || context->type != StreamType::kVideo) continue;
       if (context->codec) encoders.push_back(context->codec);
-      if (context->last_capture_time > latest_capture) {
-        latest_capture = context->last_capture_time;
+      if (context->last_capture_time &&
+          context->last_capture_time > latest_capture_ms) {
+        latest_capture_ms = context->last_capture_time;
         latest_encoder = context->codec;
         latest_stream = stream;
+        encode_fps = -1;
+        encode_queue_p95_ms = -1;
+        encode_queue_drop_percent = -1;
+        pacer_rejection_percent = -1;
+        encode_width = 0;
+        encode_height = 0;
+        resolution_network_blocked = false;
+        resolution_frozen = false;
+        constexpr int64_t kStatsFreshnessUs = 3000000;
+        const bool encoded_output_is_recent =
+            context->last_encoded_capture_us > 0 &&
+            now_us >= context->last_encoded_capture_us &&
+            now_us - context->last_encoded_capture_us < kStatsFreshnessUs;
+        if (!encoded_output_is_recent) continue;
+        encode_width = context->last_encoded_width;
+        encode_height = context->last_encoded_height;
+        resolution_network_blocked =
+            context->last_encoded_width > 0 &&
+            context->last_encoded_height > 0 &&
+            context->resolution_upgrade_network_blocked;
+        resolution_frozen = context->last_encoded_width > 0 &&
+                            context->last_encoded_height > 0 &&
+                            context->freeze_resolution;
         if (context->encoded_frame_rate_ready &&
             context->encode_queue_delay_window_ready &&
             context->frame_admission_metrics_ready) {
