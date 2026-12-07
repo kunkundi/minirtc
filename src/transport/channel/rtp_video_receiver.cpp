@@ -1220,11 +1220,11 @@ bool RtpVideoReceiver::Process() {
                      : frame_age_ms);
       const bool waiting_for_sync =
           awaiting_keyframe_ || !last_complete_frame_ts_;
-      if (waiting_for_sync && it->second.is_keyframe &&
-          !it->second.is_complete && has_blocking_nacks) {
-        // A paced keyframe can still be arriving at the first gap's deadline.
-        // Give RTX a repair window after forward progress, within the absolute
-        // assembly limit. Duplicates do not advance last_progress_time.
+      const bool assembling_keyframe =
+          it->second.is_keyframe && !it->second.is_complete;
+      if (assembling_keyframe && has_blocking_nacks) {
+        // A resumed display already has a decoded frame. Its new keyframe
+        // still needs a repair window while fresh fragments are arriving.
         recovery_age_ms =
             std::min(recovery_age_ms, now_ms - it->second.last_progress_time);
       }
@@ -1232,7 +1232,8 @@ bool RtpVideoReceiver::Process() {
           last_complete_frame_ts_.has_value() &&
           !webrtc::AheadOf(it->first, *last_complete_frame_ts_);
       bool newer_complete_keyframe_available = false;
-      if ((waiting_for_sync || it->second.recovery_escalated) &&
+      if ((assembling_keyframe || waiting_for_sync ||
+           it->second.recovery_escalated) &&
           !(it->second.is_complete && it->second.is_keyframe)) {
         for (auto keyframe_it = std::next(it);
              keyframe_it != pending_frames_.end(); ++keyframe_it) {
@@ -1249,8 +1250,7 @@ bool RtpVideoReceiver::Process() {
         dropped_frame = true;
         pending_frames_.erase(it);
       } else if (newer_complete_keyframe_available) {
-        // A complete synchronization point is already available. Do not let
-        // an older incomplete delta frame hold it behind another timeout.
+        // Present the newer synchronization point without waiting for repair.
         awaiting_keyframe_ = true;
         dropped_timestamp = it->first;
         dropped_frame = true;
