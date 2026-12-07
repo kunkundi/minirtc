@@ -308,6 +308,20 @@ int MiniRtcUpdateVideoBitrateLimit(MiniRtcPeerPtr* peer_ptr,
       std::string(remote_id, remote_id_size), max_bitrate_bps);
 }
 
+int MiniRtcUpdateVideoTargetBitrate(MiniRtcPeerPtr* peer_ptr,
+                                    const char* remote_id,
+                                    size_t remote_id_size,
+                                    int target_bitrate_bps) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !remote_id ||
+      !remote_id_size ||
+      (target_bitrate_bps != 0 &&
+       (target_bitrate_bps < minirtc::kMinConfigurableVideoBitrateBps ||
+        target_bitrate_bps > minirtc::kMaxConfigurableVideoBitrateBps)))
+    return -1;
+  return peer_ptr->peer_connection->UpdateVideoTargetBitrate(
+      std::string(remote_id, remote_id_size), target_bitrate_bps);
+}
+
 int MiniRtcSetVideoSendPaused(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
                               size_t remote_id_size, bool paused) {
   if (!peer_ptr || !peer_ptr->peer_connection || !remote_id || !remote_id_size)

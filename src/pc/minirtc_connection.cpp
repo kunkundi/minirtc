@@ -140,6 +140,10 @@ int MiniRtcConnection::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return ice_transport_ ? ice_transport_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
 }
 
+int MiniRtcConnection::UpdateVideoTargetBitrate(int target_bitrate_bps) {
+  return ice_transport_ ? ice_transport_->UpdateVideoTargetBitrate(target_bitrate_bps) : -1;
+}
+
 int MiniRtcConnection::SetVideoSendPaused(bool paused) {
   return ice_transport_ ? ice_transport_->SetVideoSendPaused(paused) : -1;
 }

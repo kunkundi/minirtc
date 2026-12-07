@@ -979,6 +979,16 @@ MINIRTC_API int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char*
 MINIRTC_API int MiniRtcUpdateVideoBitrateLimit(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, int max_bitrate_bps);
 
+/** Configure the user's target/ceiling video bitrate for one peer in bits per
+ * second. 0 selects Auto (default 20 Mbps BWE ceiling); otherwise accepts
+ * [300000, 100000000] bits per second. Applied independently of
+ * MiniRtcUpdateVideoBitrateLimit (DeskHub budgets still bound the effective
+ * rate). Returns 0 when queued, -1 for invalid input, an unknown peer, or an
+ * unsupported transport.
+ */
+MINIRTC_API int MiniRtcUpdateVideoTargetBitrate(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, int target_bitrate_bps);
+
 /** Bound outgoing video for one peer to a physical-pixel viewport. Preserves
  * aspect ratio and never upscales; quality/network adaptation may send less.
  * width/height must both be 0 (restore source size), or both in [2, 16384].

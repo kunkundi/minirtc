@@ -132,6 +132,14 @@ int DataChannelConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                                        stream_id ? stream_id : "");
 }
 
+int DataChannelConnection::UpdateVideoBitrateLimit(int max_bitrate_bps) {
+  return max_bitrate_bps == 0 ? 0 : -1;
+}
+
+int DataChannelConnection::UpdateVideoTargetBitrate(int target_bitrate_bps) {
+  return target_bitrate_bps == 0 ? 0 : -1;
+}
+
 int DataChannelConnection::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {

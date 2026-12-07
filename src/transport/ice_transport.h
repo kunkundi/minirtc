@@ -108,6 +108,7 @@ class IceTransport {
 
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
+  int UpdateVideoTargetBitrate(int target_bitrate_bps);
   int SetVideoSendPaused(bool paused);
   int SetAudioSendPaused(bool paused);
   int UpdateVideoResolution(int width, int height);

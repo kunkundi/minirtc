@@ -1856,6 +1856,10 @@ int IceTransport::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return ice_transport_controller_ ? ice_transport_controller_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
 }
 
+int IceTransport::UpdateVideoTargetBitrate(int target_bitrate_bps) {
+  return ice_transport_controller_ ? ice_transport_controller_->UpdateVideoTargetBitrate(target_bitrate_bps) : -1;
+}
+
 int IceTransport::SetVideoSendPaused(bool paused) {
   return ice_transport_controller_
              ? ice_transport_controller_->SetVideoSendPaused(paused) : -1;

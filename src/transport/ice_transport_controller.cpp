@@ -195,6 +195,10 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   if (video_bitrate_limit_bps_ > 0)
     controller_->SetMaxTotalAllocatedBitrate(
         DataRate::BitsPerSec(video_bitrate_limit_bps_));
+  if (video_target_bitrate_bps_ > 0)
+    controller_->SetVideoTargetBitrate(
+        DataRate::BitsPerSec(video_target_bitrate_bps_),
+        webrtc_clock_->CurrentTime());
   const int relay_path_state =
       relay_path_state_.load(std::memory_order_acquire);
   const int host_direct_path_state =
@@ -3199,6 +3203,30 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   }) ? 0 : -1;
 }
 
+int IceTransportController::UpdateVideoTargetBitrate(int target_bitrate_bps) {
+  if (!is_running_.load() || !task_queue_cc_ ||
+      (target_bitrate_bps != 0 &&
+       (target_bitrate_bps < kMinConfigurableVideoBitrateBps ||
+        target_bitrate_bps > kMaxConfigurableVideoBitrateBps)))
+    return -1;
+  std::weak_ptr<IceTransportController> weak = shared_from_this();
+  return task_queue_cc_->PostTask([weak, target_bitrate_bps] {
+    auto self = weak.lock();
+    if (!self || !self->is_running_.load()) return;
+    if (self->video_target_bitrate_bps_ == target_bitrate_bps) return;
+    self->video_target_bitrate_bps_ = target_bitrate_bps;
+    if (self->controller_) {
+      auto update = self->controller_->SetVideoTargetBitrate(
+          DataRate::BitsPerSec(target_bitrate_bps),
+          self->webrtc_clock_->CurrentTime());
+      self->PostUpdates(std::move(update));
+    } else {
+      self->UpdateFecProtection();
+      self->UpdateVideoBitrateAllocation();
+    }
+  }) ? 0 : -1;
+}
+
 int IceTransportController::SetVideoSendPaused(bool paused) {
   std::unique_lock lock(stream_senders_mutex_);
   if (!is_running_.load() || !task_queue_pacer_ || !paced_sender_) return -1;
@@ -4388,6 +4416,8 @@ void IceTransportController::UpdateFecProtection() {
     int64_t video_budget = std::max<int64_t>(0, target_bitrate_ - other);
     const int limit = video_bitrate_limit_bps_;
     if (limit > 0) video_budget = std::min<int64_t>(video_budget, limit);
+    if (video_target_bitrate_bps_ > 0)
+      video_budget = std::min<int64_t>(video_budget, video_target_bitrate_bps_);
     const int64_t share = video_budget / std::max(1, videos);
     for (const auto &item : stream_senders_) {
       const auto &c = item.second;
