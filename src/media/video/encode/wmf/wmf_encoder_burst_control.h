@@ -14,6 +14,8 @@
 #include <cstring>
 #include <optional>
 
+#include "bitrate_limits.h"
+
 namespace minirtc {
 
 // HRD is an optional encoder buffer constraint, not a hard per-frame cap.
@@ -22,6 +24,8 @@ class WmfEncoderBurstControl {
  public:
   static constexpr int kDefaultBufferMs = 300;
   static constexpr int kRecoveryBufferMs = 600;
+  static constexpr int64_t kDefaultMaxBufferBytes = 128 * 1024;
+  static constexpr int64_t kMaxBufferBytes = 4 * 1024 * 1024;
 
   struct Range {
     uint32_t minimum;
@@ -207,8 +211,12 @@ class WmfEncoderBurstControl {
 
  private:
   std::optional<Request> MakeRequest(int bitrate_bps, int ms) const {
+    const int64_t max_bytes =
+        bitrate_bps <= kDefaultMaxNetworkBitrateBps
+            ? kDefaultMaxBufferBytes
+            : kMaxBufferBytes;
     uint64_t bytes = std::clamp<int64_t>(
-        int64_t(bitrate_bps) * ms / 8000, 4096, 128 * 1024);
+        int64_t(bitrate_bps) * ms / 8000, 4096, max_bytes);
     if (range_) {
       const auto& r = *range_;
       bytes = std::clamp<uint64_t>(bytes, r.minimum, r.maximum);

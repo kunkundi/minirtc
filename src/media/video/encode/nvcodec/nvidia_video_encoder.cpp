@@ -1,6 +1,8 @@
 #include "nvidia_video_encoder.h"
 
+#include <algorithm>
 #include <chrono>
+#include <limits>
 
 #include "log.h"
 #include "video_encoder_factory.h"
@@ -12,6 +14,20 @@
 // #define SAVE_ENCODED_H264_STREAM
 
 namespace minirtc {
+namespace {
+uint32_t ComputeVbvBufferSizeBits(int target_bitrate, int max_fps) {
+  if (target_bitrate <= kDefaultMaxNetworkBitrateBps) {
+    return 0;
+  }
+  const int64_t two_frames =
+      int64_t(target_bitrate) * 2 / std::max(1, max_fps);
+  const int64_t window_bits = int64_t(target_bitrate) * 150 / 1000;
+  const int64_t bits = std::clamp<int64_t>(
+      std::max(two_frames, window_bits), 1,
+      std::numeric_limits<uint32_t>::max());
+  return static_cast<uint32_t>(bits);
+}
+}  // namespace
 
 NvidiaVideoEncoder::NvidiaVideoEncoder(std::shared_ptr<SystemClock> clock,
                                      VideoCodecType codec)
@@ -193,11 +209,11 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     encodeConfig.rcParams.maxQP.qpInterB = 40;
 
     encodeConfig.rcParams.averageBitRate = average_bitrate_;
-    // use the default VBV buffer size
-    encodeConfig.rcParams.vbvBufferSize = 0;
     encodeConfig.rcParams.maxBitRate = average_bitrate_;
-    // use the default VBV initial delay
-    encodeConfig.rcParams.vbvInitialDelay = 0;
+    const uint32_t vbv_bits =
+        ComputeVbvBufferSizeBits(average_bitrate_, max_fps_);
+    encodeConfig.rcParams.vbvBufferSize = vbv_bits;
+    encodeConfig.rcParams.vbvInitialDelay = vbv_bits > 0 ? vbv_bits / 2 : 0;
     encodeConfig.rcParams.enableLookahead = 0;
     if (codec_ == VideoCodecType::AV1) {
       // Bound the sequence's advertised maximum dimensions and level to this
@@ -509,6 +525,11 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
   init_params.frameRateNum = init_params.frameRateDen * max_fps_;
   init_params.encodeConfig->rcParams.averageBitRate = target_bitrate;
   init_params.encodeConfig->rcParams.maxBitRate = target_bitrate;
+  const uint32_t vbv_bits =
+      ComputeVbvBufferSizeBits(target_bitrate, max_fps_);
+  init_params.encodeConfig->rcParams.vbvBufferSize = vbv_bits;
+  init_params.encodeConfig->rcParams.vbvInitialDelay =
+      vbv_bits > 0 ? vbv_bits / 2 : 0;
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.forceIDR = 0;
   try {

@@ -9,7 +9,10 @@
 namespace minirtc {
 
 inline constexpr int kDefaultMaxNetworkBitrateBps = 20'000'000;
-inline constexpr int kDefaultMaxEncoderBitrateBps = 30'000'000;
+inline constexpr int kMinConfigurableVideoBitrateBps = 300'000;
+inline constexpr int kMaxConfigurableVideoBitrateBps = 100'000'000;
+inline constexpr int kDefaultMaxEncoderBitrateBps =
+    kMaxConfigurableVideoBitrateBps;
 inline constexpr int kMaxEncoderOvershootPercent = 50;
 
 struct StartingBitrates {
