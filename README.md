@@ -48,7 +48,7 @@ Native output varies by backend: CPU NV12, CUDA NV12, Apple `CVPixelBuffer`, or 
 
 Intel Quick Sync uses the driver's buffer size for H.264 and H.265 screen sharing. If the driver rejects a live bitrate change with `S_FALSE`, MiniRTC coalesces requests and applies the new bitrate between frames, then resumes with a keyframe.
 
-In quality-priority mode, Quick Sync also adjusts its bits per frame when the encoder input stays well below the requested frame rate. It applies stable cadence changes at a pending bitrate restart or keyframe when possible. The capture ceiling stays available when motion returns to full speed.
+In quality-priority mode, Quick Sync keeps more detail per picture by reducing the encoding frame rate when bandwidth is tight for the selected resolution. For HEVC, a threefold bitrate increase or decrease refreshes the keyframe budget. While the driver prepares the new HEVC stream, the current stream keeps sending frames and spaces them farther apart if bandwidth falls. It raises the frame rate again as bandwidth and input cadence permit, up to the requested capture rate. In balanced mode, Quick Sync HEVC keeps a higher frame rate under pressure. Native HEVC connections at High quality budget more pixels for desktop text and can send a larger recovery keyframe when the pacing queue has room.
 
 For other screen encoders, set the following variables before starting the process to tune `CODECAPI_AVEncCommonBufferSize` independently of the average bitrate and packet admission.
 
