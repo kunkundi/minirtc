@@ -3448,6 +3448,10 @@ void IceTransportController::PopulateVideoCodecStats(
   std::vector<std::shared_ptr<MediaCodec>> encoders, decoders;
   std::shared_ptr<MediaCodec> latest_encoder;
   std::string latest_stream;
+  int encode_fps = -1;
+  int encode_queue_p95_ms = -1;
+  int encode_queue_drop_percent = -1;
+  int pacer_rejection_percent = -1;
   {
     std::shared_lock lock(stream_senders_mutex_);
     std::optional<int64_t> latest_capture;
@@ -3458,6 +3462,16 @@ void IceTransportController::PopulateVideoCodecStats(
         latest_capture = context->last_capture_time;
         latest_encoder = context->codec;
         latest_stream = stream;
+        if (context->encoded_frame_rate_ready &&
+            context->encode_queue_delay_window_ready &&
+            context->frame_admission_metrics_ready) {
+          encode_fps = context->measured_encoded_frame_rate;
+          encode_queue_p95_ms = context->p95_encode_queue_delay_ms;
+          encode_queue_drop_percent =
+              context->measured_encode_queue_drop_percent;
+          pacer_rejection_percent =
+              context->measured_pacer_rejection_percent;
+        }
       }
     }
   }
@@ -3489,6 +3503,10 @@ void IceTransportController::PopulateVideoCodecStats(
                 names(encoders, true).c_str());
   std::snprintf(stats.video_decoder, sizeof(stats.video_decoder), "%s",
                 names(decoders, false).c_str());
+  stats.video_encode_fps = encode_fps;
+  stats.video_encode_queue_p95_ms = encode_queue_p95_ms;
+  stats.video_encode_queue_drop_percent = encode_queue_drop_percent;
+  stats.video_pacer_rejection_percent = pacer_rejection_percent;
 }
 
 // Each media queue serializes creation for its direction. Negotiated displays

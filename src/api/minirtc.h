@@ -428,6 +428,12 @@ typedef struct MiniRtcNetTrafficStats {
   /// Empty before selection, on direct paths, or when only the remote peer relays.
   /// This is not the relay candidate's peer-side transport or the proxy tunnel.
   char relay_protocol[8] = {};
+  /// Health of the most recently captured local video stream; -1 until all
+  /// measurement windows are ready. Percentages are in [0, 100].
+  int32_t video_encode_fps = -1;
+  int32_t video_encode_queue_p95_ms = -1;
+  int32_t video_encode_queue_drop_percent = -1;
+  int32_t video_pacer_rejection_percent = -1;
 } MiniRtcNetTrafficStats;
 
 // -----------------------------------------------------------------------------
