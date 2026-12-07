@@ -226,6 +226,8 @@ enum MiniRtcNativeVideoFrameType : uint32_t {
   MiniRtcNativeVideoFrameD3D11Nv12 = 5,
   /// Decoded NV12 texture on the decoder device (Windows output).
   MiniRtcNativeVideoFrameD3D11DecodedNv12 = 6,
+  /// Output-only OHCodec buffer. See harmony_codec in the payload.
+  MiniRtcNativeVideoFrameHarmonyCodec = 7,
 };
 
 /// NV12 planes in CPU memory. Strides are bytes per row, including padding.
@@ -267,6 +269,12 @@ typedef struct {
 typedef union {
   MiniRtcCpuNv12Frame cpu_nv12;
   MiniRtcAndroidMediaCodecFrame android_media_codec;
+  /// render(owner, OHNativeWindow*) submits once. A null window detaches the
+  /// target even after submission. Releasing an unused token drops the frame.
+  struct {
+    int (*render)(void* owner, void* native_window);
+    const void* decoder;  /// Stable identity while any output token is retained.
+  } harmony_codec;
   MiniRtcCudaNv12Frame cuda_nv12;
   /// ID3D11Texture2D and its borrowed IDXGIResource::GetSharedHandle value.
   /// Readers acquire and release keyed mutex key 0 while accessing the pixels.

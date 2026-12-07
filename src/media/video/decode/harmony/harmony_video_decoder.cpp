@@ -6,12 +6,72 @@
 #include <multimedia/player_framework/native_avbuffer.h>
 #include <multimedia/player_framework/native_avcapability.h>
 #include <multimedia/player_framework/native_avformat.h>
+#include <native_image/native_image.h>
+#include <native_window/external_window.h>
 #include <libyuv.h>
 #include <algorithm>
 #include <cstring>
 
 namespace minirtc {
+// A retained output token can outlive a decoder reset. Invalidate the codec
+// under this lock before destroying it, so a stale index can never be reused.
+struct HarmonyDecoderSurface {
+  std::mutex mutex;
+  OH_AVCodec* codec = nullptr;
+  OH_NativeImage* parking = nullptr;
+  OHNativeWindow* parking_window = nullptr;
+  OHNativeWindow* target = nullptr;
+  std::atomic<bool> failed{false};
+
+  ~HarmonyDecoderSurface() {
+    if (target) OH_NativeWindow_NativeObjectUnreference(target);
+    if (parking) OH_NativeImage_Destroy(&parking);
+  }
+};
+
 namespace {
+struct SurfaceOutput {
+  std::shared_ptr<HarmonyDecoderSurface> state;
+  uint32_t index;
+  std::atomic<unsigned> refs{1};
+  bool consumed = false;
+
+  static void Retain(void* owner) { ++static_cast<SurfaceOutput*>(owner)->refs; }
+  static void Release(void* owner) {
+    auto* output = static_cast<SurfaceOutput*>(owner);
+    if (--output->refs == 0) delete output;
+  }
+  ~SurfaceOutput() {
+    std::lock_guard lock(state->mutex);
+    if (!consumed && state->codec && OH_VideoDecoder_FreeOutputBuffer(state->codec, index) != AV_ERR_OK)
+      state->failed = true;
+  }
+  static int Render(void* owner, void* window) {
+    auto& output = *static_cast<SurfaceOutput*>(owner);
+    auto& state = *output.state;
+    auto* target = static_cast<OHNativeWindow*>(window);
+    std::lock_guard lock(state.mutex);
+    if (!state.codec || (target && (state.failed || output.consumed))) return -1;
+    if (state.target != target) {
+      if (OH_VideoDecoder_SetSurface(state.codec, target ? target : state.parking_window) != AV_ERR_OK) {
+        state.failed = true;
+        return -1;
+      }
+      if (target) OH_NativeWindow_NativeObjectReference(target);
+      if (state.target) OH_NativeWindow_NativeObjectUnreference(state.target);
+      state.target = target;
+      if (target) OH_NativeWindow_NativeWindowSetScalingModeV2(target, OH_SCALING_MODE_SCALE_FIT_V2);
+    }
+    if (!target) return 0;
+    if (OH_VideoDecoder_RenderOutputBuffer(state.codec, output.index) == AV_ERR_OK) {
+      output.consumed = true;
+      return 0;
+    }
+    state.failed = true;
+    return -1;
+  }
+};
+
 constexpr const char* kLogTag = "CrossDeskDecoder";
 bool HardwareFailure(const char* stage, int error) {
   OH_LOG_Print(LOG_APP, LOG_WARN, 0, kLogTag, "Hardware decoder failure: stage=%{public}s code=%{public}d", stage, error);
@@ -36,8 +96,8 @@ bool PushInput(OH_AVCodec* codec, const uint8_t* data, size_t size, int64_t pts,
          OH_VideoDecoder_PushInputBuffer(codec, index) == AV_ERR_OK;
 }
 }
-HarmonyVideoDecoder::HarmonyVideoDecoder(std::shared_ptr<SystemClock> clock, VideoCodecType type)
-    : clock_(std::move(clock)), type_(type) {}
+HarmonyVideoDecoder::HarmonyVideoDecoder(std::shared_ptr<SystemClock> clock, VideoCodecType type, bool surface_output)
+    : clock_(std::move(clock)), type_(type), use_surface_(surface_output) {}
 HarmonyVideoDecoder::~HarmonyVideoDecoder() {
   StopHardware();
   OH_LOG_Print(LOG_APP, LOG_INFO, 0, kLogTag,
@@ -58,9 +118,18 @@ int HarmonyVideoDecoder::Init() {
   initialized_ = true; return 0;
 }
 void HarmonyVideoDecoder::StopHardware() {
-  stop_ = true;
+  { std::lock_guard lock(pending_mutex_); stop_ = true; }
+  pending_ready_.notify_one();
   if (output_.joinable()) output_.join();
-  if (codec_) { OH_VideoDecoder_Stop(codec_); OH_VideoDecoder_Destroy(codec_); codec_ = nullptr; }
+  {
+    std::unique_lock<std::mutex> lock;
+    if (surface_) {
+      lock = std::unique_lock(surface_->mutex);
+      surface_->codec = nullptr;
+    }
+    if (codec_) { OH_VideoDecoder_Stop(codec_); OH_VideoDecoder_Destroy(codec_); codec_ = nullptr; }
+  }
+  surface_.reset();
   std::lock_guard lock(pending_mutex_); pending_.clear();
 }
 int HarmonyVideoDecoder::Fallback(const char* reason) {
@@ -102,12 +171,21 @@ bool HarmonyVideoDecoder::Configure(int w, int h) {
   auto* format = OH_AVFormat_Create();
   if (!format) return HardwareFailure("create format", 0);
   OH_AVFormat_SetIntValue(format, OH_MD_KEY_WIDTH, w); OH_AVFormat_SetIntValue(format, OH_MD_KEY_HEIGHT, h);
-  OH_AVFormat_SetIntValue(format, OH_MD_KEY_PIXEL_FORMAT, AV_PIXEL_FORMAT_NV12);
+  if (!use_surface_) OH_AVFormat_SetIntValue(format, OH_MD_KEY_PIXEL_FORMAT, AV_PIXEL_FORMAT_NV12);
   OH_AVFormat_SetIntValue(format, OH_MD_KEY_ENABLE_SYNC_MODE, 1);
   OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY, 1);
   const auto configured = OH_VideoDecoder_Configure(codec_, format);
   OH_AVFormat_Destroy(format);
   if (configured != AV_ERR_OK) return HardwareFailure("configure", configured);
+  if (use_surface_) {
+    surface_ = std::make_shared<HarmonyDecoderSurface>();
+    surface_->parking = OH_ConsumerSurface_Create();
+    if (surface_->parking) surface_->parking_window = OH_NativeImage_AcquireNativeWindow(surface_->parking);
+    if (!surface_->parking_window ||
+        OH_VideoDecoder_SetSurface(codec_, surface_->parking_window) != AV_ERR_OK)
+      return HardwareFailure("configure output Surface", 0);
+    surface_->codec = codec_;
+  }
   const auto prepared = OH_VideoDecoder_Prepare(codec_);
   if (prepared != AV_ERR_OK) return HardwareFailure("prepare", prepared);
   const auto started = OH_VideoDecoder_Start(codec_);
@@ -118,20 +196,26 @@ bool HarmonyVideoDecoder::Configure(int w, int h) {
       return HardwareFailure("submit HEVC parameter sets", 0);
   }
   OH_LOG_Print(LOG_APP, LOG_INFO, 0, kLogTag,
-    "Decoder selected: mode=hardware mime=%{public}s name=%{public}s size=%{public}dx%{public}d",
-    VideoCodecMime(type_), name_.c_str(), w, h);
+    "Decoder selected: mode=hardware mime=%{public}s name=%{public}s size=%{public}dx%{public}d output=%{public}s",
+    VideoCodecMime(type_), name_.c_str(), w, h, use_surface_ ? "Surface" : "NV12");
   configured_width_ = w; configured_height_ = h; width_ = w; height_ = h;
   failed_ = false; stop_ = false; output_ = std::thread([this] { Drain(); }); return true;
 }
 void HarmonyVideoDecoder::RecoverAtKeyFrame() {
   std::lock_guard lock(mutex_);
-  if (!software_) Fallback("hardware decoder stopped producing frames");
+  if (use_surface_) { use_surface_ = false; StopHardware(); }
+  else if (!software_) Fallback("hardware decoder stopped producing frames");
 }
 
 int HarmonyVideoDecoder::Decode(std::unique_ptr<ReceivedFrame> frame, std::function<void(const DecodedFrame*)> callback) {
   std::lock_guard lock(mutex_);
   if (!initialized_ || !frame || !frame->Buffer() || !frame->Size() || frame->Size() > 8*1024*1024) return -1;
   if (software_) return DecodeSoftware(std::move(frame), std::move(callback));
+  if (surface_ && (surface_->failed || failed_)) {
+    use_surface_ = false;
+    StopHardware();
+    return -1; // Resume on a key frame using the hardware buffer path.
+  }
   int w = configured_width_, h = configured_height_;
   bool reconfigure = false;
   size_t picture_offset = 0;
@@ -150,8 +234,12 @@ int HarmonyVideoDecoder::Decode(std::unique_ptr<ReceivedFrame> frame, std::funct
   if (!Size(w, h)) return -1; // Request an initial key frame rather than guessing dimensions.
   const bool configure = reconfigure || !codec_ || w != configured_width_ || h != configured_height_;
   if (configure && !Configure(w, h)) {
-    if (Fallback("hardware configuration failed") != 0) return -1;
-    return DecodeSoftware(std::move(frame), std::move(callback));
+    const bool retry_buffer = use_surface_;
+    use_surface_ = false;
+    if (!retry_buffer || !Configure(w, h)) {
+      if (Fallback("hardware configuration failed") != 0) return -1;
+      return DecodeSoftware(std::move(frame), std::move(callback));
+    }
   }
   {
     std::lock_guard lock(pending_mutex_);
@@ -167,61 +255,102 @@ int HarmonyVideoDecoder::Decode(std::unique_ptr<ReceivedFrame> frame, std::funct
       pending_.emplace(pts, Pending{frame->CapturedTimestamp(), frame->ReceivedTimestamp(),
                                     clock_->CurrentTimeUs(), callback});
     }
-    if (PushInput(codec_, frame->Buffer() + picture_offset, frame->Size() - picture_offset,
-                  pts, flags)) return 0;
+    if (PushInput(codec_, frame->Buffer() + picture_offset, frame->Size() - picture_offset, pts, flags)) {
+      pending_ready_.notify_one();
+      return 0;
+    }
+  }
+  if (use_surface_) {
+    use_surface_ = false;
+    StopHardware();
+    return -1;
   }
   if (Fallback(failed_ ? "hardware output failed or timed out" : "hardware input submission failed") != 0) return -1;
   DecodeSoftware(std::move(frame), std::move(callback));
   return -1; // Abandoned reference frames require a fresh key frame in the same codec.
 }
 void HarmonyVideoDecoder::Drain() {
+  bool format_changed = true;
   while (!stop_ && !failed_) {
+    {
+      std::unique_lock lock(pending_mutex_);
+      pending_ready_.wait(lock, [this] { return stop_ || !pending_.empty(); });
+      if (stop_) break;
+    }
     uint32_t index = 0;
     const auto status = OH_VideoDecoder_QueryOutputBuffer(codec_, &index, 10000);
-    if (status == AV_ERR_TRY_AGAIN_LATER || status == AV_ERR_STREAM_CHANGED) continue;
+    if (status == AV_ERR_TRY_AGAIN_LATER) continue;
+    if (status == AV_ERR_STREAM_CHANGED) { format_changed = true; continue; }
     if (status != AV_ERR_OK) { HardwareFailure("query output", status); failed_ = true; break; }
-    const bool ok = Output(index);
-    const auto released = OH_VideoDecoder_FreeOutputBuffer(codec_, index);
+    bool transferred = false;
+    const bool ok = Output(index, transferred, format_changed);
+    const auto released = transferred ? AV_ERR_OK : OH_VideoDecoder_FreeOutputBuffer(codec_, index);
     if (released != AV_ERR_OK || !ok) {
       HardwareFailure(ok ? "release output" : "invalid output buffer or format", released); failed_ = true;
     }
   }
 }
-bool HarmonyVideoDecoder::Output(uint32_t index) {
+bool HarmonyVideoDecoder::Output(uint32_t index, bool& transferred, bool& format_changed) {
   auto* buffer = OH_VideoDecoder_GetOutputBuffer(codec_, index);
   OH_AVCodecBufferAttr attr{};
   if (!buffer || OH_AVBuffer_GetBufferAttr(buffer, &attr) != AV_ERR_OK) return false;
-  if (!attr.size) return true;
+  if ((!surface_ && !attr.size) || (attr.flags & AVCODEC_BUFFER_FLAGS_EOS)) return true;
   Pending pending;
   { std::lock_guard lock(pending_mutex_);
     auto it = pending_.find(attr.pts); if (it == pending_.end()) return true;
     pending = std::move(it->second); pending_.erase(it);
   }
-  auto* format = OH_VideoDecoder_GetOutputDescription(codec_); if (!format) return false;
-  const int w = Field(format, OH_MD_KEY_VIDEO_PIC_WIDTH, configured_width_);
-  const int h = Field(format, OH_MD_KEY_VIDEO_PIC_HEIGHT, configured_height_);
-  const int stride = Field(format, OH_MD_KEY_VIDEO_STRIDE, 0), slice = Field(format, OH_MD_KEY_VIDEO_SLICE_HEIGHT, 0);
-  const int color = Field(format, OH_MD_KEY_PIXEL_FORMAT, -1);
-  const int left = Field(format, OH_MD_KEY_VIDEO_CROP_LEFT, 0), top = Field(format, OH_MD_KEY_VIDEO_CROP_TOP, 0);
-  OH_AVFormat_Destroy(format);
-  const int capacity = OH_AVBuffer_GetCapacity(buffer); const uint8_t* base = OH_AVBuffer_GetAddr(buffer);
-  if (!Size(w,h) || stride < w || slice < h || stride > 16384 || slice > 16384 || (stride & 1) || (slice & 1) ||
-      left < 0 || top < 0 || (left & 1) || (top & 1) || int64_t(left)+w > stride || int64_t(top)+h > slice ||
-      !base || attr.offset < 0 || attr.size < 0 || int64_t(attr.offset)+attr.size > capacity ||
-      int64_t(stride)*slice*3/2 > attr.size) return false;
-  base += attr.offset;
-  DecodedFrame output(size_t(w)*h*3/2, w, h); auto* y = output.MutableBuffer(); auto* uv = y+size_t(w)*h;
-  const auto* input_y = base + size_t(top)*stride + left;
-  const auto* input_uv = base + size_t(stride)*slice + size_t(top/2)*stride + left;
-  int result = -1;
-  if (color == AV_PIXEL_FORMAT_NV12) result = libyuv::NV12Copy(input_y, stride, input_uv, stride, y, w, uv, w, w, h);
-  else if (color == AV_PIXEL_FORMAT_NV21) result = libyuv::NV21ToNV12(input_y, stride, input_uv, stride, y, w, uv, w, w, h);
-  else if (color == AV_PIXEL_FORMAT_YUVI420) {
-    const auto* u = base + size_t(stride)*slice + size_t(top/2)*(stride/2) + left/2;
-    const auto* v = u + size_t(stride/2)*(slice/2);
-    result = libyuv::I420ToNV12(input_y, stride, u, stride/2, v, stride/2, y, w, uv, w, w, h);
+  // Surface frames only need the visible dimensions, which change with the output format.
+  std::unique_ptr<OH_AVFormat, decltype(&OH_AVFormat_Destroy)> format_owner(nullptr, OH_AVFormat_Destroy);
+  int w = width_, h = height_;
+  if (!surface_ || format_changed) {
+    format_owner.reset(OH_VideoDecoder_GetOutputDescription(codec_));
+    if (!format_owner) return false;
+    w = Field(format_owner.get(), OH_MD_KEY_VIDEO_PIC_WIDTH, configured_width_);
+    h = Field(format_owner.get(), OH_MD_KEY_VIDEO_PIC_HEIGHT, configured_height_);
+    format_changed = false;
   }
-  if (result != 0) return false;
+  if (!Size(w, h)) return false;
+  DecodedFrame output;
+  MiniRtcNativeVideoFrame descriptor{};
+  std::unique_ptr<SurfaceOutput, decltype(&SurfaceOutput::Release)> token(nullptr, SurfaceOutput::Release);
+  if (surface_) {
+    token.reset(new SurfaceOutput{surface_, index});
+    transferred = true;
+    descriptor.struct_size = sizeof(descriptor);
+    descriptor.type = MiniRtcNativeVideoFrameHarmonyCodec;
+    descriptor.width = w; descriptor.height = h;
+    descriptor.owner = token.get();
+    descriptor.retain = SurfaceOutput::Retain; descriptor.release = SurfaceOutput::Release;
+    descriptor.payload.harmony_codec.render = SurfaceOutput::Render;
+    descriptor.payload.harmony_codec.decoder = surface_.get();
+    output.SetNativeFrame(&descriptor);
+    output.SetSize(size_t(w) * h * 3 / 2);
+  } else {
+    auto* format = format_owner.get();
+    const int stride = Field(format, OH_MD_KEY_VIDEO_STRIDE, 0), slice = Field(format, OH_MD_KEY_VIDEO_SLICE_HEIGHT, 0);
+    const int color = Field(format, OH_MD_KEY_PIXEL_FORMAT, -1);
+    const int left = Field(format, OH_MD_KEY_VIDEO_CROP_LEFT, 0), top = Field(format, OH_MD_KEY_VIDEO_CROP_TOP, 0);
+    const int capacity = OH_AVBuffer_GetCapacity(buffer); const uint8_t* base = OH_AVBuffer_GetAddr(buffer);
+    if (stride < w || slice < h || stride > 16384 || slice > 16384 || (stride & 1) || (slice & 1) ||
+        left < 0 || top < 0 || (left & 1) || (top & 1) || int64_t(left)+w > stride || int64_t(top)+h > slice ||
+        !base || attr.offset < 0 || attr.size < 0 || int64_t(attr.offset)+attr.size > capacity ||
+        int64_t(stride)*slice*3/2 > attr.size) return false;
+    base += attr.offset;
+    output = DecodedFrame(size_t(w)*h*3/2, w, h);
+    auto* y = output.MutableBuffer(); auto* uv = y+size_t(w)*h;
+    const auto* input_y = base + size_t(top)*stride + left;
+    const auto* input_uv = base + size_t(stride)*slice + size_t(top/2)*stride + left;
+    int result = -1;
+    if (color == AV_PIXEL_FORMAT_NV12) result = libyuv::NV12Copy(input_y, stride, input_uv, stride, y, w, uv, w, w, h);
+    else if (color == AV_PIXEL_FORMAT_NV21) result = libyuv::NV21ToNV12(input_y, stride, input_uv, stride, y, w, uv, w, w, h);
+    else if (color == AV_PIXEL_FORMAT_YUVI420) {
+      const auto* u = base + size_t(stride)*slice + size_t(top/2)*(stride/2) + left/2;
+      const auto* v = u + size_t(stride/2)*(slice/2);
+      result = libyuv::I420ToNV12(input_y, stride, u, stride/2, v, stride/2, y, w, uv, w, w, h);
+    }
+    if (result != 0) return false;
+  }
   output.SetDecodedWidth(w); output.SetDecodedHeight(h); output.SetCapturedTimestamp(pending.captured);
   output.SetReceivedTimestamp(pending.received); output.SetDecodedTimestamp(clock_->CurrentTimeUs());
   width_ = w; height_ = h;

@@ -284,7 +284,7 @@ target("media")
     add_includedirs("src/shared")
     if is_harmony then
         add_files("src/media/video/decode/harmony/*.cpp")
-        add_syslinks("native_media_codecbase", "native_media_core", "native_media_vdec", "hilog_ndk.z", {public = true})
+        add_syslinks("native_media_codecbase", "native_media_core", "native_media_vdec", "native_image", "native_window", "hilog_ndk.z", {public = true})
     end
     if is_os("windows") then
         local amf_sdk = get_config("AMD_AMF_SDK_DIR")
