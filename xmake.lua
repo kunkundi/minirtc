@@ -454,6 +454,13 @@ target("turn_policy_test")
     add_includedirs("src/api", "src/ice")
     add_packages("nlohmann_json")
 
+-- Pure adaptation-policy regression coverage; no ICE or media backend needed.
+target("video_adaptation_policy_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/video_adaptation_policy_test.cpp")
+    add_includedirs("src")
+
 target("turn_relay_probe")
     set_kind("binary")
     set_default(false)
