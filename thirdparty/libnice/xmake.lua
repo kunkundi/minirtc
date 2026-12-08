@@ -24,6 +24,9 @@ package("libnice")
         "13a325a6a178dde1aaa75181e21213530c9e794c52d5f74a592365191714d087")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "relay_protocol_0.1.24.patch"),
         "835f3f747d294e5c337e8ee602e1d806bab4a25f193c9b9b27d52b7e90fd4816")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "turn_channel_bind_0.1.24.patch"),
+        "6493c258143c6a34e34aa78d046959d10c83c2da5db509768ec883feeebf9daf")
+    add_configs("turn_channel_bind", {description = "Bound TURN channel renewal and authentication retries", default = true, type = "boolean", readonly = true})
     add_configs("relay_protocol", {description = "Report the selected local TURN transport", default = true, type = "boolean", readonly = true})
     add_configs("turn_udp_system_route_revision", {description = "Component-scoped TURN UDP gathering and relay transport selection", default = "3", type = "string", readonly = true})
     if is_plat("windows", "linux", "macosx") then

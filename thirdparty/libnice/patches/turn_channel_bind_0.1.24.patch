@@ -1,0 +1,357 @@
+diff --git a/socket/udp-turn.c b/socket/udp-turn.c
+index 7c30c21..a39b6e2 100644
+--- a/socket/udp-turn.c
++++ b/socket/udp-turn.c
+@@ -63,12 +63,13 @@ typedef struct {
+   StunMessage message;
+   uint8_t buffer[STUN_MAX_MESSAGE_SIZE];
+   StunTimer timer;
++  gboolean retried_stale_nonce;
+ } TURNMessage;
+ 
+ typedef struct {
+   NiceAddress peer;
+   uint16_t channel;
+-  gboolean renew;
++  gboolean renew; /* Queued for renewal, cleared when the request starts. */
+   GSource *timeout_source;
+ } ChannelBinding;
+ 
+@@ -145,10 +146,10 @@ static gboolean priv_retransmissions_tick (gpointer pointer);
+ static void priv_schedule_tick (UdpTurnPriv *priv);
+ static void priv_send_turn_message (UdpTurnPriv *priv, TURNMessage *msg);
+ static gboolean priv_send_create_permission (UdpTurnPriv *priv,
+-    const NiceAddress *peer);
++    const NiceAddress *peer, gboolean retried_stale_nonce);
+ static gboolean priv_send_channel_bind (UdpTurnPriv *priv,
+     uint16_t channel,
+-    const NiceAddress *peer);
++    const NiceAddress *peer, gboolean retried_stale_nonce);
+ static gboolean priv_add_channel_binding (UdpTurnPriv *priv,
+     const NiceAddress *peer);
+ static gboolean priv_forget_send_request_timeout (gpointer pointer);
+@@ -950,7 +951,7 @@ socket_send_message (NiceSocket *sock, const NiceAddress *to,
+     if (priv->compatibility == NICE_TURN_SOCKET_COMPATIBILITY_RFC5766 &&
+         !priv_has_permission_for_peer (priv, to)) {
+       if (!priv_has_sent_permission_for_peer (priv, to)) {
+-        if (!priv_send_create_permission (priv, to))
++        if (!priv_send_create_permission (priv, to, FALSE))
+           goto error;
+       }
+ 
+@@ -1141,10 +1142,10 @@ priv_binding_expired_timeout (gpointer data)
+ {
+   UdpTurnPriv *priv = (UdpTurnPriv *) data;
+   GList *i;
+-  GSource *source = NULL;
++  GSource *source = g_main_current_source ();
+ 
+   g_mutex_lock (&mutex);
+-  if (g_source_is_destroyed (g_main_current_source ())) {
++  if (g_source_is_destroyed (source)) {
+     nice_debug ("Source was destroyed. Avoided race condition in "
+                 "udp-turn.c:priv_permission_timeout");
+ 
+@@ -1158,7 +1159,9 @@ priv_binding_expired_timeout (gpointer data)
+   for (i = priv->channels ; i; i = i->next) {
+     ChannelBinding *b = i->data;
+     if (b->timeout_source == source) {
+-      priv->channels = g_list_remove (priv->channels, b);
++      priv->channels = g_list_delete_link (priv->channels, i);
++      g_source_unref (b->timeout_source);
++      b->timeout_source = NULL;
+       /* Make sure we don't free a currently being-refreshed binding */
+       if (priv->current_binding_msg && !priv->current_binding) {
+         union {
+@@ -1184,7 +1187,8 @@ priv_binding_expired_timeout (gpointer data)
+       }
+       /* In case the binding timed out before it could be processed, add it to
+          the pending list */
+-      priv_add_channel_binding (priv, &b->peer);
++      if (b->renew)
++        priv_add_channel_binding (priv, &b->peer);
+       g_free (b);
+       break;
+     }
+@@ -1232,7 +1236,7 @@ priv_binding_timeout (gpointer data)
+ 
+       /* Send renewal */
+       if (!priv->current_binding_msg)
+-        priv_send_channel_bind (priv, b->channel, &b->peer);
++        priv_process_pending_bindings (priv);
+       break;
+     }
+   }
+@@ -1269,6 +1273,34 @@ nice_udp_turn_socket_cache_realm_nonce_locked (NiceSocket *sock,
+ 
+ }
+ 
++/* An initial 401 challenge and one fresh nonce may advance a transaction.
++ * An authenticated 401 or a repeated 438 ends it. */
++static gboolean
++priv_can_retry_auth (UdpTurnPriv *priv, TURNMessage *request,
++    StunMessage *response, int *code)
++{
++  uint16_t realm_len, nonce_len, sent_len;
++  const uint8_t *nonce, *sent_nonce;
++
++  if (priv->username_len == 0 ||
++      stun_message_find_error (response, code) != STUN_MESSAGE_RETURN_SUCCESS ||
++      (*code != STUN_ERROR_UNAUTHORIZED && *code != STUN_ERROR_STALE_NONCE))
++    return FALSE;
++
++  nonce = stun_message_find (response, STUN_ATTRIBUTE_NONCE, &nonce_len);
++  if (!nonce || nonce_len == 0 || nonce_len >= 764 ||
++      !stun_message_find (response, STUN_ATTRIBUTE_REALM, &realm_len) ||
++      realm_len == 0 || realm_len >= 764)
++    return FALSE;
++
++  sent_nonce = stun_message_find (&request->message, STUN_ATTRIBUTE_NONCE, &sent_len);
++  if (*code == STUN_ERROR_UNAUTHORIZED)
++    return sent_nonce == NULL;
++
++  return sent_nonce && !request->retried_stale_nonce &&
++      (sent_len != nonce_len || memcmp (sent_nonce, nonce, nonce_len) != 0);
++}
++
+ void
+ nice_udp_turn_socket_cache_realm_nonce (NiceSocket *sock,
+     StunMessage *msg)
+@@ -1452,43 +1484,18 @@ nice_udp_turn_socket_parse_recv (NiceSocket *sock, NiceSocket **from_sock,
+             }
+ 
+             if (stun_message_get_class (&msg) == STUN_ERROR) {
+-              int code = -1;
+-              uint8_t *sent_realm = NULL;
+-              uint8_t *recv_realm = NULL;
+-              uint16_t sent_realm_len = 0;
+-              uint16_t recv_realm_len = 0;
+-
+-              sent_realm =
+-                  (uint8_t *) stun_message_find (
+-                      &priv->current_binding_msg->message,
+-                      STUN_ATTRIBUTE_REALM, &sent_realm_len);
+-              recv_realm =
+-                  (uint8_t *) stun_message_find (&msg,
+-                      STUN_ATTRIBUTE_REALM, &recv_realm_len);
+-
+-              /* check for unauthorized error response */
+-              if (stun_message_find_error (&msg, &code) ==
+-                  STUN_MESSAGE_RETURN_SUCCESS &&
+-                  (code == STUN_ERROR_STALE_NONCE ||
+-                      (code == STUN_ERROR_UNAUTHORIZED &&
+-                          !(recv_realm != NULL &&
+-                              recv_realm_len > 0 &&
+-                              recv_realm_len == sent_realm_len &&
+-                              sent_realm != NULL &&
+-                              memcmp (sent_realm, recv_realm,
+-                                  sent_realm_len) == 0)))) {
+-
+-                g_free (priv->current_binding_msg);
+-                priv->current_binding_msg = NULL;
++              int code;
++              gboolean retry = binding && priv_can_retry_auth (priv,
++                  priv->current_binding_msg, &msg, &code);
++
++              g_clear_pointer (&priv->current_binding_msg, g_free);
++              if (retry) {
+                 nice_udp_turn_socket_cache_realm_nonce_locked (sock, &msg);
+-                if (binding)
+-                  priv_send_channel_bind (priv, binding->channel,
+-                      &binding->peer);
+-              } else {
+-                g_free (priv->current_binding);
+-                priv->current_binding = NULL;
+-                g_free (priv->current_binding_msg);
+-                priv->current_binding_msg = NULL;
++                retry = priv_send_channel_bind (priv, binding->channel,
++                    &binding->peer, code == STUN_ERROR_STALE_NONCE);
++              }
++              if (!retry) {
++                g_clear_pointer (&priv->current_binding, g_free);
+                 priv_process_pending_bindings (priv);
+               }
+             } else if (stun_message_get_class (&msg) == STUN_RESPONSE) {
+@@ -1554,32 +1561,8 @@ nice_udp_turn_socket_parse_recv (NiceSocket *sock, NiceSocket **from_sock,
+ 
+             /* unathorized => resend with realm and nonce */
+             if (stun_message_get_class (&msg) == STUN_ERROR) {
+-              int code = -1;
+-              uint8_t *sent_realm = NULL;
+-              uint8_t *recv_realm = NULL;
+-              uint16_t sent_realm_len = 0;
+-              uint16_t recv_realm_len = 0;
+-
+-              sent_realm =
+-                  (uint8_t *) stun_message_find (
+-                      &current_create_permission_msg->message,
+-                      STUN_ATTRIBUTE_REALM, &sent_realm_len);
+-              recv_realm =
+-                  (uint8_t *) stun_message_find (&msg,
+-                      STUN_ATTRIBUTE_REALM, &recv_realm_len);
+-
+-              /* check for unauthorized error response */
+-              if (stun_message_find_error (&msg, &code) ==
+-                  STUN_MESSAGE_RETURN_SUCCESS &&
+-                  (code == STUN_ERROR_STALE_NONCE ||
+-                      (code == STUN_ERROR_UNAUTHORIZED &&
+-                          !(recv_realm != NULL &&
+-                              recv_realm_len > 0 &&
+-                              recv_realm_len == sent_realm_len &&
+-                              sent_realm != NULL &&
+-                              memcmp (sent_realm, recv_realm,
+-                                  sent_realm_len) == 0)))) {
+-
++              int code;
++              if (priv_can_retry_auth (priv, current_create_permission_msg, &msg, &code)) {
+                 priv->pending_permissions = g_list_delete_link (
+                     priv->pending_permissions, i);
+                 g_free (current_create_permission_msg);
+@@ -1587,7 +1570,7 @@ nice_udp_turn_socket_parse_recv (NiceSocket *sock, NiceSocket **from_sock,
+ 
+                 nice_udp_turn_socket_cache_realm_nonce_locked (sock, &msg);
+                 /* resend CreatePermission */
+-                priv_send_create_permission (priv, &to);
++                priv_send_create_permission (priv, &to, code == STUN_ERROR_STALE_NONCE);
+                 goto done;
+               }
+             }
+@@ -1655,7 +1638,7 @@ nice_udp_turn_socket_parse_recv (NiceSocket *sock, NiceSocket **from_sock,
+         if (priv->compatibility == NICE_TURN_SOCKET_COMPATIBILITY_RFC5766 &&
+                 !priv_has_permission_for_peer (priv, from)) {
+           if (!priv_has_sent_permission_for_peer (priv, from)) {
+-            priv_send_create_permission (priv, from);
++            priv_send_create_permission (priv, from, FALSE);
+           }
+         }
+ 
+@@ -1740,8 +1723,9 @@ priv_process_pending_bindings (UdpTurnPriv *priv)
+ 
+   while (priv->pending_bindings != NULL && ret == FALSE) {
+     NiceAddress *peer = priv->pending_bindings->data;
+-    ret = priv_add_channel_binding (priv, peer);
+-    priv->pending_bindings = g_list_remove (priv->pending_bindings, peer);
++    priv->pending_bindings = g_list_delete_link (priv->pending_bindings,
++        priv->pending_bindings);
++    ret = priv_add_channel_binding (priv, peer) && priv->current_binding != NULL;
+     nice_address_free (peer);
+   }
+ 
+@@ -1754,8 +1738,9 @@ priv_process_pending_bindings (UdpTurnPriv *priv)
+     for (i = priv->channels ; i; i = i->next) {
+       ChannelBinding *b = i->data;
+       if (b->renew) {
+-        priv_send_channel_bind (priv, b->channel, &b->peer);
+-        break;
++        b->renew = FALSE;
++        if (priv_send_channel_bind (priv, b->channel, &b->peer, FALSE))
++          break;
+       }
+     }
+   }
+@@ -1885,7 +1870,7 @@ priv_retransmissions_tick (gpointer pointer)
+   }
+ 
+   if (priv_retransmissions_tick_unlocked (priv) == FALSE) {
+-    if (priv->tick_source_channel_bind != NULL) {
++    if (priv->tick_source_channel_bind == g_main_current_source ()) {
+       g_source_destroy (priv->tick_source_channel_bind);
+       g_source_unref (priv->tick_source_channel_bind);
+       priv->tick_source_channel_bind = NULL;
+@@ -2012,7 +1997,7 @@ priv_send_turn_message (UdpTurnPriv *priv, TURNMessage *msg)
+ 
+ static gboolean
+ priv_send_create_permission(UdpTurnPriv *priv,
+-    const NiceAddress *peer)
++    const NiceAddress *peer, gboolean retried_stale_nonce)
+ {
+   guint msg_buf_len;
+   gssize res = 0;
+@@ -2022,6 +2007,8 @@ priv_send_create_permission(UdpTurnPriv *priv,
+     struct sockaddr addr;
+   } addr;
+ 
++  msg->retried_stale_nonce = retried_stale_nonce;
++
+   /* register this peer as being pening a permission (if not already pending) */
+   if (!priv_has_sent_permission_for_peer (priv, peer)) {
+     priv_add_sent_permission_for_peer (priv, peer);
+@@ -2079,7 +2066,7 @@ done:
+ 
+ static gboolean
+ priv_send_channel_bind (UdpTurnPriv *priv, uint16_t channel,
+-    const NiceAddress *peer)
++    const NiceAddress *peer, gboolean retried_stale_nonce)
+ {
+   uint32_t channel_attr = channel << 16;
+   size_t stun_len;
+@@ -2089,6 +2076,7 @@ priv_send_channel_bind (UdpTurnPriv *priv, uint16_t channel,
+   } sa;
+   TURNMessage *msg = g_new0 (TURNMessage, 1);
+ 
++  msg->retried_stale_nonce = retried_stale_nonce;
+   nice_address_copy_to_sockaddr (peer, &sa.addr);
+ 
+   if (!stun_agent_init_request (&priv->agent, &msg->message,
+@@ -2159,30 +2147,52 @@ priv_add_channel_binding (UdpTurnPriv *priv, const NiceAddress *peer)
+     struct sockaddr addr;
+   } sa;
+ 
++  gboolean use_channels =
++      priv->compatibility == NICE_TURN_SOCKET_COMPATIBILITY_DRAFT9 ||
++      priv->compatibility == NICE_TURN_SOCKET_COMPATIBILITY_RFC5766;
++
+   nice_address_copy_to_sockaddr (peer, &sa.addr);
+ 
+-  if (priv->current_binding) {
+-    NiceAddress * pending= nice_address_new ();
++  if (use_channels) {
++    for (GList *i = priv->channels; i; i = i->next) {
++      ChannelBinding *binding = i->data;
++      if (nice_address_equal (&binding->peer, peer))
++        return TRUE;
++    }
++  }
++
++  if (priv->current_binding || (use_channels && priv->current_binding_msg)) {
++    NiceAddress *pending;
++    if (use_channels) {
++      if (priv->current_binding && nice_address_equal (&priv->current_binding->peer, peer))
++        return FALSE;
++      for (GList *i = priv->pending_bindings; i; i = i->next) {
++        if (nice_address_equal (i->data, peer))
++          return FALSE;
++      }
++    }
++    pending = nice_address_new ();
+     *pending = *peer;
+     priv->pending_bindings = g_list_append (priv->pending_bindings, pending);
+     return FALSE;
+   }
+ 
+-  if (priv->compatibility == NICE_TURN_SOCKET_COMPATIBILITY_DRAFT9 ||
+-      priv->compatibility == NICE_TURN_SOCKET_COMPATIBILITY_RFC5766) {
++  if (use_channels) {
+     uint16_t channel = 0x4000;
+     GList *i = priv->channels;
+-    for (; i; i = i->next) {
++
++    while (i) {
+       ChannelBinding *b = i->data;
+       if (channel == b->channel) {
+-        i = priv->channels;
+         channel++;
+-        continue;
++        i = priv->channels;
++      } else {
++        i = i->next;
+       }
+     }
+ 
+-    if (channel >= 0x4000 && channel < 0xffff) {
+-      gboolean ret = priv_send_channel_bind (priv, channel, peer);
++    if (channel <= 0x7fff) {
++      gboolean ret = priv_send_channel_bind (priv, channel, peer, FALSE);
+       if (ret) {
+         priv->current_binding = g_new0 (ChannelBinding, 1);
+         priv->current_binding->channel = channel;
