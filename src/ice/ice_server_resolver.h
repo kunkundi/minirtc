@@ -62,6 +62,15 @@ inline std::vector<std::string> ResolveTurnServerAddresses(
 
 inline std::vector<IceServerEndpoint> ResolveTurnServerEndpoints(
     const IceServerConfiguration& config, MiniRtcTurnMode mode) {
+  if (config.proxy) {
+    std::vector<IceServerEndpoint> result;
+    if (!config.Fresh()) return result;
+    const bool have_tls = std::any_of(config.servers.begin(), config.servers.end(),
+        [](const auto& endpoint) { return endpoint.turn && endpoint.tls; });
+    for (const auto& server : config.servers)
+      if (server.turn && server.tcp && (!have_tls || server.tls)) result.push_back(server);
+    return result;
+  }
   std::map<std::string, std::vector<std::string>> hosts;
   std::vector<const IceServerEndpoint*> endpoints;
   for (const auto& server : config.servers) {

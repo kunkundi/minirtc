@@ -7,6 +7,8 @@
 #ifndef _WS_CLIENT_H_
 #define _WS_CLIENT_H_
 
+#include "../common/network_proxy.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -56,7 +58,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
  public:
   WsClient(std::function<void(const std::string&)> on_receive_msg_cb,
            std::function<void(WsStatus)> on_ws_status_cb, std::string proxy_uri = {},
-           std::function<void()> on_connect_failure = {});
+           std::function<void()> on_connect_failure = {}, NetworkProxyPtr network_proxy = {});
 
   ~WsClient();
 
@@ -64,6 +66,8 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   void Shutdown();
 
   int Connect(const std::string& uri);
+  // Install before Connect. A probe completes once and never starts login or retries.
+  void SetProbeCallback(std::function<void(int)> callback) { probe_callback_ = std::move(callback); }
 
   int ReConnect();
 
@@ -105,6 +109,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
 
   void OnMessage(websocketpp::connection_hdl hdl, client::message_ptr msg);
 
+  static void* CreateTurnTlsContext();
  private:
   static void LoadTlsSystemRootCertificates(SSL_CTX* ssl_ctx);
 
@@ -187,6 +192,10 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   std::mutex shutdown_mtx_;
 
   const std::string proxy_uri_;
+  const NetworkProxyPtr network_proxy_;
+  std::function<void(int)> probe_callback_;
+  bool probe_reported_ = false;
+  int socks_status_ = 0;
   std::string uri_;
   std::shared_ptr<CallbackQueue> callbacks_ = std::make_shared<CallbackQueue>();
   std::thread callback_thread_;

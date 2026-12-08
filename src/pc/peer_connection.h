@@ -56,6 +56,7 @@ typedef struct {
   const char* cfg_path;
 
   std::string signaling_proxy;
+  NetworkProxyPtr network_proxy;
   const char* signal_server_ip;
   int signal_server_port;
   bool hardware_acceleration;
@@ -213,6 +214,7 @@ class PeerConnection {
   std::string cfg_signal_server_ip_;
   std::string cfg_signal_server_port_;
   std::optional<IceServerConfiguration> legacy_turn_config_;
+  NetworkProxyPtr network_proxy_;
   bool per_connection_ice_config_ = false;
   std::string cfg_hardware_acceleration_;
   std::string cfg_native_video_output_;

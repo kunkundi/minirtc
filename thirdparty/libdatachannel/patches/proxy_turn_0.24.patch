@@ -1,0 +1,26 @@
+diff --git a/src/impl/icetransport.cpp b/src/impl/icetransport.cpp
+index 5d77dfb..ff7baae 100644
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -609,6 +609,21 @@ void IceTransport::addIceServer(IceServer server) {
+ 	if (server.port == 0)
+ 		server.port = server.relayType == IceServer::RelayType::TurnTls ? 5349 : 3478;
+ 
++	// With an explicit proxy, libnice sends the original relay hostname in
++	// CONNECT. Resolving it here would bypass the proxy's DNS and domain ACL.
++	guint proxyType = NICE_PROXY_TYPE_NONE;
++	g_object_get(mNiceAgent.get(), "proxy-type", &proxyType, nullptr);
++	if (proxyType != NICE_PROXY_TYPE_NONE) {
++		if ((server.relayType != IceServer::RelayType::TurnTcp &&
++             server.relayType != IceServer::RelayType::TurnTls) ||
++		    !nice_agent_set_relay_info(mNiceAgent.get(), mStreamId, 1,
++		                               server.hostname.c_str(), server.port,
++		                               server.username.c_str(), server.password.c_str(),
++		                               server.relayType == IceServer::RelayType::TurnTls ? NICE_RELAY_TYPE_TURN_TLS : NICE_RELAY_TYPE_TURN_TCP))
++			throw std::runtime_error("Failed to register proxied TURN/TCP relay");
++		return;
++	}
++
+ 	struct addrinfo hints = {};
+ 	hints.ai_family = AF_UNSPEC;
+ 	hints.ai_socktype =

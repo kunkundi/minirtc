@@ -424,6 +424,26 @@ bool IsTrustError(int error) {
 
 }  // namespace
 
+void* WsClient::CreateTurnTlsContext() {
+  auto ctx = SSL_CTX_new(TLS_client_method());
+  if (!ctx) return nullptr;
+  try {
+    LoadTlsSystemRootCertificates(ctx);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, [](int verified, X509_STORE_CTX* store) -> int {
+      if (verified) return 1;
+      auto* ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx()));
+      const char* name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+      return name && VerifyTlsWithSystemTrust(store, std::string("wss://") + name);
+    });
+#endif
+    return ctx;
+  } catch (...) {
+    SSL_CTX_free(ctx);
+    return nullptr;
+  }
+}
+
 void WsClient::LoadTlsSystemRootCertificates(SSL_CTX* ssl_ctx) {
   if (!ssl_ctx) {
     LOG_WARN("Unable to load system certificates: no SSL context");

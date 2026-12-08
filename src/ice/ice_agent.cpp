@@ -79,7 +79,7 @@ bool AddTurnRelay(NiceAgent* agent, guint stream_id, const std::string& address,
   const gboolean accepted = nice_agent_set_relay_info(
       agent, stream_id, NICE_COMPONENT_TYPE_RTP, address.c_str(), port,
       username.c_str(), password.c_str(), type);
-  const char* transport = type == NICE_RELAY_TYPE_TURN_UDP ? "UDP" : "TCP";
+  const char* transport = type == NICE_RELAY_TYPE_TURN_TLS ? "TLS" : type == NICE_RELAY_TYPE_TURN_UDP ? "UDP" : "TCP";
 
   if (accepted) {
     LOG_DEBUG("Registered TURN/{} relay [{}:{}]", transport, address, port);
@@ -429,12 +429,22 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       nice_agent_set_stream_name(agent, stream_id_, "video");
     }
 
+    if (const auto& proxy = ice_config_.proxy) {
+      LOG_INFO("ICE relay-only via {} proxy, port {}", proxy->socks5 ? "SOCKS5" : "HTTP", proxy->port);
+      const auto addresses = ResolveTurnServerAddresses(proxy->host);
+      // An unresolved proxy must fail closed; libnice also enforces this.
+      g_object_set(agent, "proxy-type", proxy->socks5 ? NICE_PROXY_TYPE_SOCKS5 : NICE_PROXY_TYPE_HTTP,
+                   "proxy-ip", addresses.empty() ? "" : addresses.front().c_str(),
+                   "proxy-port", static_cast<guint>(proxy->port),
+                   "proxy-username", proxy->username.empty() ? nullptr : proxy->username.c_str(),
+                   "proxy-password", proxy->password.empty() ? nullptr : proxy->password.c_str(), nullptr);
+    }
     if (turn_mode_ != MiniRtcTurnDisabled) {
       bool relay_registered = false;
       for (const auto& server :
            ResolveTurnServerEndpoints(ice_config_, turn_mode_)) {
         const auto type =
-            server.tcp ? NICE_RELAY_TYPE_TURN_TCP : NICE_RELAY_TYPE_TURN_UDP;
+            server.tls ? NICE_RELAY_TYPE_TURN_TLS : server.tcp ? NICE_RELAY_TYPE_TURN_TCP : NICE_RELAY_TYPE_TURN_UDP;
         relay_registered |=
             AddTurnRelay(agent, stream_id_, server.host, server.port,
                          server.username, server.password, type);

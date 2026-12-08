@@ -1,5 +1,7 @@
 #include "ws_client.h"
 
+#include "socks5_handshake.h"
+
 #include <algorithm>
 #include <chrono>
 #include <iostream>
@@ -13,6 +15,7 @@
 #include <utility>
 
 #include "log.h"
+#include "minirtc.h"
 
 namespace minirtc {
 
@@ -24,12 +27,13 @@ std::atomic<uint64_t> next_diagnostic_id{0};
 
 WsClient::WsClient(std::function<void(const std::string&)> on_receive_msg_cb,
                    std::function<void(WsStatus)> on_ws_status_cb, std::string proxy_uri,
-                   std::function<void()> on_connect_failure)
+                   std::function<void()> on_connect_failure, NetworkProxyPtr network_proxy)
     :
 #ifndef NDEBUG
       diagnostic_id_(++next_diagnostic_id),
 #endif
-      proxy_uri_(std::move(proxy_uri)),
+      proxy_uri_(network_proxy ? "http://" + network_proxy->authority : std::move(proxy_uri)),
+      network_proxy_(std::move(network_proxy)),
       on_receive_msg_(on_receive_msg_cb), on_ws_status_(on_ws_status_cb),
       on_connect_failure_(std::move(on_connect_failure)) {}
 
@@ -527,6 +531,7 @@ int WsClient::Connect(const std::string& uri) {
 #endif
     m_endpoint_ = endpoint;
   }
+  socks_status_ = 0;
   SetStatus(WsOpening);
 
   RegisterHandlers();
@@ -552,6 +557,17 @@ int WsClient::Connect(const std::string& uri) {
           "[" + target->get_host() + "]", target->get_port(), target->get_resource()));
     }
     con->set_proxy(proxy_uri_, ec);
+    if (!ec && network_proxy_ && network_proxy_->socks5) {
+      con->set_proxy_handshake([weak = weak_from_this(), proxy = network_proxy_, host = target->get_host(),
+                                port = target->get_port()](auto& socket, auto done) {
+        std::make_shared<Socks5Handshake>(socket, proxy, host, port,
+            [weak, done](std::error_code ec, int code) {
+              if (auto self = weak.lock()) self->socks_status_ = code;
+              done(ec);
+            })->Start();
+      });
+    } else if (!ec && network_proxy_ && !network_proxy_->username.empty())
+      con->set_proxy_basic_auth(network_proxy_->username, network_proxy_->password, ec);
   }
   if (ec || !con) {
 #ifndef NDEBUG
@@ -934,6 +950,10 @@ void WsClient::OnOpen(client* c, websocketpp::connection_hdl hdl) {
   if (shutdown_ || c != GetTransport().endpoint.get()) {
     return;
   }
+  if (probe_callback_) {
+    if (!probe_reported_) { probe_reported_ = true; probe_callback_(MiniRtcProxyWssReady); }
+    return;
+  }
   LOG_INFO("WebSocket connection opened");
 #ifndef NDEBUG
   TraceSignal("websocket_open");
@@ -952,6 +972,17 @@ void WsClient::OnFail(client* c, websocketpp::connection_hdl hdl) {
     return;
   }
   auto con = c->get_con_from_hdl(hdl);
+  if (con && con->get_proxy_status() >= 300)
+    LOG_WARN("Signaling proxy CONNECT rejected: HTTP {}", con->get_proxy_status());
+  if (probe_callback_) {
+    if (!probe_reported_) {
+      probe_reported_ = true;
+      const int http = con ? con->get_proxy_status() : 0;
+      probe_callback_(http >= 300 ? http : socks_status_ ? socks_status_ : tls_failure_count_.load() ? MiniRtcProxyCertificateFailed :
+          MiniRtcProxyConnectionFailed);
+    }
+    return;
+  }
   std::string error_msg = con ? con->get_ec().message() : "unknown";
   websocketpp::lib::error_code ec =
       con ? con->get_ec() : websocketpp::lib::error_code();
@@ -1024,6 +1055,7 @@ void WsClient::OnFail(client* c, websocketpp::connection_hdl hdl) {
 }
 
 void WsClient::OnClose(client* c, websocketpp::connection_hdl hdl) {
+  if (probe_callback_) return;
   if (c != GetTransport().endpoint.get()) {
     return;
   }
@@ -1098,6 +1130,7 @@ bool WsClient::OnPong(websocketpp::connection_hdl hdl, std::string msg) {
 }
 
 void WsClient::OnMessage(websocketpp::connection_hdl hdl, client::message_ptr msg) {
+  if (probe_callback_) return;
   {
     std::lock_guard lock(ping_mtx_);
     const auto transport = GetTransport();

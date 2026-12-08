@@ -1,0 +1,71 @@
+diff --git a/websocketpp/transport/asio/connection.hpp b/websocketpp/transport/asio/connection.hpp
+index 57dda74..905e7cc 100644
+--- a/websocketpp/transport/asio/connection.hpp
++++ b/websocketpp/transport/asio/connection.hpp
+@@ -264,6 +264,10 @@ public:
+         if (ec) { throw exception(ec); }
+     }
+ 
++    typedef lib::function<void(lib::asio::ip::tcp::socket &, init_handler)> proxy_handshake_handler;
++    void set_proxy_handshake(proxy_handshake_handler h) { m_proxy_handshake = h; }
++    int get_proxy_status() const { return m_proxy_status; }
++
+     std::string const & get_proxy() const {
+         return m_proxy;
+     }
+@@ -606,13 +610,6 @@ protected:
+             return;
+         }
+ 
+-        m_proxy_data->write_buf = m_proxy_data->req.raw();
+-
+-        m_bufs.push_back(lib::asio::buffer(m_proxy_data->write_buf.data(),
+-                                           m_proxy_data->write_buf.size()));
+-
+-        m_alog->write(log::alevel::devel,m_proxy_data->write_buf);
+-
+         // Set a timer so we don't wait forever for the proxy to respond
+         m_proxy_data->timer = this->set_timer(
+             m_proxy_data->timeout_proxy,
+@@ -624,6 +621,20 @@ protected:
+             )
+         );
+ 
++        if (m_proxy_handshake) {
++            auto self = get_shared();
++            m_proxy_handshake(socket_con_type::get_next_layer(), [self, callback](lib::error_code ec) {
++                if (lib::asio::is_neg(self->m_proxy_data->timer->expires_from_now())) return;
++                self->m_proxy_data->timer->cancel();
++                if (ec) { callback(ec); return; }
++                self->m_proxy_data.reset();
++                self->post_init(callback);
++            });
++            return;
++        }
++        m_proxy_data->write_buf = m_proxy_data->req.raw();
++        m_bufs.push_back(lib::asio::buffer(m_proxy_data->write_buf));
++        // The request may contain Proxy-Authorization.
+         // Send proxy request
+         if (config::enable_multithreading) {
+             lib::asio::async_write(
+@@ -783,9 +794,9 @@ protected:
+                 return;
+             }
+ 
+-            m_alog->write(log::alevel::devel,m_proxy_data->res.raw());
++            m_proxy_status = static_cast<int>(m_proxy_data->res.get_status_code());
+ 
+-            if (m_proxy_data->res.get_status_code() != http::status_code::ok) {
++            if (m_proxy_status < 200 || m_proxy_status >= 300) {
+                 // got an error response back
+                 // TODO: expose this error in a programmatically accessible way?
+                 // if so, see below for an option on how to do this.
+@@ -1168,6 +1179,8 @@ private:
+         timer_ptr timer;
+     };
+ 
++    proxy_handshake_handler m_proxy_handshake;
++    int m_proxy_status = 0;
+     std::string m_proxy;
+     lib::shared_ptr<proxy_data> m_proxy_data;
+ 

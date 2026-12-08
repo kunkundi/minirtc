@@ -73,7 +73,9 @@ enum MiniRtcConnectionStatus {
   /// The signaling server could not find the target ID.
   MiniRtcConnectionNoSuchTransmissionId,
   /// The target exists but is not available for joining.
-  MiniRtcConnectionRemoteUnavailable
+  MiniRtcConnectionRemoteUnavailable,
+  /// The enabled network proxy produced no usable local TURN relay candidate.
+  MiniRtcConnectionProxyRelayUnavailable
 };
 
 /// Signaling connection/login events; MiniRtcInit() does not wait for these events.
@@ -768,6 +770,30 @@ MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithLogDirectory(
 /// Create with an explicit video preference in direct settings mode.
 MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(
     const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec);
+
+/// Full ID-session proxy. Strings are copied at creation. Credentials are optional.
+enum { MiniRtcNetworkProxyVersion = 1 };
+typedef struct MiniRtcNetworkProxy {
+  size_t struct_size;
+  uint32_t version;
+  const char* url;
+  const char* username;
+  const char* password;
+} MiniRtcNetworkProxy;
+
+/// Blocking draft check. Opens one verified WSS connection without registering an ID.
+enum MiniRtcProxyCheckResult {
+  MiniRtcProxyWssReady = 0, MiniRtcProxyInvalid = -1, MiniRtcProxyConnectionFailed = -2,
+  MiniRtcProxyCertificateFailed = -3, MiniRtcProxyTimeout = -4
+};
+/// A positive result is the HTTP status of a refused CONNECT. SOCKS5 failures
+/// return -1000 minus the protocol status (method, authentication, or CONNECT).
+MINIRTC_API int MiniRtcCheckNetworkProxy(const MiniRtcNetworkProxy* config, const char* host, int port);
+MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithNetworkProxy(
+    const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec,
+    const MiniRtcNetworkProxy* config);
+MINIRTC_API int MiniRtcNormalizeNetworkProxy(const char* input, size_t size,
+    char* output, size_t capacity);
 
 /// Create a peer whose signaling connections use an HTTP CONNECT proxy.
 /// Empty proxy selects direct signaling. Returns nullptr for invalid proxy text.

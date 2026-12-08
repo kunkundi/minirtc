@@ -354,6 +354,7 @@ int IceTransport::SetLocalCapabilities(
 int IceTransport::InitIceTransmission(
     const IceServerConfiguration& ice_config) {
   if (!direct_policy_.enabled() && !ice_config.Fresh()) return -1;
+  using_network_proxy_ = static_cast<bool>(ice_config.proxy);
   ice_agent_ = std::make_unique<IceAgent>(
       offer_peer_, use_trickle_ice_, use_reliable_ice_, turn_mode_,
       enable_srtp_, ice_config, direct_policy_);
@@ -547,6 +548,12 @@ void IceTransport::OnGatheringDone(NiceAgent* agent, guint stream_id,
     if (ice_ws_transport_) {
       ice_ws_transport_->Send(message.dump());
     }
+  }
+
+  if (using_network_proxy_ && relay_count == 0) {
+    LOG_WARN("Proxy TURN gathering completed without a relay candidate");
+    on_ice_status_change_("proxy_relay_unavailable", remote_user_id_);
+    return;
   }
 
   if (!use_trickle_ice_) {

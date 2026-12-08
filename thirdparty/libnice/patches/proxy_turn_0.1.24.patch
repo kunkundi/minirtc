@@ -1,0 +1,863 @@
+diff --git a/agent/agent-priv.h b/agent/agent-priv.h
+index 93a29a8..f91f110 100644
+--- a/agent/agent-priv.h
++++ b/agent/agent-priv.h
+@@ -270,7 +270,7 @@ agent_uses_routed_turn_udp (const NiceAgent *agent, NiceRelayType type)
+ 
+ NiceSocket * agent_create_tcp_turn_socket (NiceAgent *agent,
+     NiceStream *stream, NiceComponent *component, NiceSocket *nicesock,
+-    NiceAddress *server, NiceRelayType type, gboolean reliable_tcp);
++    NiceAddress *server, const gchar *hostname, NiceRelayType type, gboolean reliable_tcp);
+ 
+ typedef gboolean (*NiceTimeoutLockedCallback)(NiceAgent *agent,
+     gpointer user_data);
+diff --git a/agent/agent.c b/agent/agent.c
+index 941db98..75015f3 100644
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -3064,7 +3064,7 @@ stun_server_resolved_cb (GObject *src, GAsyncResult *result,
+ NiceSocket *
+ agent_create_tcp_turn_socket (NiceAgent *agent, NiceStream *stream,
+     NiceComponent *component, NiceSocket *nicesock,
+-    NiceAddress *server, NiceRelayType type, gboolean reliable_tcp)
++    NiceAddress *server, const gchar *hostname, NiceRelayType type, gboolean reliable_tcp)
+ {
+   NiceAddress proxy_server;
+   NiceAddress local_address = nicesock->addr;
+@@ -3083,10 +3083,10 @@ agent_create_tcp_turn_socket (NiceAgent *agent, NiceStream *stream,
+     if (nicesock) {
+       _priv_set_socket_tos (agent, nicesock, stream->tos);
+       if (agent->proxy_type == NICE_PROXY_TYPE_SOCKS5) {
+-        nicesock = nice_socks5_socket_new (nicesock, server,
++        nicesock = nice_socks5_socket_new (nicesock, server, hostname,
+             agent->proxy_username, agent->proxy_password);
+       } else if (agent->proxy_type == NICE_PROXY_TYPE_HTTP){
+-        nicesock = nice_http_socket_new (nicesock, server,
++        nicesock = nice_http_socket_new (nicesock, server, hostname,
+             agent->proxy_username, agent->proxy_password,
+             agent->proxy_extra_headers);
+       } else {
+@@ -3096,7 +3096,7 @@ agent_create_tcp_turn_socket (NiceAgent *agent, NiceStream *stream,
+     }
+   }
+ 
+-  if (nicesock == NULL) {
++  if (nicesock == NULL && agent->proxy_type == NICE_PROXY_TYPE_NONE) {
+     nicesock = nice_tcp_bsd_socket_new (agent->main_context, &local_address,
+         server, reliable_tcp);
+ 
+@@ -3111,7 +3111,10 @@ agent_create_tcp_turn_socket (NiceAgent *agent, NiceStream *stream,
+   nice_socket_set_writable_callback (nicesock, _tcp_sock_is_writable,
+       component);
+ 
+-  if (type ==  NICE_RELAY_TYPE_TURN_TLS &&
++  if (type == NICE_RELAY_TYPE_TURN_TLS && agent->compatibility == NICE_COMPATIBILITY_RFC5245) {
++    nicesock = nice_turn_tls_socket_new (nicesock, server, hostname);
++    if (nicesock == NULL) return NULL;
++  } else if (type == NICE_RELAY_TYPE_TURN_TLS &&
+       agent->compatibility == NICE_COMPATIBILITY_GOOGLE) {
+     nicesock = nice_pseudossl_socket_new (nicesock,
+         NICE_PSEUDOSSL_SOCKET_COMPATIBILITY_GOOGLE);
+@@ -3181,7 +3184,7 @@ priv_add_new_candidate_discovery_turn (NiceAgent *agent,
+     }
+ 
+     cdisco->nicesock = agent_create_tcp_turn_socket (agent, stream,
+-        component, nicesock, &turn->server, turn->type, reliable_tcp);
++        component, nicesock, &turn->server, turn->server_address, turn->type, reliable_tcp);
+     if (!cdisco->nicesock) {
+       goto skip;
+     }
+@@ -3509,15 +3512,26 @@ nice_agent_set_relay_info(NiceAgent *agent,
+ 
+   turn = turn_server_new (server_ip, server_port, username, password, type);
+ 
+-  nice_debug ("Agent %p: added relay server [%s]:%d of type %d to s/c %d/%d "
+-      "with user/pass : %s -- %s", agent, server_ip, server_port, type,
+-      stream_id, component_id, username,
+-      nice_debug_is_verbose() ? password : "****");
++  nice_debug ("Agent %p: added relay server [%s]:%d of type %d to s/c %d/%d",
++      agent, server_ip, server_port, type, stream_id, component_id);
+ 
+   /* The turn server preference (used to setup its priority in the
+    * conncheck) is simply its position in the list. The preference must
+    * be unique for each one.
+    */
++  /* A proxied stream gets its peer address from the CONNECT target. Keep
++   * the hostname for the wire and use the proxy address family for local
++   * interface selection, without doing destination DNS on this machine. */
++  if (agent->proxy_type != NICE_PROXY_TYPE_NONE && type != NICE_RELAY_TYPE_TURN_UDP &&
++      turn->server_address != NULL) {
++    if (agent->proxy_ip == NULL ||
++        !nice_address_set_from_string (&turn->server, agent->proxy_ip)) {
++      turn_server_unref (turn);
++      ret = FALSE;
++      goto done;
++    }
++    nice_address_set_port (&turn->server, server_port);
++  }
+   turn->preference = length;
+   component->turn_servers = g_list_append (component->turn_servers, turn);
+ 
+diff --git a/agent/agent.h b/agent/agent.h
+index 40edc75..54965d3 100644
+--- a/agent/agent.h
++++ b/agent/agent.h
+@@ -1829,6 +1829,10 @@ nice_agent_get_sockets (NiceAgent *agent, guint stream_id, guint component_id);
+ GSocketControlMessage *
+ nice_message_extra_data_get_tos (NiceMessageExtraData *exdata);
+ 
++/* Return an owned OpenSSL SSL_CTX with application trust anchors. */
++typedef gpointer (*NiceTurnTlsContextFactory) (void);
++void nice_turn_tls_set_context_factory (NiceTurnTlsContextFactory factory);
++
+ G_END_DECLS
+ 
+ #endif /* __LIBNICE_AGENT_H__ */
+diff --git a/agent/conncheck.c b/agent/conncheck.c
+index ff00d28..e79e55b 100644
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -3178,14 +3178,13 @@ int conn_check_send (NiceAgent *agent, CandidateCheckPair *pair)
+     nice_address_to_string (&pair->remote->addr, tmpbuf2);
+     nice_debug ("Agent %p : STUN-CC REQ [%s]:%u --> [%s]:%u, socket=%u, "
+         "pair=%p (c-id:%u), tie=%llu, username='%.*s' (%" G_GSIZE_FORMAT "), "
+-        "password='%.*s' (%" G_GSIZE_FORMAT "), prio=%08x, %s.", agent,
++        "prio=%08x, %s.", agent,
+ 	     tmpbuf1, nice_address_get_port (&pair->local->addr),
+ 	     tmpbuf2, nice_address_get_port (&pair->remote->addr),
+              pair->sockptr->fileno ? g_socket_get_fd(pair->sockptr->fileno) : -1,
+ 	     pair, pair->component_id,
+ 	     (unsigned long long)agent->tie_breaker,
+         (int) uname_len, uname, uname_len,
+-        (int) password_len, password, password_len,
+         pair->stun_priority,
+         controlling ? "controlling" : "controlled");
+   }
+@@ -4288,10 +4287,13 @@ static void priv_handle_turn_alternate_server (NiceAgent *agent,
+           continue;
+         }
+         d->nicesock = agent_create_tcp_turn_socket (agent, stream, component,
+-            d->nicesock, &d->server, d->turn->type,
++            d->nicesock, &d->server, NULL, d->turn->type,
+             nice_socket_is_reliable (d->nicesock));
+ 
+-        nice_component_attach_socket (component, d->nicesock);
++        if (d->nicesock)
++          nice_component_attach_socket (component, d->nicesock);
++        else
++          d->done = TRUE;
+       }
+     }
+   }
+@@ -4762,7 +4764,7 @@ static bool conncheck_stun_validater (StunAgent *agent,
+       if (msn_msoc_nice_compatibility)
+         g_free (ufrag);
+ 
+-      stun_debug ("Found valid username, returning password: '%s'", *password);
++      stun_debug ("Found valid username");
+       return TRUE;
+     }
+ 
+diff --git a/nice/libnice.sym b/nice/libnice.sym
+index 66c6ace..20473d0 100644
+--- a/nice/libnice.sym
++++ b/nice/libnice.sym
+@@ -59,6 +59,7 @@ nice_agent_send
+ nice_agent_send_messages_nonblocking
+ nice_agent_set_port_range
+ nice_agent_set_relay_info
++nice_turn_tls_set_context_factory
+ nice_agent_set_remote_candidates
+ nice_agent_set_remote_credentials
+ nice_agent_set_local_credentials
+diff --git a/socket/http.c b/socket/http.c
+index fded16a..117084b 100644
+--- a/socket/http.c
++++ b/socket/http.c
+@@ -107,7 +107,7 @@ _append_extra_header (gpointer key, gpointer value, gpointer user_data)
+ 
+ NiceSocket *
+ nice_http_socket_new (NiceSocket *base_socket,
+-    NiceAddress *addr, gchar *username, gchar *password,
++    NiceAddress *addr, const gchar *hostname, gchar *username, gchar *password,
+     GHashTable *extra_headers)
+ {
+   HttpPriv *priv;
+@@ -143,23 +143,27 @@ nice_http_socket_new (NiceSocket *base_socket,
+     {
+       gchar *msg = NULL;
+       GString *str = NULL;
+-      gchar host[INET6_ADDRSTRLEN];
++      gchar numeric[INET6_ADDRSTRLEN];
++      gchar *host;
+       gint port = nice_address_get_port (&priv->addr);
+       GOutputVector local_bufs;
+       NiceOutputMessage local_messages;
+ 
+-      nice_address_to_string (&priv->addr, host);
++      nice_address_to_string (&priv->addr, numeric);
++      host = hostname ? g_strdup (hostname) : nice_address_ip_version (addr) == 6 ?
++          g_strdup_printf ("[%s]", numeric) : g_strdup (numeric);
+ 
+       str = g_string_new (NULL);
+-      g_string_printf (str, "CONNECT %s:%d HTTP/1.0\r\n"
+-          "Host: %s\r\n"
++      g_string_printf (str, "CONNECT %s:%d HTTP/1.1\r\n"
++          "Host: %s:%d\r\n"
+           "User-Agent: %s\r\n"
+           "Content-Length: 0\r\n"
+           "Proxy-Connection: Keep-Alive\r\n"
+           "Connection: Keep-Alive\r\n"
+           "Cache-Control: no-cache\r\n"
+           "Pragma: no-cache\r\n",
+-          host, port, host, HTTP_USER_AGENT);
++          host, port, host, port, HTTP_USER_AGENT);
++      g_free (host);
+ 
+       if (extra_headers) {
+         g_hash_table_foreach (extra_headers, _append_extra_header, str);
+@@ -383,9 +387,7 @@ socket_recv_messages (NiceSocket *sock,
+     goto not_enough_data;
+ 
+ retry:
+-  nice_debug ("Receiving from HTTP proxy (state %d) : %" G_GSSIZE_FORMAT " \n"
+-      "'%s'", priv->state, priv->recv_buf_fill,
+-      priv->recv_buf + priv->recv_buf_pos);
++
+ 
+   switch (priv->state) {
+     case HTTP_STATE_INIT:
+diff --git a/socket/http.h b/socket/http.h
+index b2df362..6315172 100644
+--- a/socket/http.h
++++ b/socket/http.h
+@@ -45,7 +45,7 @@ G_BEGIN_DECLS
+ 
+ NiceSocket *
+ nice_http_socket_new (NiceSocket *base_socket,
+-    NiceAddress *addr, gchar *username, gchar *password,
++    NiceAddress *addr, const gchar *hostname, gchar *username, gchar *password,
+     GHashTable *extra_headers);
+ 
+ 
+diff --git a/socket/meson.build b/socket/meson.build
+index e6da31d..f799856 100644
+--- a/socket/meson.build
++++ b/socket/meson.build
+@@ -5,6 +5,7 @@ socket_sources = [
+   'tcp-active.c',
+   'tcp-passive.c',
+   'pseudossl.c',
++  'turn-tls.c',
+   'socks5.c',
+   'http.c',
+   'udp-turn.c',
+diff --git a/socket/socket.c b/socket/socket.c
+index bda7fe4..d34fdf7 100644
+--- a/socket/socket.c
++++ b/socket/socket.c
+@@ -465,6 +465,8 @@ nice_socket_type_to_string (NiceSocketType type)
+       return "udp";
+     case NICE_SOCKET_TYPE_TCP_BSD:
+       return "tcp";
++    case NICE_SOCKET_TYPE_TURN_TLS:
++      return "turn-tls";
+     case NICE_SOCKET_TYPE_PSEUDOSSL:
+       return "ssl";
+     case NICE_SOCKET_TYPE_HTTP:
+diff --git a/socket/socket.h b/socket/socket.h
+index 45cdbf4..e9c5f84 100644
+--- a/socket/socket.h
++++ b/socket/socket.h
+@@ -59,6 +59,7 @@ typedef enum {
+   NICE_SOCKET_TYPE_UDP_BSD,
+   NICE_SOCKET_TYPE_TCP_BSD,
+   NICE_SOCKET_TYPE_PSEUDOSSL,
++  NICE_SOCKET_TYPE_TURN_TLS,
+   NICE_SOCKET_TYPE_HTTP,
+   NICE_SOCKET_TYPE_SOCKS5,
+   NICE_SOCKET_TYPE_UDP_TURN,
+@@ -157,6 +158,8 @@ nice_socket_free (NiceSocket *sock);
+ #include "udp-turn.h"
+ #include "udp-turn-over-tcp.h"
+ 
++NiceSocket *nice_turn_tls_socket_new (NiceSocket *base, const NiceAddress *remote, const gchar *hostname);
++
+ G_END_DECLS
+ 
+ #endif /* _SOCKET_H */
+diff --git a/socket/socks5.c b/socket/socks5.c
+index 3e823e8..ec83ff0 100644
+--- a/socket/socks5.c
++++ b/socket/socks5.c
+@@ -62,8 +62,11 @@ typedef enum {
+ 
+ typedef struct {
+   SocksState state;
++  guint8 reply[262];
++  gsize received;
+   NiceSocket *base_socket;
+   NiceAddress addr;
++  gchar *hostname;
+   gchar *username;
+   gchar *password;
+   GQueue send_queue;
+@@ -87,7 +90,7 @@ static gboolean socket_is_based_on (NiceSocket *sock, NiceSocket *other);
+ 
+ NiceSocket *
+ nice_socks5_socket_new (NiceSocket *base_socket,
+-    NiceAddress *addr, gchar *username, gchar *password)
++    NiceAddress *addr, const gchar *hostname, gchar *username, gchar *password)
+ {
+   Socks5Priv *priv;
+   NiceSocket *sock = NULL;
+@@ -98,6 +101,7 @@ nice_socks5_socket_new (NiceSocket *base_socket,
+ 
+     priv->base_socket = base_socket;
+     priv->addr = *addr;
++    priv->hostname = g_strdup (hostname);
+     priv->username = g_strdup (username);
+     priv->password = g_strdup (password);
+ 
+@@ -122,14 +126,7 @@ nice_socks5_socket_new (NiceSocket *base_socket,
+       msg[1] = 0x01; /* number of methods supported */
+       msg[2] = 0x00; /* no authentication method*/
+ 
+-      g_debug ("user/pass : %s - %s", username, password);
+-      /* add support for authentication method */
+-      if (username || password) {
+-        msg[1] = 0x02; /* number of methods supported */
+-        msg[3] = 0x02; /* authentication method */
+-        len++;
+-      }
+-
++      if (username) msg[2] = 0x02;
+       /* We send 'to' NULL because it will always be to an already connected
+        * TCP base socket, which ignores the destination */
+       nice_socket_send_reliable (priv->base_socket, NULL, len, msg);
+@@ -149,6 +146,7 @@ socket_close (NiceSocket *sock)
+   if (priv->base_socket)
+     nice_socket_free (priv->base_socket);
+ 
++  g_free (priv->hostname);
+   if (priv->username)
+     g_free (priv->username);
+ 
+@@ -196,174 +194,63 @@ socket_recv_messages (NiceSocket *sock,
+       return ret;
+ 
+     case SOCKS_STATE_INIT:
+-      {
+-        guint8 data[2];
+-        GInputVector local_recv_buf = { data, sizeof (data) };
+-        NiceInputMessage local_recv_message = { &local_recv_buf, 1, NULL, 0 };
+-
+-        nice_debug ("Socks5 state Init");
+-
+-        if (priv->base_socket) {
+-          ret = nice_socket_recv_messages (priv->base_socket,
+-              &local_recv_message, 1, NULL);
+-        }
+-
+-        if (ret <= 0) {
+-          return ret;
+-        } else if (ret == 1 && local_recv_buf.size == sizeof(data)) {
+-          if (data[0] == 0x05) {
+-            if (data[1] == 0x02) {
+-              gchar msg[515];
+-              gint len = 0;
+-
+-              if (priv->username || priv->password) {
+-                gint ulen = 0;
+-                gint plen = 0;
+-
+-                if (priv->username)
+-                  ulen = strlen (priv->username);
+-                if (ulen > 255) {
+-                  nice_debug ("Socks5 username length > 255");
+-                  goto error;
+-                }
+-
+-                if (priv->password)
+-                  plen  = strlen (priv->password);
+-                if (plen > 255) {
+-                  nice_debug ("Socks5 password length > 255");
+-                  goto error;
+-                }
+-
+-                msg[len++] = 0x01; /* auth version */
+-                msg[len++] = ulen; /* username length */
+-                if (ulen > 0)
+-                  memcpy (msg + len, priv->username, ulen); /* Username */
+-                len += ulen;
+-                msg[len++] = plen; /* Password length */
+-                if (plen > 0)
+-                  memcpy (msg + len, priv->password, plen); /* Password */
+-                len += plen;
+-
+-                nice_socket_send_reliable (priv->base_socket, NULL, len, msg);
+-                priv->state = SOCKS_STATE_AUTH;
+-              } else {
+-                /* Authentication required but no auth info available */
+-                goto error;
+-              }
+-            } else if (data[1] == 0x00) {
+-              goto send_connect;
+-            } else {
+-              /* method not supported by socks server */
++    case SOCKS_STATE_AUTH:
++    case SOCKS_STATE_CONNECT:
++      /* A TCP read may return any prefix of a reply. Read only the bytes
++       * belonging to this handshake so the first TURN frame stays pending. */
++      while (TRUE) {
++        gsize need = 2;
++        guint8 *reply = priv->reply;
++        if (priv->state == SOCKS_STATE_CONNECT) {
++          need = 4;
++          if (priv->received >= 4) {
++            if (reply[0] != 5 || reply[1] != 0 || reply[2] != 0) {
++              nice_debug ("SOCKS5 CONNECT failed: %u", reply[1]);
+               goto error;
+             }
+-          } else {
+-            /* invalid SOCKS server version */
+-            goto error;
++            switch (reply[3]) {
++              case 1: need = 10; break;
++              case 4: need = 22; break;
++              case 3: need = priv->received < 5 ? 5 : 7 + reply[4]; break;
++              default: goto error;
++            }
+           }
+-        } else {
+-          /* read error */
+-          goto error;
+         }
+-      }
+-      break;
+-    case SOCKS_STATE_AUTH:
+-      {
+-        guint8 data[2];
+-        GInputVector local_recv_buf = { data, sizeof (data) };
+-        NiceInputMessage local_recv_message = { &local_recv_buf, 1, NULL, 0 };
+-
+-        nice_debug ("Socks5 state auth");
+-        if (priv->base_socket) {
+-          ret = nice_socket_recv_messages (priv->base_socket,
+-              &local_recv_message, 1, NULL);
++        if (priv->received < need) {
++          gssize count = nice_socket_recv (priv->base_socket, NULL,
++              need - priv->received, (gchar *)reply + priv->received);
++          if (count <= 0) return count;
++          priv->received += count;
++          continue;
+         }
+-
+-        if (ret <= 0) {
+-          return ret;
+-        } else if (ret == 1 && local_recv_buf.size == sizeof(data)) {
+-          if (data[0] == 0x01 && data[1] == 0x00) {
+-            /* Authenticated */
+-            goto send_connect;
+-          } else {
+-            /* Authentication failed */
+-            goto error;
+-          }
++        priv->received = 0;
++        if (priv->state == SOCKS_STATE_CONNECT) {
++          nice_socket_flush_send_queue (priv->base_socket, &priv->send_queue);
++          priv->state = SOCKS_STATE_CONNECTED;
++          return 0;
+         }
+-      }
+-      break;
+-    case SOCKS_STATE_CONNECT:
+-      {
+-        guint8 data[22];
+-        GInputVector local_recv_buf = { data, sizeof (data) };
+-        NiceInputMessage local_recv_message = { &local_recv_buf, 1, NULL, 0 };
+-
+-        nice_debug ("Socks5 state connect");
+-        if (priv->base_socket) {
+-          local_recv_buf.size = 4;
+-          ret = nice_socket_recv_messages (priv->base_socket,
+-              &local_recv_message, 1, NULL);
++        if (priv->state == SOCKS_STATE_AUTH) {
++          if (reply[0] != 1 || reply[1] != 0) goto error;
++          goto send_connect;
+         }
+-
+-        if (ret <= 0) {
+-          return ret;
+-        } else if (ret == 1 && local_recv_buf.size == 4) {
+-          if (data[0] == 0x05) {
+-            switch (data[1]) {
+-              case 0x00:
+-                if (data[2] == 0x00) {
+-                  switch (data[3]) {
+-                    case 0x01: /* IPV4 bound address */
+-                      local_recv_buf.size = 6;
+-                      ret = nice_socket_recv_messages (priv->base_socket,
+-                          &local_recv_message, 1, NULL);
+-                      if (ret != 1 || local_recv_buf.size != 6) {
+-                        /* Could not read server bound address */
+-                        goto error;
+-                      }
+-                      break;
+-                    case 0x04: /* IPV6 bound address */
+-                      local_recv_buf.size = 18;
+-                      ret = nice_socket_recv_messages (priv->base_socket,
+-                          &local_recv_message, 1, NULL);
+-                      if (ret != 1 || local_recv_buf.size != 18) {
+-                        /* Could not read server bound address */
+-                        goto error;
+-                      }
+-                      break;
+-                    default:
+-                      /* Unsupported address type */
+-                      goto error;
+-                  }
+-                  nice_socket_flush_send_queue (priv->base_socket,
+-                      &priv->send_queue);
+-                  priv->state = SOCKS_STATE_CONNECTED;
+-                } else {
+-                  /* Wrong reserved value */
+-                  goto error;
+-                }
+-                break;
+-              case 0x01: /* general SOCKS server failure */
+-              case 0x02: /* connection not allowed by ruleset */
+-              case 0x03: /* Network unreachable */
+-              case 0x04: /* Host unreachable */
+-              case 0x05: /* Connection refused */
+-              case 0x06: /* TTL expired */
+-              case 0x07: /* Command not supported */
+-              case 0x08: /* Address type not supported */
+-              default: /* Unknown error */
+-                goto error;
+-                break;
+-            }
+-          } else {
+-            /* Wrong server version */
+-            goto error;
+-          }
+-        } else {
+-          /* Invalid data received */
+-          goto error;
++        if (reply[0] != 5) goto error;
++        if (reply[1] == 0 && priv->username == NULL) goto send_connect;
++        if (reply[1] == 2 && priv->username) {
++          guint8 msg[513];
++          gsize u = strlen (priv->username), p = priv->password ? strlen (priv->password) : 0;
++          if (u > 255 || p > 255) goto error;
++          msg[0] = 1;
++          msg[1] = u;
++          memcpy (msg + 2, priv->username, u);
++          msg[2 + u] = p;
++          if (p > 0) memcpy (msg + 3 + u, priv->password, p);
++          if (nice_socket_send_reliable (priv->base_socket, NULL, 3 + u + p,
++                  (const gchar *)msg) < 0) goto error;
++          priv->state = SOCKS_STATE_AUTH;
++          return 0;
+         }
++        goto error;
+       }
+-      break;
+     case SOCKS_STATE_ERROR:
+     default:
+       /* Unknown status */
+@@ -374,7 +261,7 @@ socket_recv_messages (NiceSocket *sock,
+ 
+  send_connect:
+   {
+-    gchar msg[22];
++    gchar msg[4 + 1 + 255 + 2];
+     gint len = 0;
+     union {
+       struct sockaddr_storage storage;
+@@ -387,7 +274,18 @@ socket_recv_messages (NiceSocket *sock,
+     msg[len++] = 0x05; /* SOCKS version */
+     msg[len++] = 0x01; /* connect command */
+     msg[len++] = 0x00; /* reserved */
+-    if (name.storage.ss_family == AF_INET) {
++    if (priv->hostname) {
++      gsize size = strlen (priv->hostname);
++      guint16 port = htons (nice_address_get_port (&priv->addr));
++      if (size == 0 || size > 255)
++        goto error;
++      msg[len++] = 0x03;
++      msg[len++] = (guint8) size;
++      memcpy (msg + len, priv->hostname, size);
++      len += size;
++      memcpy (msg + len, &port, sizeof (port));
++      len += sizeof (port);
++    } else if (name.storage.ss_family == AF_INET) {
+       msg[len++] = 0x01; /* IPV4 address type */
+       /* Address */
+       memcpy (msg + len, &(&name.in)->sin_addr, 4);
+diff --git a/socket/socks5.h b/socket/socks5.h
+index f164542..27dc925 100644
+--- a/socket/socks5.h
++++ b/socket/socks5.h
+@@ -45,7 +45,7 @@ G_BEGIN_DECLS
+ 
+ NiceSocket *
+ nice_socks5_socket_new (NiceSocket *base_socket,
+-    NiceAddress *addr, gchar *username, gchar *password);
++    NiceAddress *addr, const gchar *hostname, gchar *username, gchar *password);
+ 
+ 
+ G_END_DECLS
+diff --git a/socket/turn-tls.c b/socket/turn-tls.c
+new file mode 100644
+index 0000000..8d00d0c
+--- /dev/null
++++ b/socket/turn-tls.c
+@@ -0,0 +1,247 @@
++/* TLS stream for RFC 8656 TURN over TCP. The underlying NiceSocket may
++ * itself be an HTTP CONNECT or SOCKS5 tunnel. */
++#include "socket.h"
++#include "agent-priv.h"
++#include <openssl/err.h>
++#include <openssl/ssl.h>
++#include <openssl/x509v3.h>
++
++typedef struct {
++  NiceSocket *base;
++  NiceAddress remote;
++  SSL *ssl;
++  GByteArray *pending;
++  gboolean failed;
++  guint retry_length;
++} TurnTls;
++
++G_LOCK_DEFINE_STATIC (tls_factory);
++static NiceTurnTlsContextFactory make_context;
++
++void
++nice_turn_tls_set_context_factory (NiceTurnTlsContextFactory factory)
++{
++  G_LOCK (tls_factory);
++  make_context = factory;
++  G_UNLOCK (tls_factory);
++}
++
++static int
++stream_read (BIO *bio, char *out, int size)
++{
++  TurnTls *p = BIO_get_data (bio);
++  gssize n;
++  BIO_clear_retry_flags (bio);
++  n = nice_socket_recv (p->base, NULL, size, out);
++  if (n == 0) {
++    BIO_set_retry_read (bio);
++    return -1;
++  }
++  return n;
++}
++
++static int
++stream_write (BIO *bio, const char *bytes, int size)
++{
++  TurnTls *p = BIO_get_data (bio);
++  gssize n;
++  BIO_clear_retry_flags (bio);
++  n = nice_socket_send_reliable (p->base, NULL, size, bytes);
++  if (n == 0) {
++    BIO_set_retry_write (bio);
++    return -1;
++  }
++  return n;
++}
++
++static long
++stream_ctrl (BIO *bio, int cmd, long num, void *ptr)
++{
++  return cmd == BIO_CTRL_FLUSH;
++}
++
++static BIO_METHOD *
++stream_method (void)
++{
++  static gsize once;
++  static BIO_METHOD *method;
++  if (g_once_init_enter (&once)) {
++    method = BIO_meth_new (BIO_get_new_index () | BIO_TYPE_SOURCE_SINK, "NiceSocket");
++    if (method) {
++      BIO_meth_set_read (method, stream_read);
++      BIO_meth_set_write (method, stream_write);
++      BIO_meth_set_ctrl (method, stream_ctrl);
++    }
++    g_once_init_leave (&once, 1);
++  }
++  return method;
++}
++
++static gboolean
++retryable (TurnTls *p, int status)
++{
++  int error = SSL_get_error (p->ssl, status);
++  if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE)
++    return TRUE;
++  nice_debug ("TURN TLS failed: SSL error %d, verification %ld",
++      error, SSL_get_verify_result (p->ssl));
++  p->failed = TRUE;
++  return FALSE;
++}
++
++static gboolean
++flush (TurnTls *p)
++{
++  if (p->failed) return FALSE;
++  if (!SSL_is_init_finished (p->ssl)) {
++    ERR_clear_error ();
++    int n = SSL_do_handshake (p->ssl);
++    if (n != 1) return retryable (p, n);
++  }
++  while (p->pending->len) {
++    ERR_clear_error ();
++    if (!p->retry_length) p->retry_length = MIN (p->pending->len, 16384u);
++    int n = SSL_write (p->ssl, p->pending->data, p->retry_length);
++    if (n <= 0) return retryable (p, n);
++    p->retry_length = 0;
++    g_byte_array_remove_range (p->pending, 0, n);
++  }
++  return TRUE;
++}
++
++static gint
++tls_send (NiceSocket *sock, const NiceAddress *to, const NiceOutputMessage *messages, guint count)
++{
++  TurnTls *p = sock->priv;
++  guint i;
++  for (i = 0; i < count; ++i) {
++    const NiceOutputMessage *msg = &messages[i];
++    gsize size = output_message_get_size (msg);
++    gint j;
++    /* Bound plaintext queued during handshake and rekey. */
++    if (p->failed || size > 1024 * 1024 - p->pending->len) return i ? (gint)i : -1;
++    for (j = 0; msg->n_buffers < 0 ? msg->buffers[j].buffer != NULL : j < msg->n_buffers; ++j)
++      g_byte_array_append (p->pending, msg->buffers[j].buffer, msg->buffers[j].size);
++    if (!flush (p)) return i ? (gint)i : -1;
++  }
++  return count;
++}
++
++static gint
++tls_try_send (NiceSocket *sock, const NiceAddress *to, const NiceOutputMessage *messages, guint count)
++{
++  TurnTls *p = sock->priv;
++  if (SSL_is_init_finished (p->ssl) && !nice_socket_can_send (p->base, NULL)) return 0;
++  return tls_send (sock, to, messages, count);
++}
++
++static gint
++tls_recv (NiceSocket *sock, NiceInputMessage *messages, guint count, NiceMessageExtraData *extra)
++{
++  TurnTls *p = sock->priv;
++  NiceInputMessage *msg;
++  gint j;
++  if (!count) return 0;
++  if (!flush (p)) return -1;
++  if (!SSL_is_init_finished (p->ssl)) return 0;
++  msg = messages;
++  msg->length = 0;
++  for (j = 0; msg->n_buffers < 0 ? msg->buffers[j].buffer != NULL : j < msg->n_buffers; ++j) {
++    GInputVector *buf = &msg->buffers[j];
++    if (!buf->size) continue;
++    ERR_clear_error ();
++    int n = SSL_read (p->ssl, buf->buffer, MIN (buf->size, G_MAXINT));
++    if (n <= 0) {
++      gboolean pending = retryable (p, n);
++      if (!msg->length) return pending ? 0 : -1;
++      break;
++    }
++    msg->length += n;
++    if ((gsize)n < buf->size) break;
++  }
++  if (msg->from) *msg->from = p->remote;
++  return msg->length ? 1 : 0;
++}
++
++static void
++tls_close (NiceSocket *sock)
++{
++  TurnTls *p = sock->priv;
++  SSL_free (p->ssl);
++  nice_socket_free (p->base);
++  g_byte_array_unref (p->pending);
++  g_free (p);
++}
++
++static gboolean reliable (NiceSocket *sock) {
++  /* This flag selects RFC 4571 peer framing, independent of TCP to TURN. */
++  return nice_socket_is_reliable (((TurnTls *)sock->priv)->base);
++}
++static gboolean can_send (NiceSocket *sock, NiceAddress *addr) {
++  TurnTls *p = sock->priv;
++  return !p->failed && nice_socket_can_send (p->base, addr);
++}
++static void writable (NiceSocket *sock, NiceSocketWritableCb cb, gpointer arg) {
++  TurnTls *p = sock->priv;
++  nice_socket_set_writable_callback (p->base, cb, arg);
++}
++static gboolean based_on (NiceSocket *sock, NiceSocket *other) {
++  TurnTls *p = sock->priv;
++  return sock == other || nice_socket_is_based_on (p->base, other);
++}
++
++NiceSocket *
++nice_turn_tls_socket_new (NiceSocket *base, const NiceAddress *remote, const gchar *hostname)
++{
++  NiceSocket *sock = g_slice_new0 (NiceSocket);
++  TurnTls *p = sock->priv = g_new0 (TurnTls, 1);
++  gchar numeric[NICE_ADDRESS_STRING_LEN];
++  NiceAddress literal;
++  NiceTurnTlsContextFactory factory;
++  G_LOCK (tls_factory);
++  factory = make_context;
++  G_UNLOCK (tls_factory);
++  SSL_CTX *ctx = factory ? factory () : SSL_CTX_new (TLS_client_method ());
++  p->base = base;
++  p->remote = *remote;
++  p->pending = g_byte_array_new ();
++  sock->close = tls_close;
++  if (!ctx) goto fail;
++  if (!factory) SSL_CTX_set_default_verify_paths (ctx);
++  SSL_CTX_set_verify (ctx, SSL_VERIFY_PEER, SSL_CTX_get_verify_callback (ctx));
++  SSL_CTX_set_min_proto_version (ctx, TLS1_2_VERSION);
++  p->ssl = SSL_new (ctx);
++  SSL_CTX_free (ctx);
++  if (!p->ssl) goto fail;
++  if (!hostname) {
++    nice_address_to_string (remote, numeric);
++    hostname = numeric;
++  }
++  if (nice_address_set_from_string (&literal, hostname)) {
++    if (X509_VERIFY_PARAM_set1_ip_asc (SSL_get0_param (p->ssl), hostname) != 1) goto fail;
++  } else if (SSL_set_tlsext_host_name (p->ssl, hostname) != 1 ||
++             SSL_set1_host (p->ssl, hostname) != 1) goto fail;
++  BIO_METHOD *method = stream_method ();
++  BIO *bio = method ? BIO_new (method) : NULL;
++  if (!bio) goto fail;
++  BIO_set_data (bio, p);
++  BIO_set_init (bio, 1);
++  SSL_set_bio (p->ssl, bio, bio);
++  SSL_set_connect_state (p->ssl);
++  SSL_set_mode (p->ssl, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
++  SSL_set_options (p->ssl, SSL_OP_NO_RENEGOTIATION);
++  sock->type = NICE_SOCKET_TYPE_TURN_TLS;
++  sock->fileno = base->fileno;
++  sock->addr = base->addr;
++  sock->send_messages = tls_try_send;
++  sock->send_messages_reliable = tls_send;
++  sock->recv_messages = tls_recv;
++  sock->is_reliable = reliable;
++  sock->can_send = can_send;
++  sock->set_writable_callback = writable;
++  sock->is_based_on = based_on;
++  if (flush (p)) return sock;
++fail:
++  nice_socket_free (sock);
++  return NULL;
++}

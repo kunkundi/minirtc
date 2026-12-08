@@ -78,6 +78,10 @@ int MiniRtcConnection::Init() {
       LOG_INFO("Ice closed");
       callbacks_.on_connection_status(MiniRtcConnectionStatus::MiniRtcConnectionClosed, user_id.data(),
                                       user_id.size(), callbacks_.user_data);
+    } else if ("proxy_relay_unavailable" == ice_status) {
+      is_ice_transport_ready_ = false;
+      callbacks_.on_connection_status(MiniRtcConnectionProxyRelayUnavailable, user_id.data(),
+                                      user_id.size(), callbacks_.user_data);
     } else if ("failed" == ice_status) {
       is_ice_transport_ready_ = false;
       // if (offer_peer_ && try_rejoin_with_turn_) {

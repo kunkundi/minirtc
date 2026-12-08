@@ -26,6 +26,9 @@ package("libnice")
         "835f3f747d294e5c337e8ee602e1d806bab4a25f193c9b9b27d52b7e90fd4816")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "turn_channel_bind_0.1.24.patch"),
         "6493c258143c6a34e34aa78d046959d10c83c2da5db509768ec883feeebf9daf")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "proxy_turn_0.1.24.patch"),
+        "cb1baa00bcd7088f72dd50cb04c07df6d1fd45a38d6c5060b0c321ffbd21c6d5")
+    add_configs("proxy_turn_tls_v2", {description = "Preserve TURN authority through TCP proxies", default = true, type = "boolean", readonly = true})
     add_configs("turn_channel_bind", {description = "Bound TURN channel renewal and authentication retries", default = true, type = "boolean", readonly = true})
     add_configs("relay_protocol", {description = "Report the selected local TURN transport", default = true, type = "boolean", readonly = true})
     add_configs("turn_udp_system_route_revision", {description = "Component-scoped TURN UDP gathering and relay transport selection", default = "3", type = "string", readonly = true})

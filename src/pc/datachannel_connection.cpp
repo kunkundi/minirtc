@@ -64,7 +64,7 @@ int DataChannelConnection::Init() {
   if (!ConnectionIceConfigFresh(info_)) return -1;
   peer_connection_config_.iceServers.clear();
   for (const auto& server : info_.ice_config->servers) {
-    if (!server.turn) {
+    if (!server.turn && !info_.ice_config->proxy) {
       peer_connection_config_.iceServers.emplace_back(server.host, server.port);
     }
   }
@@ -384,6 +384,20 @@ DataChannelConnection::CreateDataChannelConnection(
   offer_peer_ = offer_peer;
   active_transmission_id_ = transmission_id;
   auto resolved_config = config;
+  if (const auto& proxy = info_.ice_config->proxy) {
+    const auto addresses = ResolveTurnServerAddresses(proxy->host);
+    if (addresses.empty()) {
+      callbacks_.on_connection_status(MiniRtcConnectionFailed, remote_user_id.data(),
+                                      remote_user_id.size(), callbacks_.user_data);
+      return nullptr;
+    }
+    auto type = proxy->socks5 ? ::rtc::ProxyServer::Type::Socks5 : ::rtc::ProxyServer::Type::Http;
+    resolved_config.proxyServer.emplace(type, addresses.front(), proxy->port);
+    if (!proxy->username.empty()) {
+      resolved_config.proxyServer->username = proxy->username;
+      resolved_config.proxyServer->password = proxy->password;
+    }
+  }
   const auto relays =
       ResolveTurnServerEndpoints(*info_.ice_config, info_.turn_mode);
   const bool forced = MiniRtcIsRelayOnly(info_.turn_mode);
@@ -396,7 +410,7 @@ DataChannelConnection::CreateDataChannelConnection(
   for (const auto& server : relays) {
     resolved_config.iceServers.emplace_back(
         server.host, server.port, server.username, server.password,
-        server.tcp ? ::rtc::IceServer::RelayType::TurnTcp
+        server.tls ? ::rtc::IceServer::RelayType::TurnTls : server.tcp ? ::rtc::IceServer::RelayType::TurnTcp
                    : ::rtc::IceServer::RelayType::TurnUdp);
   }
   auto peer_connection =
@@ -534,6 +548,15 @@ DataChannelConnection::CreateDataChannelConnection(
             break;
           case ::rtc::PeerConnection::GatheringState::Complete:
             LOG_INFO("Gathering state: Complete");
+            if (info_.ice_config && info_.ice_config->proxy) {
+              auto pc = wpc.lock();
+              auto sdp = pc ? pc->localDescription() : std::nullopt;
+              if (sdp && sdp->candidates().empty()) {
+                LOG_WARN("Proxy TURN gathering completed without a relay candidate");
+                callbacks_.on_connection_status(MiniRtcConnectionProxyRelayUnavailable,
+                    remote_user_id.data(), remote_user_id.size(), callbacks_.user_data);
+              }
+            }
             break;
         }
       });

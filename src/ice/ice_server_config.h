@@ -16,6 +16,7 @@
 #include <regex>
 
 #include "ice_utils.h"
+#include "network_proxy.h"
 #include "minirtc.h"
 
 namespace minirtc {
@@ -31,6 +32,7 @@ struct IceServerEndpoint {
   std::string username;
   std::string password;
   int64_t expires_at = 0;
+  bool tls = false;
 };
 
 inline int64_t IceUnixTime() {
@@ -42,14 +44,16 @@ inline int64_t IceUnixTime() {
 inline bool ParseIceServerUrl(const std::string& url,
                               IceServerEndpoint& result) {
   static const std::regex uri(
-      R"(^(stun|turn):(\[[0-9A-Za-z:.%_-]+\]|[A-Za-z0-9._-]+)(:([0-9]{1,5}))?(\?transport=(udp|tcp))?$)");
+      R"(^(stun|turn|turns):(\[[0-9A-Za-z:.%_-]+\]|[A-Za-z0-9._-]+)(:([0-9]{1,5}))?(\?transport=(udp|tcp))?$)");
   std::smatch match;
   if (url.size() > 512 || !std::regex_match(url, match, uri)) return false;
   IceServerEndpoint endpoint;
   endpoint.turn = match[1] != "stun";
-  endpoint.tcp = match[6] == "tcp";
+  endpoint.tls = match[1] == "turns";
+  if (endpoint.tls && match[6] == "udp") return false;
+  endpoint.tcp = endpoint.tls || match[6] == "tcp";
   if (!endpoint.turn && match[5].matched) return false;
-  const auto port = match[4].matched ? std::stoi(match[4]) : 3478;
+  const auto port = match[4].matched ? std::stoi(match[4]) : endpoint.tls ? 5349 : 3478;
   endpoint.host = match[2];
   if (port < 1 || port > 65535 ||
       endpoint.host.size() + 1 + std::to_string(port).size() > 255)
@@ -73,6 +77,7 @@ struct IceServerConfiguration {
   std::string id;
   int64_t expires_at = 0;
   std::vector<IceServerEndpoint> servers;
+  NetworkProxyPtr proxy;  // Local configuration, never supplied by signaling.
 
   bool Fresh(int64_t now = IceUnixTime()) const {
     if (expires_at <= now + 5) return false;
@@ -118,7 +123,7 @@ inline bool ParseIceServerConfiguration(const nlohmann::json& ice,
       if (!ParseIceServerUrl(url.get<std::string>(), endpoint)) return false;
       const auto key = std::string(endpoint.turn ? "turn/" : "stun/") +
                        StunEndpoint{endpoint.host, endpoint.port}.ToString() +
-                       (endpoint.tcp ? "/tcp" : "/udp");
+                       (endpoint.tls ? "/tls" : endpoint.tcp ? "/tcp" : "/udp");
       if (endpoint.turn) {
         if (!server.contains("username") || !server["username"].is_string() ||
             !server.contains("credential") ||
