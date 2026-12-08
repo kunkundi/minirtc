@@ -91,7 +91,9 @@ enum MiniRtcSignalStatus {
   /// Signaling transport reported server closure.
   MiniRtcSignalServerClosed,
   /// TLS certificate verification failed.
-  MiniRtcSignalTlsCertError
+  MiniRtcSignalTlsCertError,
+  /// The server announced shutdown or restart. The client will reconnect.
+  MiniRtcSignalServerRestarting
 };
 
 /// Observed transport path in a network report, not a requested TURN policy.

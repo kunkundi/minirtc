@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -45,7 +46,8 @@ enum WsStatus {
   WsClosed,
   WsReconnecting,
   WsServerClosed,
-  WsTlsCertError
+  WsTlsCertError,
+  WsServerRestarting
 };
 
 namespace minirtc {
@@ -142,8 +144,10 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
 
   void CleanupPendingThreads();
 
-  void ScheduleReconnect(bool force);
-  void StartReconnectLocked(bool force);
+  enum class ReconnectRequest { Automatic, ServerRestart, Manual };
+  void ScheduleReconnect(ReconnectRequest request);
+  void StartReconnectLocked(ReconnectRequest request);
+  void SpreadServerRestartLocked();
 
  private:
   struct Transport {
@@ -175,8 +179,9 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   // does not start a second connection while the worker is already connecting.
   enum class ReconnectPhase { Idle, Waiting, ReplacingEndpoint, Connecting };
   ReconnectPhase reconnect_phase_ = ReconnectPhase::Idle;
-  bool retry_requested_ = false;
-  bool reconnect_now_ = false;
+  std::optional<ReconnectRequest> queued_retry_;
+  ReconnectRequest waiting_request_ = ReconnectRequest::Automatic;
+  Clock::time_point reconnect_at_{};
   bool resume_can_skip_delay_ = false;
   std::mutex shutdown_mtx_;
 

@@ -34,6 +34,12 @@ WsClient::WsClient(std::function<void(const std::string&)> on_receive_msg_cb,
 namespace {
 thread_local const WsClient* active_callback_client = nullptr;
 
+std::chrono::milliseconds RandomJitter(int max_ms) {
+  static thread_local std::mt19937 engine(std::random_device{}());
+  return std::chrono::milliseconds(
+      std::uniform_int_distribution<int>(0, max_ms)(engine));
+}
+
 void JoinThread(std::thread& thread) {
   if (!thread.joinable()) {
     return;
@@ -75,7 +81,7 @@ void WsClient::Shutdown() {
   {
     std::lock_guard<std::mutex> lock(reconnect_mtx_);
     shutdown_ = true;
-    retry_requested_ = false;
+    queued_retry_.reset();
     reconnect_generation_.fetch_add(1);
   }
   StopPingLoop();
@@ -267,33 +273,58 @@ void WsClient::CleanupPendingThreads() {
   }
 }
 
-void WsClient::ScheduleReconnect(bool force) {
+void WsClient::SpreadServerRestartLocked() {
+  // Give the replacement server time to start, then spread the first wave
+  // across 90 seconds. Keep any longer delay required by the login service.
+  const auto now = Clock::now();
+  reconnect_at_ = std::max(reconnect_at_, now + std::chrono::seconds(5)) +
+                  RandomJitter(90'000);
+  waiting_request_ = ReconnectRequest::ServerRestart;
+  resume_can_skip_delay_ = false;
+  const auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(
+      reconnect_at_ - now);
+  LOG_INFO("Server restart: signaling retry in {} ms", delay.count());
+}
+
+void WsClient::ScheduleReconnect(ReconnectRequest request) {
   // Serialize a forced wake with both scheduling and entering the wait, so a
   // click just before the worker starts waiting cannot be lost.
   std::lock_guard<std::mutex> schedule_lock(reconnect_mtx_);
   if (shutdown_) {
     return;
   }
-  if (force) {
+  if (request == ReconnectRequest::Manual) {
     reconnect_attempts_ = 0;
+  } else if (request == ReconnectRequest::ServerRestart &&
+             reconnect_phase_ != ReconnectPhase::ReplacingEndpoint) {
+    SetStatus(WsServerRestarting);
   }
 
-  if (reconnect_phase_ != ReconnectPhase::Idle) {
-    if (force && reconnect_phase_ == ReconnectPhase::Waiting) {
-      reconnect_now_ = true;
+  if (reconnect_phase_ == ReconnectPhase::Waiting) {
+    if (request == ReconnectRequest::Manual) {
+      waiting_request_ = request;
+      reconnect_at_ = Clock::now();
       reconnect_cv_.notify_all();
-    } else if (!force && reconnect_phase_ == ReconnectPhase::Connecting) {
-      // The new endpoint can fail before connect() returns to this worker.
-      retry_requested_ = true;
+    } else if (request == ReconnectRequest::ServerRestart &&
+               waiting_request_ == ReconnectRequest::Automatic) {
+      // A heartbeat failure may have scheduled an ordinary retry first.
+      SpreadServerRestartLocked();
     }
-    return;
+  } else if (reconnect_phase_ == ReconnectPhase::Connecting) {
+    // The new endpoint can close before Connect() returns to its worker.
+    if (request == ReconnectRequest::ServerRestart ||
+        (request == ReconnectRequest::Automatic && !queued_retry_)) {
+      queued_retry_ = request;
+    }
+  } else if (reconnect_phase_ == ReconnectPhase::Idle) {
+    StartReconnectLocked(request);
   }
-  StartReconnectLocked(force);
 }
 
-void WsClient::StartReconnectLocked(bool force) {
+void WsClient::StartReconnectLocked(ReconnectRequest request) {
   const int retry_floor = retry_floor_seconds_.exchange(0);
-  resume_can_skip_delay_ = retry_floor == 0 && tls_failure_count_ == 0;
+  resume_can_skip_delay_ = request == ReconnectRequest::Automatic &&
+                           retry_floor == 0 && tls_failure_count_ == 0;
   bool resume_probe_failed;
   {
     std::lock_guard lock(ping_mtx_);
@@ -301,7 +332,7 @@ void WsClient::StartReconnectLocked(bool force) {
     resume_probe_deadline_ = Clock::time_point::max();
   }
   int delay_seconds = 0;
-  if (!force) {
+  if (request != ReconnectRequest::Manual) {
     const int attempt = std::min(reconnect_attempts_.load() + 1, 6);
     reconnect_attempts_ = attempt;
     delay_seconds = std::max(retry_floor, std::min(1 << attempt, 60));
@@ -309,26 +340,26 @@ void WsClient::StartReconnectLocked(bool force) {
              attempt, delay_seconds);
   }
   reconnect_phase_ = ReconnectPhase::Waiting;
-  retry_requested_ = false;
-  reconnect_now_ = force || (resume_probe_failed && resume_can_skip_delay_);
-
-  auto delay = std::chrono::milliseconds::zero();
-  if (!reconnect_now_) {
-    // Add jitter rather than shortening the backoff, so spreading retries does
-    // not increase sustained load. A 60s base waits 60-90s.
-    // Manual retries remain immediate.
-    static thread_local std::mt19937 random_engine(std::random_device{}());
+  waiting_request_ = request;
+  queued_retry_.reset();
+  const auto scheduled_at = Clock::now();
+  reconnect_at_ = scheduled_at;
+  if (request == ReconnectRequest::ServerRestart) {
+    reconnect_at_ += std::chrono::seconds(delay_seconds);
+    SpreadServerRestartLocked();
+  } else if (request == ReconnectRequest::Automatic &&
+             !(resume_probe_failed && resume_can_skip_delay_)) {
+    const auto base = std::chrono::seconds(delay_seconds);
     const int base_ms = delay_seconds * 1000;
-    const int jitter_ms = base_ms > 0 ? base_ms / 2 : 1000;
-    delay = std::chrono::milliseconds(
-        base_ms + std::uniform_int_distribution<int>(0, jitter_ms)(random_engine));
+    reconnect_at_ += base + RandomJitter(base_ms / 2);
   }
+  const auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(
+      reconnect_at_ - scheduled_at);
 
 #ifndef NDEBUG
   LOG_INFO("Will retry connection after {} ms (base backoff: {} seconds) "
            "client={} attempt={}", delay.count(), delay_seconds,
            diagnostic_id_, diagnostic_attempt_.load());
-  const auto scheduled_at = Clock::now();
   const auto diagnostics = GetTransport().diagnostics;
   if (diagnostics) diagnostics->Event("retry_scheduled");
 #else
@@ -340,9 +371,9 @@ void WsClient::StartReconnectLocked(bool force) {
   uint64_t current_generation = reconnect_generation_.load();
 
   std::weak_ptr<WsClient> weak_self = shared_from_this();
-  std::thread reconnect_thread([weak_self, delay,
+  std::thread reconnect_thread([weak_self,
 #ifndef NDEBUG
-                                scheduled_at, diagnostics,
+                                scheduled_at, delay, diagnostics,
 #endif
                                 current_generation]() {
     if (auto self = weak_self.lock()) {
@@ -352,15 +383,13 @@ void WsClient::StartReconnectLocked(bool force) {
         self->SetStatus(WsReconnecting);
       }
       {
-        // use interruptible wait instead of sleep
         std::unique_lock<std::mutex> lock(self->reconnect_mtx_);
-        self->reconnect_cv_.wait_for(
-            lock, delay,
-            [&self, current_generation]() {
-              return self->shutdown_.load() || self->reconnect_now_ ||
-                     self->reconnect_generation_.load() != current_generation;
-            });
-        self->reconnect_now_ = false;
+        while (!self->shutdown_ &&
+               self->reconnect_generation_ == current_generation &&
+               Clock::now() < self->reconnect_at_) {
+          const auto deadline = self->reconnect_at_;
+          self->reconnect_cv_.wait_until(lock, deadline);
+        }
 
         // Generation changed or shutdown started; cancel this attempt.
         if (self->shutdown_ ||
@@ -390,8 +419,9 @@ void WsClient::StartReconnectLocked(bool force) {
       }
       std::lock_guard<std::mutex> lock(self->reconnect_mtx_);
       self->reconnect_phase_ = ReconnectPhase::Idle;
-      if (!self->shutdown_ && (result != 0 || self->retry_requested_)) {
-        self->StartReconnectLocked(false);
+      if (!self->shutdown_ && (result != 0 || self->queued_retry_)) {
+        self->StartReconnectLocked(
+            self->queued_retry_.value_or(ReconnectRequest::Automatic));
       }
     }
   });
@@ -597,12 +627,12 @@ void WsClient::AsyncReConnect() {
     return;
   }
 
-  ScheduleReconnect(false);
+  ScheduleReconnect(ReconnectRequest::Automatic);
 }
 
 void WsClient::ForceReconnect() {
   LOG_INFO("Forcing a signaling reconnect");
-  ScheduleReconnect(true);
+  ScheduleReconnect(ReconnectRequest::Manual);
 }
 
 void WsClient::Close() {
@@ -648,6 +678,14 @@ void WsClient::Send(const std::string& message) {
 WsStatus WsClient::GetStatus() { return ws_status_; }
 
 void WsClient::SetStatus(WsStatus status) {
+  std::lock_guard lock(transport_mutex_);
+  if (ws_status_ == WsServerRestarting) {
+    // Each new endpoint invalidates queued callbacks. Reannounce the reason
+    // when it starts, and keep it visible until open or a certificate error.
+    if (status == WsOpening) status = WsServerRestarting;
+    else if (status == WsConnecting || status == WsReconnecting ||
+             status == WsServerRestarting) return;
+  }
   ws_status_ = status;
   if (!shutdown_ && on_ws_status_) {
     QueueCallback([status](WsClient& self) { self.on_ws_status_(status); });
@@ -708,7 +746,7 @@ void WsClient::ResumeConnection() {
   if (shutdown_) return;
   if (reconnect_phase_ == ReconnectPhase::Waiting && resume_can_skip_delay_) {
     LOG_DEBUG("Waking signaling retry after app resume");
-    reconnect_now_ = true;
+    reconnect_at_ = Clock::now();
     reconnect_cv_.notify_all();
     return;
   }
@@ -969,7 +1007,7 @@ void WsClient::OnFail(client* c, websocketpp::connection_hdl hdl) {
           "with certificate verification enabled");
     }
 
-    if (!shutdown_) ScheduleReconnect(false);
+    if (!shutdown_) AsyncReConnect();
   } else {
     LOG_WARN("Connection failed (non-TLS error): {}", error_msg);
     if (!shutdown_) {
@@ -988,15 +1026,18 @@ void WsClient::OnClose(client* c, websocketpp::connection_hdl hdl) {
     diagnostics->Event("websocket_closed",
                        con ? con->get_ec() : websocketpp::lib::error_code{});
 #endif
-  // blank/abnormal_close means the transport died without a close frame, which
-  // is what separates a server-initiated shutdown from a network drop.
   const websocketpp::close::status::value close_code =
       con ? con->get_remote_close_code()
           : websocketpp::close::status::blank;
+  const bool server_restart =
+      close_code == websocketpp::close::status::service_restart ||
+      (close_code == websocketpp::close::status::going_away &&
+       con->get_remote_close_reason() == "Server shutdown");
   LOG_WARN("Signaling transport closed: code={}", static_cast<int>(close_code));
   StopPingLoop();
-  if (!shutdown_ && ws_status_ != WsReconnecting) {
-    AsyncReConnect();
+  if (server_restart || ws_status_ != WsReconnecting) {
+    ScheduleReconnect(server_restart ? ReconnectRequest::ServerRestart
+                                     : ReconnectRequest::Automatic);
   }
 }
 

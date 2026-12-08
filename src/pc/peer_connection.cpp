@@ -62,6 +62,8 @@ const char* SignalStatusToString(MiniRtcSignalStatus status) {
       return "closed";
     case MiniRtcSignalStatus::MiniRtcSignalReconnecting:
       return "reconnecting";
+    case MiniRtcSignalStatus::MiniRtcSignalServerRestarting:
+      return "server_restarting";
     case MiniRtcSignalStatus::MiniRtcSignalServerClosed:
       return "server_closed";
     case MiniRtcSignalStatus::MiniRtcSignalTlsCertError:
@@ -393,11 +395,12 @@ int PeerConnection::Init(PeerConnectionParams params) {
       ClearPeerConnections("signal closed");
       on_signal_status_(MiniRtcSignalStatus::MiniRtcSignalClosed, user_id_.data(),
                         user_id_.size(), user_data_);
-    } else if (WsStatus::WsReconnecting == ws_status) {
-      ws_status_ = WsStatus::WsReconnecting;
-      SetSignalStatus(MiniRtcSignalStatus::MiniRtcSignalReconnecting);
-      on_signal_status_(MiniRtcSignalStatus::MiniRtcSignalReconnecting, user_id_.data(),
-                        user_id_.size(), user_data_);
+    } else if (ws_status == WsReconnecting || ws_status == WsServerRestarting) {
+      ws_status_ = ws_status;
+      const auto status = ws_status == WsServerRestarting
+                              ? MiniRtcSignalServerRestarting : MiniRtcSignalReconnecting;
+      SetSignalStatus(status);
+      on_signal_status_(status, user_id_.data(), user_id_.size(), user_data_);
     } else if (WsStatus::WsServerClosed == ws_status) {
       ws_status_ = WsStatus::WsServerClosed;
       SetSignalStatus(MiniRtcSignalStatus::MiniRtcSignalServerClosed);
@@ -562,7 +565,8 @@ int PeerConnection::Join(const std::string& transmission_id) {
   }
 
   if (signal_status_ == MiniRtcSignalStatus::MiniRtcSignalConnecting ||
-      signal_status_ == MiniRtcSignalStatus::MiniRtcSignalReconnecting) {
+      signal_status_ == MiniRtcSignalStatus::MiniRtcSignalReconnecting ||
+      signal_status_ == MiniRtcSignalStatus::MiniRtcSignalServerRestarting) {
     pending_join_transmission_id_ = transmission_id;
     leave_ = false;
 #ifndef NDEBUG
@@ -603,7 +607,8 @@ int PeerConnection::Leave(const std::string& transmission_id) {
   if (!cancelled_pending_join &&
       MiniRtcSignalStatus::MiniRtcSignalConnected != signal_status) {
     if (signal_status == MiniRtcSignalStatus::MiniRtcSignalConnecting ||
-        signal_status == MiniRtcSignalStatus::MiniRtcSignalReconnecting) {
+        signal_status == MiniRtcSignalStatus::MiniRtcSignalReconnecting ||
+        signal_status == MiniRtcSignalStatus::MiniRtcSignalServerRestarting) {
       LOG_WARN("Signal not ready for leave yet, status=[{}]",
                SignalStatusToString(signal_status));
     } else {
