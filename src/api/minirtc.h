@@ -189,7 +189,7 @@ enum class MiniRtcDesktopEncodingMode : uint8_t {
 /// Local encoder application for an outgoing audio stream; not signaled.
 enum class MiniRtcAudioContentType : uint8_t {
   Speech = 0,       ///< Legacy voice-optimized mode (default).
-  SystemAudio = 1  ///< Playback/mixed audio without the speech input filter.
+  SystemAudio = 1  ///< 32 kbit/s CELT playback/mixed audio without SILK in-band FEC.
 };
 
 /// Content hint supplied to video encoding and adaptation logic.
@@ -907,8 +907,11 @@ MINIRTC_API int MiniRtcAddVideoStream(MiniRtcPeerPtr* peer_ptr, const char* stre
 MINIRTC_API int MiniRtcAddAudioStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id);
 
 /// Register an outgoing audio stream with an explicit local encoder profile.
-/// Call before negotiation, with a unique stream name. The PCM format, Opus
-/// payload, and FEC negotiation are the same as for MiniRtcAddAudioStream.
+/// Call before negotiation, with a unique stream name. The PCM format, 10 ms
+/// frame duration, and SDP negotiation are the same as for MiniRtcAddAudioStream;
+/// SystemAudio encodes OPUS_APPLICATION_AUDIO with OPUS_SIGNAL_MUSIC at
+/// 32 kbit/s without SILK-only in-band FEC (same ~48 kbit/s wire budget,
+/// relying on Opus PLC on packet loss).
 /// Returns -1 for an invalid peer, stream name, or content type.
 MINIRTC_API int MiniRtcAddAudioStreamWithContentType(
     MiniRtcPeerPtr* peer_ptr, const char* stream_id,

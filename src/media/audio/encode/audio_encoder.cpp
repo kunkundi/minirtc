@@ -29,12 +29,12 @@ int AudioEncoder::Init(const MediaCodecConfig& config) {
     opus_encoder_destroy(opus_encoder_);
     opus_encoder_ = nullptr;
   }
+  constexpr opus_int32 kAudioBitrateBps = 32000;
+
   int err;
-  // System playback should not get Opus's speech input filtering. Keep the
-  // packet duration, bitrate policy, and negotiated FEC the same either way.
-  const int application = content_type_ == MiniRtcAudioContentType::SystemAudio
-                              ? OPUS_APPLICATION_AUDIO
-                              : OPUS_APPLICATION_VOIP;
+  const bool system_audio = content_type_ == MiniRtcAudioContentType::SystemAudio;
+  const int application =
+      system_audio ? OPUS_APPLICATION_AUDIO : OPUS_APPLICATION_VOIP;
   opus_encoder_ = opus_encoder_create(sample_rate_, channel_num_, application,
                                       &err);
   if (err != OPUS_OK || opus_encoder_ == nullptr) {
@@ -42,18 +42,38 @@ int AudioEncoder::Init(const MediaCodecConfig& config) {
     return -1;
   }
 
-  if (opus_encoder_ctl(opus_encoder_, OPUS_SET_LSB_DEPTH(16)) != OPUS_OK ||
+  bool configured =
+      opus_encoder_ctl(opus_encoder_, OPUS_SET_LSB_DEPTH(16)) == OPUS_OK &&
       opus_encoder_ctl(opus_encoder_, OPUS_SET_EXPERT_FRAME_DURATION(
-                                          OPUS_FRAMESIZE_10_MS)) != OPUS_OK ||
-      opus_encoder_ctl(opus_encoder_,
-                       OPUS_SET_INBAND_FEC(config.audio_fec_enabled ? 1 : 0)) !=
-          OPUS_OK ||
-      opus_encoder_ctl(opus_encoder_, OPUS_SET_PACKET_LOSS_PERC(
-                                          config.audio_fec_enabled ? 10 : 0)) !=
-          OPUS_OK ||
-      (config.audio_fec_enabled &&
-       opus_encoder_ctl(opus_encoder_, OPUS_SET_BITRATE(32000)) != OPUS_OK)) {
-    LOG_ERROR("Failed configuring Opus FEC / frame duration");
+                                          OPUS_FRAMESIZE_10_MS)) == OPUS_OK;
+  if (configured) {
+    if (system_audio) {
+      // Disabling in-band FEC and hinting music avoids forcing SILK/HYBRID
+      // speech mode while keeping the existing 32 kbit/s (~48 kbit/s wire)
+      // budget and relying on Opus PLC on packet loss.
+      configured =
+          opus_encoder_ctl(opus_encoder_, OPUS_SET_INBAND_FEC(0)) == OPUS_OK &&
+          opus_encoder_ctl(opus_encoder_, OPUS_SET_PACKET_LOSS_PERC(0)) ==
+              OPUS_OK &&
+          opus_encoder_ctl(opus_encoder_, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC)) ==
+              OPUS_OK &&
+          opus_encoder_ctl(opus_encoder_, OPUS_SET_BITRATE(kAudioBitrateBps)) ==
+              OPUS_OK;
+    } else {
+      configured =
+          opus_encoder_ctl(opus_encoder_,
+                           OPUS_SET_INBAND_FEC(
+                               config.audio_fec_enabled ? 1 : 0)) == OPUS_OK &&
+          opus_encoder_ctl(opus_encoder_,
+                           OPUS_SET_PACKET_LOSS_PERC(
+                               config.audio_fec_enabled ? 10 : 0)) == OPUS_OK &&
+          (!config.audio_fec_enabled ||
+           opus_encoder_ctl(opus_encoder_,
+                            OPUS_SET_BITRATE(kAudioBitrateBps)) == OPUS_OK);
+    }
+  }
+  if (!configured) {
+    LOG_ERROR("Failed configuring Opus encoder options");
     opus_encoder_destroy(opus_encoder_);
     opus_encoder_ = nullptr;
     return -1;
