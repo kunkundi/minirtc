@@ -15,6 +15,7 @@ std::mutex g_configuration_mutex;
 std::shared_ptr<spdlog::sinks::dist_sink_mt> g_output;
 std::shared_ptr<spdlog::details::thread_pool> g_log_pool;
 std::shared_ptr<spdlog::logger> g_logger;
+bool g_logger_configured = false;
 MiniRtcOnLog g_callback = nullptr;
 void* g_callback_data = nullptr;
 MiniRtcLogLevel g_level = SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
@@ -81,6 +82,7 @@ int ConfigureLogging(MiniRtcLogLevel level, MiniRtcOnLog callback, void* user_da
   g_level = level;
   g_callback = callback;
   g_callback_data = user_data;
+  g_logger_configured = true;
   return 0;
 }
 }  // namespace
@@ -99,6 +101,15 @@ void InitLogger(const std::string& log_dir) {
     return;
   }
   g_log_dir = directory;
+  g_logger_configured = true;
+}
+
+std::shared_ptr<spdlog::logger> get_configured_logger() {
+  {
+    std::lock_guard<std::mutex> lock(g_logger_mutex);
+    if (g_logger || !g_logger_configured) return g_logger;
+  }
+  return get_logger();
 }
 
 std::shared_ptr<spdlog::logger> get_logger() {

@@ -34,6 +34,9 @@ constexpr auto LOGGER_NAME = "minirtc";
 void InitLogger(const std::string& log_dir);
 
 std::shared_ptr<spdlog::logger> get_logger();
+// Returns null until a log directory or output has been configured, or the
+// default logger has already been created by a regular log call.
+std::shared_ptr<spdlog::logger> get_configured_logger();
 
 #define LOG_TRACE(...) SPDLOG_LOGGER_TRACE(get_logger(), __VA_ARGS__)
 #define LOG_DEBUG(...) SPDLOG_LOGGER_DEBUG(get_logger(), __VA_ARGS__)

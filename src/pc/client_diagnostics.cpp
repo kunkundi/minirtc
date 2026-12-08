@@ -6,18 +6,24 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 #include "direct_address.h"
+#include "log.h"
 #include "minirtc.h"
 #include "signal_server_address.h"
 
@@ -80,30 +86,102 @@ bool PrivateDirectory(const fs::path &path) {
 #endif
 }
 
-std::string Read(const fs::path &path, size_t limit) {
-  if (!fs::is_regular_file(fs::symlink_status(path)))
-    return {};
-  std::ifstream in(path, std::ios::binary);
-  if (!in)
-    return {};
-  std::string text(limit + 1, '\0');
-  in.read(text.data(), text.size());
-  if (size_t(in.gcount()) > limit)
-    return {};
-  text.resize(in.gcount());
+// nullopt means the file could not be safely read. Empty/oversized regular
+// files return an empty string, so an I/O error never looks like a corrupt ID.
+std::optional<std::string> Read(const fs::path &path, size_t limit) {
+  std::string text(limit, '\0');
+  size_t count = 0;
+#ifdef _WIN32
+  const auto file = CreateFileW(path.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+  BY_HANDLE_FILE_INFORMATION info{};
+  bool ok = GetFileType(file) == FILE_TYPE_DISK && GetFileInformationByHandle(file, &info) &&
+      !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+  if (ok && !info.nFileSizeHigh && info.nFileSizeLow <= limit) {
+    DWORD read = 0;
+    ok = ReadFile(file, text.data(), info.nFileSizeLow, &read, nullptr) && read == info.nFileSizeLow;
+    count = read;
+  }
+  CloseHandle(file);
+#else
+  const int file = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (file < 0) return std::nullopt;
+  struct stat info{};
+  bool ok = fstat(file, &info) == 0 && S_ISREG(info.st_mode);
+  if (ok && static_cast<uintmax_t>(info.st_size) <= limit) {
+    const auto size = static_cast<size_t>(info.st_size);
+    while (count < size) {
+      const auto n = read(file, text.data() + count, size - count);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) { ok = false; break; }
+      count += static_cast<size_t>(n);
+    }
+  }
+  close(file);
+#endif
+  if (!ok) return std::nullopt;
+  text.resize(count);
   return text;
 }
 
+// Lock a stable object, not the ID file that will be replaced. Only repair
+// needs the lock. The kernel releases it if a writer exits mid-repair.
+class RepairLock {
+public:
+  explicit RepairLock(const fs::path &directory) {
+#ifdef _WIN32
+    const auto path = directory / L".id-repair.lock";
+    handle_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BY_HANDLE_FILE_INFORMATION info{};
+    OVERLAPPED offset{};
+    locked_ = handle_ != INVALID_HANDLE_VALUE && GetFileType(handle_) == FILE_TYPE_DISK &&
+        GetFileInformationByHandle(handle_, &info) && info.nNumberOfLinks == 1 &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset);
+#else
+    handle_ = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (handle_ >= 0) {
+      int result;
+      do { result = flock(handle_, LOCK_EX); } while (result < 0 && errno == EINTR);
+      locked_ = result == 0;
+    }
+#endif
+  }
+  ~RepairLock() {
+#ifdef _WIN32
+    if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+#else
+    if (handle_ >= 0) close(handle_);
+#endif
+  }
+  RepairLock(const RepairLock &) = delete;
+  RepairLock &operator=(const RepairLock &) = delete;
+  bool locked() const { return locked_; }
+
+private:
+  bool locked_ = false;
+#ifdef _WIN32
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+  int handle_ = -1;
+#endif
+};
+
 // Publish only complete files. First-use writers converge on one winner.
-void Publish(const fs::path &target, const std::string &text, bool replace) {
+bool Publish(const fs::path &target, const std::string &text, bool replace) {
   auto tmp = target.parent_path() / (Uuid() + ".tmp");
   std::error_code ec;
   std::ofstream out(tmp, std::ios::binary);
   out.write(text.data(), text.size());
   out.close();
+  bool published = false;
   if (out) {
 #ifdef _WIN32
-    MoveFileExW(tmp.c_str(), target.c_str(),
+    published = MoveFileExW(tmp.c_str(), target.c_str(),
                 MOVEFILE_WRITE_THROUGH |
                     (replace ? MOVEFILE_REPLACE_EXISTING : 0));
 #else
@@ -111,9 +189,33 @@ void Publish(const fs::path &target, const std::string &text, bool replace) {
       fs::rename(tmp, target, ec);
     else
       fs::create_hard_link(tmp, target, ec);
+    published = !ec;
 #endif
   }
   fs::remove(tmp, ec);
+  return published;
+}
+
+std::string LoadId(const fs::path &file) {
+  if (fs::symlink_status(file).type() == fs::file_type::not_found)
+    Publish(file, Uuid(), false);
+  auto id = Read(file, 36);
+  if (!id || ValidId(*id)) return id.value_or("");
+
+  RepairLock lock(file.parent_path());
+  if (!lock.locked()) return {};
+  id = Read(file, 36);
+  if (!id || ValidId(*id)) return id.value_or("");
+
+  const auto replacement = Uuid();
+  if (!Publish(file, replacement, true)) return {};
+  constexpr auto notice = "Reset corrupt signaling diagnostic ID";
+  // A standalone report has no configured output. Keep stdout for its JSON.
+  if (auto logger = get_configured_logger())
+    SPDLOG_LOGGER_WARN(logger, "{}", notice);
+  else
+    std::fprintf(stderr, "%s\n", notice);
+  return replacement;
 }
 
 std::string Field(const Json &message, const char *key, const char *alphabet) {
@@ -160,10 +262,8 @@ ClientDiagnostics ClientDiagnostics::Open(const char *path, const char *host,
   if (!PrivateDirectory(result.directory))
     return {};
   const auto file = result.directory / (Hex(hash, sizeof(hash)) + ".id");
-  if (!fs::exists(file))
-    Publish(file, Uuid(), false);
-  result.id = Read(file, 36);
-  if (!ValidId(result.id))
+  result.id = LoadId(file);
+  if (result.id.empty())
     return {};
   return result;
 }
@@ -198,8 +298,13 @@ void ClientDiagnostics::Failure(const char *stage,
                             now.time_since_epoch())
                             .count()}};
     const auto ref = Field(message, "diagnostic_ref", "abcdef0123456789.-");
-    if (!ref.empty())
+    if (!ref.empty()) {
       report["diagnostic_ref"] = ref;
+      // Keep the server reference in exported transport logs even after a
+      // newer failure replaces the single last-failure report.
+      LOG_WARN("Signaling {} failed: error_code={} diagnostic_id={} diagnostic_ref={}",
+               stage, code.empty() ? "UNKNOWN" : code, id, ref);
+    }
     const auto request = Field(message, "request_id", digits);
     if (!request.empty())
       report["request_id"] = request;
@@ -221,7 +326,7 @@ int MiniRtcReadDiagnosticReport(const char *directory, const char *host,
       const auto path = std::filesystem::u8path(directory);
       if (!minirtc::PrivateDirectory(path))
         return -1;
-      text = minirtc::Read(path / "last-failure.json", 1024);
+      text = minirtc::Read(path / "last-failure.json", 1024).value_or("");
       if (text.empty())
         return -1;
     } else {

@@ -430,8 +430,14 @@ int PeerConnection::Init(PeerConnectionParams params) {
   };
 
   clock_ = std::make_shared<SystemClock>();
+  std::function<void()> on_connect_failure;
+  if (!diagnostics_.id.empty()) {
+    on_connect_failure = [this] {
+      diagnostics_.Failure("transport", {{"error_code", "SIGNAL_CONNECTION_FAILED"}});
+    };
+  }
   ws_transport_ = std::make_shared<WsClient>(on_receive_ws_msg_, on_ws_status_,
-                                             std::move(params.signaling_proxy));
+      std::move(params.signaling_proxy), std::move(on_connect_failure));
   signal_sender_ = std::make_shared<CallbackSignalSender>(
       [ws = ws_transport_](const std::string& message) {
         if (ws->GetStatus() != WsStatus::WsOpened) return -1;

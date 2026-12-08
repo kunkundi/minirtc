@@ -23,13 +23,15 @@ std::atomic<uint64_t> next_diagnostic_id{0};
 #endif
 
 WsClient::WsClient(std::function<void(const std::string&)> on_receive_msg_cb,
-                   std::function<void(WsStatus)> on_ws_status_cb, std::string proxy_uri)
+                   std::function<void(WsStatus)> on_ws_status_cb, std::string proxy_uri,
+                   std::function<void()> on_connect_failure)
     :
 #ifndef NDEBUG
       diagnostic_id_(++next_diagnostic_id),
 #endif
       proxy_uri_(std::move(proxy_uri)),
-      on_receive_msg_(on_receive_msg_cb), on_ws_status_(on_ws_status_cb) {}
+      on_receive_msg_(on_receive_msg_cb), on_ws_status_(on_ws_status_cb),
+      on_connect_failure_(std::move(on_connect_failure)) {}
 
 namespace {
 thread_local const WsClient* active_callback_client = nullptr;
@@ -557,6 +559,7 @@ int WsClient::Connect(const std::string& uri) {
 #endif
     LOG_ERROR("get_connection error: {}", ec.message());
     StopThreads();
+    if (on_connect_failure_) QueueCallback([](WsClient& self) { self.on_connect_failure_(); });
     return -1;
   }
 
@@ -958,6 +961,10 @@ void WsClient::OnFail(client* c, websocketpp::connection_hdl hdl) {
 #endif
 
   const bool certificate_failed = tls_failure_count_.load() > 0;
+  // Record the failed attempt before retrying. Manual reconnects and
+  // server-requested delays share the retry machinery but are not failures.
+  if (!certificate_failed && on_connect_failure_)
+    QueueCallback([](WsClient& self) { self.on_connect_failure_(); });
   // WebSocket++ may overwrite this during shutdown. Debug builds preserve the
   // original handshake result separately through the diagnostic observer.
   const auto transport_error = con ? con->get_transport_ec()
