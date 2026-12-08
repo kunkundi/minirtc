@@ -310,6 +310,7 @@ class IceTransportController
     std::optional<int> mapped_target_height;
     bool resolution_upgrade_network_blocked = false;
     bool freeze_resolution = false;
+    int64_t last_static_detail_refresh_ms = -1;
     bool static_content_candidate = false;
     bool static_content_candidate_initialized = false;
     int64_t static_content_candidate_since_ms = 0;

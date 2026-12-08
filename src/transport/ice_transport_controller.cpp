@@ -44,19 +44,29 @@ constexpr int64_t kQueueDelayWindowMs = 1000;
 // while still absorbing normal arrival jitter.
 constexpr int kMaxDecodeBacklog = 2;
 constexpr int64_t kVideoCodecRetryIntervalMs = 1000;
-constexpr int64_t kRelayPacerBurstIntervalMs = 5;
 // Limit regular keyframe bytes independently of the pacer's queue draining.
 constexpr int64_t kDesktopKeyFrameBudgetMs = 180;
 // Startup and minimum-resolution recovery may borrow queue time. Admission pauses
 // following frames while the pacer drains it.
 constexpr int64_t kStartupKeyFrameBudgetMs = 600;
 constexpr size_t kStartupKeyFrameMaxBytes = 128 * 1024;
+// Native 1440p/4K text can require a larger synchronization frame even on a
+// fast link. The per-stream time budget remains binding on slower links.
+constexpr size_t kHighDetailKeyFrameMaxBytes = 512 * 1024;
 constexpr int64_t kStartupKeyFrameTimeoutMs = 1500;
 // A decoder that never receives a synchronization point parses every delta
 // access unit, emits no frame, and reports success. Thirty inputs give a
 // half-second window at 60 fps, far longer than any healthy decode.
 constexpr int kInputsWithoutDecodedOutput = 30;
 constexpr int64_t kDecodeStallRequestIntervalMs = 1000;
+
+webrtc::TimeDelta PacerBurstInterval(bool relay_path, bool host_direct_lan) {
+  if (relay_path) return webrtc::TimeDelta::Millis(5);
+  // A low LAN RTT can raise pacing to 100 Mbps even over Wi-Fi. Spread a
+  // large desktop keyframe across wakeups at that rate.
+  if (host_direct_lan) return webrtc::TimeDelta::Millis(2);
+  return webrtc::PacingController::kDefaultBurstInterval;
+}
 
 bool UsesKeyframeSizeBudget(const MediaCodecConfig& config) {
   return config.video_content_type == MiniRtcVideoContentType::ScreenContent &&
@@ -202,8 +212,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
       media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent,
       disable_receiver_padding_probing_);
   paced_sender_->SetPacingRates(DataRate::BitsPerSec(300000), DataRate::Zero());
-  paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
-      relay_path_state == 1 ? kRelayPacerBurstIntervalMs : 40));
+  paced_sender_->SetSendBurstInterval(
+      PacerBurstInterval(relay_path_state == 1, host_direct_path_state == 1));
   paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(
       media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent
           ? kDesktopPacerQueueLimitMs
@@ -411,7 +421,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   resolution_adapter_ = std::make_unique<ResolutionAdapter>(
       video_quality_, media_config_.max_frame_rate,
       media_config_.video_content_type,
-      media_config_.video_degradation_preference);
+      media_config_.video_degradation_preference, video_codec_type_ == VideoCodecType::H265);
 
   {
     std::shared_lock lock(stream_senders_mutex_);
@@ -958,6 +968,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       context->source_width = source_width;
       context->source_height = source_height;
       context->source_resolution_initialized_ms = clock_->CurrentTimeMs();
+      context->last_static_detail_refresh_ms = -1;
       context->initial_resolution_recovery = true;
       context->native_resolution_probe_attempted = false;
       context->keyframe_limited_upgrade = false;
@@ -1012,7 +1023,12 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       const bool startup_keyframe =
           PrepareStartupKeyframe(context, frame_bitrate, &force_i_frame);
 
-      if (!startup_keyframe && force_i_frame && resolution_adapter_) {
+      // For high-detail HEVC, try the working size. The encoded IDR's actual
+      // bytes decide its retry size below; a transient estimate alone should
+      // not downscale all subsequent desktop frames.
+      if (!startup_keyframe && !context->keyframe_same_resolution_retry &&
+          force_i_frame && resolution_adapter_ &&
+          !resolution_adapter_->IsHighDetailBalancedHevc()) {
         int width = 0;
         int height = 0;
         if (resolution_adapter_->GetResolution(
@@ -1221,8 +1237,13 @@ bool IceTransportController::PrepareStartupKeyframe(
                         frame_bitrate * kDesktopKeyFrameBudgetMs / 8000);
   context->keyframe_size_budget_bytes =
       context->regular_keyframe_size_budget_bytes;
+  // A readable desktop IDR often needs more than 600 ms of media budget
+  // on a sub-megabit link. Keep both a byte limit and pacer backpressure.
+  const bool high_detail = resolution_adapter_->IsHighDetailBalancedHevc();
+  const int64_t recovery_ms = high_detail ? 800 : kStartupKeyFrameBudgetMs;
   context->recovery_keyframe_budget_bytes = std::min<int64_t>(
-      kStartupKeyFrameMaxBytes, frame_bitrate * kStartupKeyFrameBudgetMs / 8000);
+      high_detail ? kHighDetailKeyFrameMaxBytes : kStartupKeyFrameMaxBytes,
+      frame_bitrate * recovery_ms / 8000);
   const int64_t now_ms = clock_->CurrentTimeMs();
   if (!context->startup_resolution_attempted) {
     context->startup_resolution_attempted = true;
@@ -1234,8 +1255,16 @@ bool IceTransportController::PrepareStartupKeyframe(
         resolution_adapter_->GetStartupResolution(context->source_width,
                                                   context->source_height,
                                                   &width, &height) == 0) {
-      context->target_width = width;
-      context->target_height = height;
+      // A live switch already prepared an encoder for the established link.
+      // The 720p cold-start guess would discard those pixels and force another
+      // hardware reconfiguration on the first capture.
+      if (!resolution_adapter_->IsHighDetailBalancedHevc() ||
+          !context->video_settings_generation ||
+          !IsStreamActive(*context, now_ms, /*include_capture=*/false) ||
+          !context->target_width || !context->target_height) {
+        context->target_width = width;
+        context->target_height = height;
+      }
       context->startup_keyframe_pending = true;
       context->startup_keyframe_started_ms = now_ms;
       context->awaiting_budget_keyframe = true;
@@ -2299,17 +2328,26 @@ int IceTransportController::OnVideoEncoded(
     }
     int floor_width = 0, floor_height = 0;
     bool at_floor = false;
+    bool retry_delivered_size = false;
     if (budget > 0 && keyframe && encoded_frame.Size() > budget) {
       std::tie(floor_width, floor_height) = ResolutionAdapter::MinimumResolution(
           context->source_width, context->source_height);
       at_floor = static_cast<int>(encoded_frame.EncodedWidth()) <= floor_width ||
                  static_cast<int>(encoded_frame.EncodedHeight()) <= floor_height;
-      if (at_floor && paced_sender_ &&
+      // At high-detail HEVC settings, a text-heavy IDR can exceed the regular
+      // 180 ms budget even while the queue is empty. Use the bounded recovery
+      // allowance before shrinking the whole stream to make one IDR fit.
+      if ((at_floor || resolution_adapter_->IsHighDetailBalancedHevc()) && paced_sender_ &&
           paced_sender_->ExpectedQueueTime() < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
           paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs)) {
         // Charge a bounded recovery frame to the frame dropper and let
         // normal queue admission pause captures while the pacer drains.
         budget = std::max(budget, context->recovery_keyframe_budget_bytes);
+        const auto& last = context->last_sent_keyframe;
+        retry_delivered_size = resolution_adapter_->IsHighDetailBalancedHevc() &&
+            last && last->expires_ms > now_ms && last->projected_bytes <= budget &&
+            last->width == static_cast<int>(encoded_frame.EncodedWidth()) &&
+            last->height == static_cast<int>(encoded_frame.EncodedHeight());
       }
     }
     if (budget > 0 && keyframe && encoded_frame.Size() > budget) {
@@ -2324,16 +2362,7 @@ int IceTransportController::OnVideoEncoded(
       // One modest overshoot at a proven healthy size can be scene-dependent.
       // Discard it and request one fresh keyframe before changing resolution.
       // Never send over budget or grant this retry to an unproven upgrade.
-      const bool retry_same_resolution =
-          media_config_.video_degradation_preference ==
-              MiniRtcVideoDegradationPreference::Balanced &&
-          media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
-          !context->resolution_upgrade_probe_active &&
-          !context->awaiting_budget_keyframe &&
-          !context->resolution_upgrade_network_blocked &&
-          context->keyframe_budget_retry_count == 0 &&
-          encoded_frame.EncodedWidth() == context->target_width &&
-          encoded_frame.EncodedHeight() == context->target_height &&
+      const bool recently_healthy_size =
           context->encoded_frame_rate_ready &&
           context->measured_encoded_frame_rate >=
               VideoAdaptationPolicy::UpgradeFrameRate(
@@ -2346,6 +2375,17 @@ int IceTransportController::OnVideoEncoded(
           context->normalized_qp_ewma >= 0 &&
           context->normalized_qp_ewma <= 0.60f &&
           static_cast<double>(encoded_frame.Size()) <= budget * 1.25;
+      const bool retry_same_resolution =
+          media_config_.video_degradation_preference ==
+              MiniRtcVideoDegradationPreference::Balanced &&
+          media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+          !context->resolution_upgrade_probe_active &&
+          !context->awaiting_budget_keyframe &&
+          !context->resolution_upgrade_network_blocked &&
+          context->keyframe_budget_retry_count == 0 &&
+          encoded_frame.EncodedWidth() == context->target_width &&
+          encoded_frame.EncodedHeight() == context->target_height &&
+          (retry_delivered_size || recently_healthy_size);
       if (retry_same_resolution) {
         context->keyframe_resolution_recovery =
             StreamContext::KeyframeResolutionRecovery{
@@ -2638,8 +2678,8 @@ void IceTransportController::SetRelayPath(bool relay_path,
         const auto now = webrtc_clock_->CurrentTime();
         if (paced_sender_) {
           paced_sender_->PauseProbingUntil(now);
-          paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
-              relay_path ? kRelayPacerBurstIntervalMs : 40));
+          paced_sender_->SetSendBurstInterval(
+              PacerBurstInterval(relay_path, normalized_host_direct));
           paced_sender_->SetMaxBurstSize(PacingController::kMaxBurstSize);
           paced_sender_->SetMaxHoldBackWindow(
               PacedSender::kDefaultMaxHoldBackWindow);
@@ -3323,7 +3363,7 @@ int IceTransportController::UpdateVideoSettings(
     const bool frame_rate_only = self->video_quality_ == quality &&
         current_config.video_degradation_preference == preference;
     ResolutionAdapter adapter(quality, frame_rate, current_config.video_content_type,
-                              preference);
+                              preference, self->video_codec_type_ == VideoCodecType::H265);
     for (auto& [name, context] : self->stream_senders_) {
       if (!context || context->type != StreamType::kVideo) continue;
       auto config = current_config;
@@ -3331,8 +3371,9 @@ int IceTransportController::UpdateVideoSettings(
       config.video_degradation_preference = preference;
       config.init_width = context->target_width.value_or(config.init_width);
       config.init_height = context->target_height.value_or(config.init_height);
-      config.init_bitrate =
-          context->applied_target_bitrate.value_or(MINIRTC_INIT_BITRATE);
+      config.init_bitrate = context->desired_target_bitrate.value_or(
+          context->applied_target_bitrate.value_or(MINIRTC_INIT_BITRATE));
+      config.average_bitrate = config.init_bitrate;
       if (context->source_width > 0 && context->source_height > 0) {
         const auto [width, height] = FitVideoResolution(
             context->source_width, context->source_height, 0, 0,
@@ -3424,6 +3465,7 @@ int IceTransportController::UpdateVideoSettings(
       context->keyframe_failed_bytes = 0;
       context->keyframe_failure_ms = 0;
       context->keyframe_same_resolution_retry = false;
+      context->last_static_detail_refresh_ms = -1;
       context->startup_keyframe_pending = false;
       context->mapped_target_width.reset();
       context->mapped_target_height.reset();
@@ -3989,7 +4031,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
             network_estimate.round_trip_time.IsFinite()
                 ? network_estimate.round_trip_time.ms()
                 : std::numeric_limits<int64_t>::max();
-        const bool static_content_candidate =
+        const bool static_alr =
             VideoAdaptationPolicy::IsStaticContentCandidate(
                 is_screen_content, network_estimate.in_alr,
                 network_estimate.loss_rate_ratio, network_rtt_ms);
@@ -4015,6 +4057,20 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
           context->resolution_upgrade_network_blocked =
               allow_spatial_downgrade && is_screen_content &&
               static_content_network_critical;
+          // An on-demand desktop can be idle even between ALR estimates.
+          // Require recent small delta frames as well as sparse captures: a
+          // backlogged encoder or a slowly updating video is not a still page.
+          bool idle_detail = false;
+          if (resolution_adapter_->IsHighDetailBalancedHevc() &&
+              !static_content_network_critical && context->frame_admission_metrics_ready &&
+              context->measured_capture_input_frame_rate > 0 &&
+              context->measured_capture_input_frame_rate <= 15) {
+            const size_t max_delta = context->video_rate_control.max_delta_frame_bytes(now_ms);
+            idle_detail = max_delta > 0 &&
+                max_delta < static_cast<size_t>(std::max(0, sub_target_bitrate) / (8 * 30)) &&
+                context->video_rate_control.encoded_bitrate_bps(now_ms) < sub_target_bitrate / 4;
+          }
+          const bool static_content_candidate = static_alr || idle_detail;
           const bool was_frozen = context->freeze_resolution;
           if (!context->static_content_candidate_initialized ||
               context->static_content_candidate != static_content_candidate) {
@@ -4085,7 +4141,14 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
             }
           }
 
-          if (context->freeze_resolution && !allow_spatial_downgrade) {
+          // A still page needs one sharp refresh, even when its capture rate
+          // cannot qualify a moving-video upgrade. A failed IDR still goes
+          // through bounded recovery; let the stream settle before retrying.
+          const bool refresh_detail = idle_detail && !context->awaiting_budget_keyframe &&
+              !context->resolution_upgrade_probe_active &&
+              (context->last_static_detail_refresh_ms < 0 ||
+               now_ms - context->last_static_detail_refresh_ms >= 15000);
+          if (context->freeze_resolution && (!allow_spatial_downgrade || refresh_detail)) {
             // Quality-priority static content can use the selected quality
             // ceiling even when its instantaneous bitrate is low. Still respect
             // Low/Medium caps instead of unconditionally restoring native.
@@ -4112,6 +4175,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
                        context->target_width.value() != quality_width ||
                        context->target_height.value() != quality_height);
             if (target_changed) {
+              if (refresh_detail) context->last_static_detail_refresh_ms = now_ms;
               if (use_native) {
                 context->target_width.reset();
                 context->target_height.reset();

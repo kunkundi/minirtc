@@ -177,8 +177,8 @@ ResolutionAdapter::ResolutionAdapter(MiniRtcVideoQuality video_quality,
                                      int video_frame_rate,
                                      MiniRtcVideoContentType video_content_type,
                                      MiniRtcVideoDegradationPreference
-                                         video_degradation_preference)
-    : video_quality_(video_quality),
+                                         video_degradation_preference, bool hevc)
+    : hevc_(hevc), video_quality_(video_quality),
       video_frame_rate_(std::clamp(video_frame_rate, 15, kMaxVideoFrameRate)),
       video_content_type_(video_content_type),
       video_degradation_preference_(video_degradation_preference) {}
@@ -196,7 +196,19 @@ int ResolutionAdapter::GetMaxPixelsForQuality() const {
   }
 }
 
+bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
+  return hevc_ && video_quality_ == MiniRtcVideoQualityHigh &&
+         video_content_type_ == MiniRtcVideoContentType::ScreenContent &&
+         video_degradation_preference_ == MiniRtcVideoDegradationPreference::Balanced;
+}
+
 float ResolutionAdapter::GetBitrateCoefficient() const {
+  if (IsHighDetailBalancedHevc()) {
+    // Budget HEVC desktop detail at balanced motion (30 fps). Charging every
+    // requested capture at the AVC rate maps a 1 Mbps text screen below 360p.
+    constexpr float kBitsPerPixelAtBalancedRate = 0.025f;
+    return std::min(video_frame_rate_, 30) * kBitsPerPixelAtBalancedRate;
+  }
   if (video_content_type_ != MiniRtcVideoContentType::ScreenContent) {
     return kLegacyBitrateCoeff;
   }
