@@ -154,6 +154,7 @@ class DataChannelTransport
   std::mutex feedback_mutex_;
   uint64_t feedback_sequence_ = 0;
   int64_t last_feedback_ms_ = -1;
+  int64_t last_frame_refresh_ms_ = -1;
   int64_t last_receiver_log_ms_ = -1;
   std::atomic<bool> b_force_i_frame_;
   std::mutex force_i_frame_streams_mutex_;

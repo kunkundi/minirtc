@@ -940,6 +940,14 @@ int PeerConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   return 0;
 }
 
+int PeerConnection::RequestRemoteVideoKeyFrame(const std::string& remote_id,
+                                              const char* stream_id) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  auto it = peer_connection_map_.find(remote_id);
+  if (it == peer_connection_map_.end() || !it->second) return -1;
+  return it->second->RequestRemoteVideoKeyFrame(stream_id);
+}
+
 int PeerConnection::RequestVideoKeyFrame(const char* stream_id) {
   std::shared_lock lock(peer_connection_map_mutex_);
   int ret = -1;

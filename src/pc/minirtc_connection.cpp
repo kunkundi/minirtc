@@ -128,6 +128,10 @@ int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   return 0;
 }
 
+int MiniRtcConnection::RequestRemoteVideoKeyFrame(const char* stream_id) {
+  return ice_transport_ ? ice_transport_->RequestRemoteVideoKeyFrame(stream_id) : -1;
+}
+
 int MiniRtcConnection::RequestVideoKeyFrame(const char* stream_id) {
   if (!ice_transport_) {
     return -1;

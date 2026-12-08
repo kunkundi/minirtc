@@ -459,7 +459,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   }
 
   {
-    std::shared_lock lock(stream_receivers_mutex_);
+    std::unique_lock lock(stream_receivers_mutex_);
     for (auto& [_, context] : stream_receivers_) {
       if (context) {
         if (context->type == StreamType::kVideo) {
@@ -2211,6 +2211,16 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   context->ResetEncoderQualityTracking();
   context->ResetEncodeQueueDelayTracking();
   context->post_upgrade_protection_until_ms = 0;
+}
+
+int IceTransportController::RequestRemoteVideoKeyFrame(const std::string& channel_name) {
+  if (!media_transport_ready_.load() || !is_running_.load()) return -1;
+  std::shared_lock lock(stream_receivers_mutex_);
+  const auto it = stream_receivers_.find(channel_name);
+  if (it == stream_receivers_.end() || !it->second ||
+      it->second->type != StreamType::kVideo || !it->second->transceiver) return -1;
+  auto receiver = std::static_pointer_cast<VideoChannelReceive>(it->second->transceiver);
+  return receiver->RequestRefreshFrame() ? 0 : -1;
 }
 
 void IceTransportController::FullIntraRequest() {

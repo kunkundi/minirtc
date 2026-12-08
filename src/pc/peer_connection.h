@@ -124,6 +124,7 @@ class PeerConnection {
   MiniRtcSignalStatus GetSignalStatus();
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame, const char* stream_id);
+  int RequestRemoteVideoKeyFrame(const std::string& remote_id, const char* stream_id);
   int RequestVideoKeyFrame(const char* stream_id);
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(const std::string& remote_id, int max_bitrate_bps);

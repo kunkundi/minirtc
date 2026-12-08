@@ -1018,6 +1018,14 @@ MINIRTC_API int MiniRtcSetVideoSendPaused(
  */
 MINIRTC_API int MiniRtcRequestVideoKeyFrame(MiniRtcPeerPtr* peer_ptr, const char* stream_id);
 
+/** Ask a specific remote RTP sender to refresh a negotiated video stream.
+ * Uses receiver-side RTCP FIR pacing and keeps decoding incoming frames.
+ * Returns 0 if a request was sent, -1 if unavailable or already paced.
+ */
+MINIRTC_API int MiniRtcRequestRemoteVideoKeyFrame(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
+    const char* stream_id);
+
 /// Request local key frames for all outgoing video streams on current peers.
 /// Return values and asynchronous behavior follow MiniRtcRequestVideoKeyFrame.
 MINIRTC_API int MiniRtcRequestAllVideoKeyFrames(MiniRtcPeerPtr* peer_ptr);

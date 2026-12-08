@@ -284,6 +284,15 @@ int MiniRtcRequestVideoKeyFrame(MiniRtcPeerPtr* peer_ptr,
   return peer_ptr->peer_connection->RequestVideoKeyFrame(stream_id);
 }
 
+int MiniRtcRequestRemoteVideoKeyFrame(MiniRtcPeerPtr* peer_ptr,
+                                      const char* remote_id, size_t remote_id_size,
+                                      const char* stream_id) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !remote_id || !remote_id_size ||
+      !stream_id || !*stream_id) return -1;
+  return peer_ptr->peer_connection->RequestRemoteVideoKeyFrame(
+      std::string(remote_id, remote_id_size), stream_id);
+}
+
 int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
                                size_t remote_id_size,
                                MiniRtcVideoQuality quality, int frame_rate,

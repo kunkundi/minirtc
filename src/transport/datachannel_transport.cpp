@@ -614,10 +614,19 @@ void DataChannelTransport::ProcessBrowserFeedback(const std::string& message) {
     const double decode_ms = report.value("decode_ms", 0.0);
     const double fps = report.value("fps", 0.0);
     const bool frozen = report.value("frozen", false);
+    const auto refresh = report.value("refresh_stream", std::string{});
     if (!media_handler_->OnTelemetry(lost, expected, rtt_ms, jitter_ms,
-                                     decode_ms, fps, frozen,
+                                     decode_ms, fps, frozen && refresh.empty(),
                                      report.value("received_bps", 0)))
       return;
+    if (!refresh.empty() && frozen &&
+        (last_frame_refresh_ms_ < 0 || now - last_frame_refresh_ms_ >= 1000)) {
+      std::shared_lock streams_lock(video_streams_mutex_);
+      if (video_streams_.count(refresh)) {
+        RequestVideoKeyFrame(refresh);
+        last_frame_refresh_ms_ = now;
+      }
+    }
     feedback_sequence_ = sequence;
     last_feedback_ms_ = now;
     if (last_receiver_log_ms_ < 0 || now - last_receiver_log_ms_ >= 5000) {

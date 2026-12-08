@@ -107,6 +107,7 @@ class ConnectionInterface {
 
   virtual int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                              const char* stream_id) = 0;
+  virtual int RequestRemoteVideoKeyFrame(const char*) { return -1; }
   virtual int RequestVideoKeyFrame(const char* stream_id) = 0;
   virtual int RequestAllVideoKeyFrames() = 0;
   // Unsupported transports reject optional live settings.

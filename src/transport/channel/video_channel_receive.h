@@ -37,6 +37,9 @@ class VideoChannelReceive : public MediaChannel {
 
   int OnReceiveRtpPacket(const char *data, size_t size) override;
 
+  bool RequestRefreshFrame() {
+    return rtp_video_receiver_ && rtp_video_receiver_->RequestRefreshFrame();
+  }
   void RequestKeyFrame() override;
 
   void OnRttUpdate(int64_t rtt_ms) override;

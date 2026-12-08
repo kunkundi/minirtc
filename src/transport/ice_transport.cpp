@@ -1843,6 +1843,11 @@ int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   return -1;
 }
 
+int IceTransport::RequestRemoteVideoKeyFrame(const std::string& stream_name) {
+  return ice_transport_controller_
+      ? ice_transport_controller_->RequestRemoteVideoKeyFrame(stream_name) : -1;
+}
+
 int IceTransport::RequestVideoKeyFrame(const std::string& stream_name) {
   if (!ice_transport_controller_) {
     return -1;

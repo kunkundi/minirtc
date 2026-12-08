@@ -95,6 +95,9 @@ class RtpVideoReceiver : public ThreadBase {
   }
   void ResetClockOffset() { rtp_timestamp_mapper_.ResetClockOffset(); }
 
+  // A viewer can need a fresh picture even while the RTP reference chain
+  // is intact. Preserve useful deltas and leave retries to the active viewer.
+  bool RequestRefreshFrame() { return SendKeyFrameRequest(false); }
   void RequestKeyFrame();
 
  private:

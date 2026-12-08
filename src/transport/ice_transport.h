@@ -104,6 +104,7 @@ class IceTransport {
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                      const std::string& stream_name);
 
+  int RequestRemoteVideoKeyFrame(const std::string& stream_name);
   int RequestVideoKeyFrame(const std::string& stream_name);
 
   int RequestAllVideoKeyFrames();

@@ -133,6 +133,7 @@ class IceTransportController
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference);
 
+  int RequestRemoteVideoKeyFrame(const std::string& channel_name);
   void FullIntraRequest();
   void FullIntraRequest(const std::string& channel_name) {
     if (channel_name.empty()) {
