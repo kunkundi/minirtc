@@ -48,12 +48,21 @@ package("gssdp")
     add_includedirs("include/gssdp-1.6")
     add_links("gssdp-1.6")
     if is_plat("windows", "mingw") then add_syslinks("ws2_32", "iphlpapi") end
+    if is_plat("windows") and is_arch("x86") then
+        add_configs("win32_mib_table_cleanup", {description = "Use the Win32 calling convention for FreeMibTable", default = true, type = "boolean", readonly = true})
+    end
     on_install(function (package)
         io.replace("meson.build", "subdir('tests')", "", {plain = true})
         if package:is_plat("windows") then
             -- GSSDP 1.6.4 includes this POSIX header unconditionally, although
             -- its Windows implementation does not use it and MSVC lacks it.
             io.replace("libgssdp/gssdp-client.c", "#include <unistd.h>", "", {plain = true})
+        end
+        if package:config("win32_mib_table_cleanup") then
+            -- MSVC's g_clear_pointer calls through a cdecl GDestroyNotify.
+            -- FreeMibTable is stdcall on x86 and must release its own argument.
+            io.replace("libgssdp/gssdp-net-win32.c", "g_clear_pointer (&pipTable, FreeMibTable);",
+                "if (pipTable)\n                FreeMibTable (pipTable);", {plain = true})
         end
         import("package.tools.meson").install(package, {"-Ddefault_library=static",
             "-Dintrospection=false", "-Dvapi=false", "-Dgtk_doc=false",
