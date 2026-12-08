@@ -5,6 +5,7 @@
 
 #include "common.h"
 #include "ice_server_resolver.h"
+#include "turn_latency_probe.h"
 #include "ice_utils.h"
 #include "log.h"
 #include "nlohmann/json.hpp"
@@ -395,7 +396,12 @@ DataChannelConnection::CreateDataChannelConnection(
         callbacks_.user_data);
     return nullptr;
   }
-  for (const auto& server : relays) {
+  // libdatachannel (patched, see thirdparty/libdatachannel) registers TURN
+  // servers in this order, and libnice prefers relays registered later, so
+  // the fastest measured relay goes last.
+  const auto ranked = RankTurnServerEndpoints(relays);
+  for (auto it = ranked.rbegin(); it != ranked.rend(); ++it) {
+    const auto& server = *it;
     resolved_config.iceServers.emplace_back(
         server.host, server.port, server.username, server.password,
         server.tcp ? ::rtc::IceServer::RelayType::TurnTcp

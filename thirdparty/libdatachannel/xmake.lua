@@ -17,6 +17,7 @@ package("libdatachannel")
     add_configs("mbedtls", {description = "Use Mbed TLS instead of OpenSSL", default = false, type = "boolean"})
     add_configs("nice", {description = "Use libnice instead of libjuice", default = true, type = "boolean"})
     add_configs("multi_stun", {description = "Use MiniRTC multi-endpoint STUN extension", default = true, type = "boolean", readonly = true})
+    add_configs("ordered_turn", {description = "Register TURN servers in the caller's order instead of shuffling them", default = true, type = "boolean", readonly = true})
     add_configs("websocket", {description = "Enable WebSocket support", default = false, type = "boolean"})
     add_configs("media", {description = "Enable media transport support", default = true, type = "boolean"})
     add_configs("capi_stdcall", {description = "Set calling convention of C API callbacks stdcall", default = false, type = "boolean"})
@@ -103,6 +104,14 @@ package("libdatachannel")
     bool success = false;
     for (auto &server : servers) {
         if (multiStun) break;]], {plain = true})
+            -- libnice prefers relays registered later; MiniRTC ranks them by
+            -- measured latency and passes the fastest last, so keep that order.
+            io.replace("src/impl/icetransport.cpp",
+                "// Add TURN servers\n\tfor (const auto &server : servers)",
+                "// Add TURN servers in the caller's order (MiniRTC relay ranking)\n\tfor (const auto &server : config.iceServers)",
+                {plain = true})
+            assert(io.readfile("src/impl/icetransport.cpp"):find("MiniRTC relay ranking", 1, true),
+                "libdatachannel: the TURN registration loop changed; update the ordered_turn replacement")
             io.replace("src/impl/icetransport.cpp", '"upnp", FALSE, nullptr',
                 '"upnp", config.iceTransportPolicy == TransportPolicy::Relay ? FALSE : TRUE, nullptr',
                 {plain = true})
