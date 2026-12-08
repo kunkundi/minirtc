@@ -22,7 +22,8 @@ class ResolutionAdapter {
                     MiniRtcVideoContentType video_content_type =
                         MiniRtcVideoContentType::ScreenContent,
                     MiniRtcVideoDegradationPreference video_degradation_preference =
-                        MiniRtcVideoDegradationPreference::MaintainResolution);
+                        MiniRtcVideoDegradationPreference::MaintainResolution,
+                    bool hevc = false);
   ~ResolutionAdapter();
 
  public:
@@ -50,6 +51,7 @@ class ResolutionAdapter {
  public:
   std::vector<ResolutionBitrateLimits> GetBitrateLimits() const;
   int GetMaxPixelsForQuality() const;
+  bool IsHighDetailBalancedHevc() const;
 
   int SetTargetBitrate(int bitrate);
 
@@ -76,6 +78,7 @@ class ResolutionAdapter {
  private:
   std::vector<uint8_t> tmp_buffer_;
   std::vector<uint8_t> scale_scratch_buffer_;
+  const bool hevc_;
   MiniRtcVideoQuality video_quality_;
   int video_frame_rate_;
   MiniRtcVideoContentType video_content_type_;

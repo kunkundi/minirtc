@@ -49,7 +49,7 @@ class CodecThread {
   HRESULT Status() const { return status_; }
 
   template <typename F>
-  auto Call(F&& function) -> std::invoke_result_t<F> {
+  auto Submit(F&& function) -> std::future<std::invoke_result_t<F>> {
     using Result = std::invoke_result_t<F>;
     auto task = std::make_shared<std::packaged_task<Result()>>(
         std::forward<F>(function));
@@ -59,7 +59,12 @@ class CodecThread {
       tasks_.push([task] { (*task)(); });
     }
     ready_.notify_one();
-    return result.get();
+    return result;
+  }
+
+  template <typename F>
+  auto Call(F&& function) -> std::invoke_result_t<F> {
+    return Submit(std::forward<F>(function)).get();
   }
 
  private:
