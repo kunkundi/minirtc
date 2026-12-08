@@ -199,7 +199,7 @@ MiniRtcParams MakeParams(const char* login_identity,
 - 桌面 libnice 构建启用 UPnP，可在非强制中继模式尝试网关映射。iOS、Android 和 HarmonyOS 配方禁用 UPnP；实际映射能力还取决于网关。
 - 匹配的 libnice 补丁允许受支持的原生对端在使用中继后继续尝试升级到 P2P；强制中继模式不执行这种升级。不要将其理解为所有对端都能无条件切回直连。
 - Windows、Linux 和 macOS 使用设备 ID 建连时，优先发布和检查系统能够识别为有线以太网的直连候选。Wi-Fi 和介质类型未知的候选仍参与连通性检查，有线路径不可达时可通过其他可达候选建连。
-- 默认忽略若干虚拟接口前缀，包括 Docker、TUN / TAP、WireGuard、Tailscale、ZeroTier。需要通过这些接口收集候选时，以 `--MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES=true` 重新配置并构建。列表与补丁见 [libnice 配方](../thirdparty/libnice/xmake.lua)。
+- 默认忽略若干虚拟接口前缀，包括 Docker、TUN / TAP、WireGuard、Tailscale、ZeroTier。Windows 同时匹配网卡显示名称和驱动描述，并跳过 Fake-IP 隧道常用的 `198.18.0.0/15` 地址。需要通过 VPN 或该网段收集候选时，以 `--MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES=true` 重新配置并构建。列表与补丁见 [libnice 配方](../thirdparty/libnice/xmake.lua)。
 
 ### TLS 与 INI 配置
 

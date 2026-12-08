@@ -198,7 +198,7 @@ After negotiating this capability, MiniRTC rejects missing, invalid, or expired 
 - The example leaves static TURN endpoints and credentials empty and uses server-issued values. Relay connections require correctly configured Coturn, a reachable advertised address, and valid credentials. `MiniRtcTurnAutoUdpTcp` does not deploy a relay service.
 - Desktop libnice builds enable UPnP and can attempt gateway mapping outside forced-relay modes. The iOS, Android, and HarmonyOS recipes disable UPnP; support also depends on the gateway.
 - The matching libnice patches let supported native peers keep trying to upgrade a relayed connection to P2P. Forced-relay modes do not perform this upgrade; it is not an unconditional switch available for every peer.
-- Several virtual-interface prefixes are excluded by default, including Docker, TUN / TAP, WireGuard, Tailscale, and ZeroTier. To gather candidates through those interfaces, reconfigure and build with `--MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES=true`. See the [libnice recipe](../thirdparty/libnice/xmake.lua) for the list and patches.
+- Several virtual-interface prefixes are excluded by default, including Docker, TUN / TAP, WireGuard, Tailscale, and ZeroTier. Windows checks both the adapter's friendly name and its driver description and skips addresses in `198.18.0.0/15`, a range commonly used by Fake-IP tunnels. To gather candidates through a VPN or on that subnet, reconfigure and build with `--MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES=true`. See the [libnice recipe](../thirdparty/libnice/xmake.lua) for the list and patches.
 
 ### TLS and INI configuration
 

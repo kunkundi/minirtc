@@ -1,0 +1,92 @@
+diff --git a/agent/interfaces.c b/agent/interfaces.c
+index a0256f1..d3f092b 100644
+--- a/agent/interfaces.c
++++ b/agent/interfaces.c
+@@ -728,17 +728,48 @@ nice_interfaces_get_local_interfaces (void)
+   return ret;
+ }
+ 
++#ifdef IGNORED_IFACE_PREFIX
++static gboolean
++win32_ignored_adapter (const IP_ADAPTER_ADDRESSES *adapter)
++{
++  const WCHAR *fields[] = { adapter->FriendlyName, adapter->Description };
++
++  for (guint i = 0; i < G_N_ELEMENTS (fields); i++) {
++    if (!fields[i])
++      continue;
++    gchar *name = g_utf16_to_utf8 (fields[i], -1, NULL, NULL, NULL);
++    if (!name)
++      continue;
++    for (const gchar **prefix = ignored_iface_prefix_list; *prefix; prefix++) {
++      if (g_str_has_prefix (name, *prefix)) {
++        nice_debug ("Ignoring interface %s matching prefix %s", name, *prefix);
++        g_free (name);
++        return TRUE;
++      }
++    }
++    g_free (name);
++  }
++  return FALSE;
++}
++
++static gboolean
++win32_is_benchmark_address (const struct sockaddr *addr)
++{
++  if (addr->sa_family != AF_INET)
++    return FALSE;
++
++  /* RFC 2544 198.18.0.0/15, also used by Fake-IP tunnels. */
++  const struct sockaddr_in *ipv4 = (const struct sockaddr_in *) addr;
++  return (ntohl (ipv4->sin_addr.s_addr) & 0xfffe0000u) == 0xc6120000u;
++}
++#endif
++
+ GList *
+ nice_interfaces_get_local_ips (gboolean include_loopback)
+ {
+   IP_ADAPTER_ADDRESSES *addresses, *a;
+   DWORD pref = 0;
+   GList *ret = NULL;
+-#ifdef IGNORED_IFACE_PREFIX
+-  const gchar **prefix;
+-  gboolean ignored;
+-  char output[256];
+-#endif
+ 
+   addresses = _nice_get_adapters_addresses ();
+   if (!addresses)
+@@ -786,18 +817,7 @@ nice_interfaces_get_local_ips (gboolean include_loopback)
+     }
+ 
+ #ifdef IGNORED_IFACE_PREFIX
+-    sprintf_s(output, 256, "%ws", a->FriendlyName);
+-    ignored = FALSE;
+-    for (prefix = ignored_iface_prefix_list; *prefix; prefix++) {
+-      if (g_str_has_prefix (output, *prefix)) {
+-        nice_debug ("Ignoring interface %s as it matches prefix %s",
+-            output, *prefix);
+-        ignored = TRUE;
+-        break;
+-      }
+-    }
+-
+-    if (ignored)
++    if (win32_ignored_adapter (a))
+       continue;
+ #endif
+ 
+@@ -806,6 +826,13 @@ nice_interfaces_get_local_ips (gboolean include_loopback)
+          unicast != NULL; unicast = unicast->Next) {
+       gchar *addr_string;
+ 
++      if (!unicast->Address.lpSockaddr)
++        continue;
++#ifdef IGNORED_IFACE_PREFIX
++      if (win32_is_benchmark_address (unicast->Address.lpSockaddr))
++        continue;
++#endif
++
+       addr_string = sockaddr_to_string (unicast->Address.lpSockaddr);
+       if (addr_string == NULL) {
+         nice_debug ("Failed to convert address to string for interface ‘%S’.",

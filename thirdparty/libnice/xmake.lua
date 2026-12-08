@@ -34,6 +34,9 @@ package("libnice")
     if is_plat("macosx") then
         add_frameworks("SystemConfiguration", "CoreFoundation")
     end
+    if is_plat("windows") then
+        add_configs("windows_tun_filter_revision", {description = "Filter Windows ICE candidates by adapter name, driver and address", default = "1", type = "string", readonly = true})
+    end
     add_configs("relay_ready_revision", {description = "Nominated relay readiness and blocker diagnostics", default = "2", type = "string", readonly = true})
     add_configs("direct_peer_ipv6", {description = "Pinned IPv6 peer and link-local scope", default = true, type = "boolean", readonly = true})
     add_configs("direct_peer", {description = "Pinned LAN peer address boundary", default = true, type = "boolean", readonly = true})
@@ -55,6 +58,13 @@ package("libnice")
     end
 
     add_configs("include_virtual_interfaces", {description = "Gather candidates from VPN/TUN interfaces", default = false, type = "boolean"})
+
+    on_load(function (package)
+        if package:is_plat("windows") and not package:config("include_virtual_interfaces") then
+            package:add("patches", "0.1.24", path.join(os.scriptdir(), "patches", "windows_tun_filter_0.1.24.patch"),
+                "08095af9205f716f1cfcbc5cbfb8588481fdf2a9332bddc1fd7d016a53166f08")
+        end
+    end)
 
     on_install(function (package)
         -- libnice 0.1.24 still requests the older pkg-config API name.
@@ -80,8 +90,11 @@ package("libnice")
         }
 
         if not package:config("include_virtual_interfaces") then
-            table.insert(configs,
-                "-Dignored-network-interface-prefix=docker,veth,virbr,vnet,utun,tun,tap,wg,Wintun,WireGuard,Tailscale,tailscale,ZeroTier,zerotier")
+            local prefixes = "docker,veth,virbr,vnet,utun,tun,tap,wg,Wintun,WireGuard,Tailscale,tailscale,ZeroTier,zerotier"
+            if package:is_plat("windows") then
+                prefixes = prefixes .. ",Meta Tunnel,Mihomo,Clash,sing-tun"
+            end
+            table.insert(configs, "-Dignored-network-interface-prefix=" .. prefixes)
         end
 
         if package:is_plat("macosx", "iphoneos") then
