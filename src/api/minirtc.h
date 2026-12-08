@@ -861,6 +861,12 @@ MINIRTC_API int MiniRtcDisconnectPeerConnection(
 MINIRTC_API int MiniRtcSendSignalMessage(
     MiniRtcPeerPtr* peer_ptr, const char* message, size_t size);
 
+/// Configure optional per-endpoint diagnostics before MiniRtcInit. Directory is private UTF-8.
+MINIRTC_API int MiniRtcSetDiagnosticDirectory(MiniRtcPeerPtr* peer, const char* directory);
+/// Read current installation details or the most recent local failure, even after a server change.
+MINIRTC_API int MiniRtcReadDiagnosticReport(const char* directory, const char* host, int port,
+                                           bool last_failure, char* output, size_t capacity);
+
 /** Enable versioned public announcements for an identity peer before MiniRtcInit.
  * The directory is copied. Controller and other peers can omit this opt-in. */
 MINIRTC_API int MiniRtcSetAnnouncementCacheDirectory(MiniRtcPeerPtr* peer_ptr,

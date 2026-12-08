@@ -29,6 +29,7 @@
 #include "ws_client.h"
 #include "reconnect_login.h"
 #include "announcement_sync.h"
+#include "client_diagnostics.h"
 
 namespace minirtc {
 
@@ -154,6 +155,7 @@ class PeerConnection {
 
   int64_t GetSystemTimeMicros();
 
+  void SetDiagnosticDirectory(const char* directory) { diagnostic_directory_ = directory; }
   void SetAnnouncementCacheDirectory(const char* path) {
     announcements_ = std::make_unique<AnnouncementSync>(std::filesystem::u8path(path));
   }
@@ -163,6 +165,8 @@ class PeerConnection {
   int ForceSignalReconnect();
 
  private:
+  std::string diagnostic_directory_;
+  ClientDiagnostics diagnostics_;
   int Login();
   int ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::string& message);
   int SendJoinRequestLocked(const std::string& transmission_id);

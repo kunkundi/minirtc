@@ -273,6 +273,13 @@ int PeerConnection::Init(PeerConnectionParams params) {
     return -1;
   }
   uri_ = address->Url(signal_server_port_);
+  if (!diagnostic_directory_.empty()) {
+    try {
+      diagnostics_ = ClientDiagnostics::Open(diagnostic_directory_.c_str(),
+                                              cfg_signal_server_ip_.c_str(), signal_server_port_);
+    } catch (...) { diagnostics_ = {}; }
+    if (diagnostics_.id.empty()) LOG_WARN("Signaling diagnostic storage unavailable");
+  }
 
   legacy_turn_config_.reset();
   per_connection_ice_config_ = false;
@@ -363,6 +370,10 @@ int PeerConnection::Init(PeerConnectionParams params) {
         if (t == "user_join_transmission")
           outgoing_joins_.erase(it);
       }
+      if (j.contains("status") && ((t == "login" && j["status"] == "fail") ||
+          (t == "user_join_transmission" && j["status"] == "failed"))) {
+        diagnostics_.Failure(t == "login" ? "login" : "join", j);
+      }
       if (internal_signal_types_.find(t) != internal_signal_types_.end()) {
         ProcessSignal(msg);
         return;
@@ -384,6 +395,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
       LOG_INFO("Login to signal server");
       Login();
     } else if (WsStatus::WsFailed == ws_status) {
+      diagnostics_.Failure("transport", {{"error_code", "SIGNAL_CONNECTION_FAILED"}});
       ws_status_ = WsStatus::WsFailed;
       SetSignalStatus(MiniRtcSignalStatus::MiniRtcSignalFailed);
       ClearPeerConnections("signal failed");
@@ -408,6 +420,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
       on_signal_status_(MiniRtcSignalStatus::MiniRtcSignalServerClosed, user_id_.data(),
                         user_id_.size(), user_data_);
     } else if (WsStatus::WsTlsCertError == ws_status) {
+      diagnostics_.Failure("transport", {{"error_code", "TLS_CERTIFICATE_ERROR"}});
       ws_status_ = WsStatus::WsTlsCertError;
       SetSignalStatus(MiniRtcSignalStatus::MiniRtcSignalTlsCertError);
       ClearPeerConnections("signal TLS certificate error");
@@ -497,6 +510,10 @@ int PeerConnection::Login() {
   json message = on_signal_exchange_
       ? json{{"type", "login"}, {"user_id", user_id_with_pwd_}}
       : reconnect_login_.Request(user_id_with_pwd_, now);
+  if (!diagnostics_.id.empty()) {
+    message["diagnostic_id"] = diagnostics_.id;
+    LOG_INFO("Signaling login diagnostic_id={}", diagnostics_.id);
+  }
   if (announcements_) announcements_->PrepareLogin(message, uri_, user_id_);
   message["join_delivery_version"] = 1;
   message["heartbeat_version"] = 1;
