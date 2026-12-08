@@ -113,6 +113,24 @@ enum MiniRtcTurnMode : uint8_t {
   MiniRtcTurnForceTcp,
 };
 
+#define MINIRTC_HAS_PROXY_CONFIG 1
+
+/// Proxy protocol for signaling WebSocket and TURN-TCP relay connections.
+enum MiniRtcProxyType : uint8_t {
+  MiniRtcProxyNone = 0,
+  MiniRtcProxyHttp = 1,
+  MiniRtcProxySocks5 = 2,
+};
+
+/// Proxy endpoint configuration supplied to MiniRtcSetProxy before MiniRtcInit.
+typedef struct {
+  MiniRtcProxyType type;
+  char host[256];
+  int port;
+  char username[128];
+  char password[128];
+} MiniRtcProxyConfig;
+
 /// Detailed join rejection category from signaling error_code or legacy reason.
 enum class MiniRtcJoinFailureKind : uint8_t {
   PasswordRequired,
@@ -725,6 +743,15 @@ MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithLogDirectory(
 /// Create with an explicit video preference in direct settings mode.
 MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(
     const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec);
+
+/**
+ * @brief Configure HTTP or SOCKS5 proxy for signaling WebSocket and TURN-TCP.
+ * Call after MiniRtcCreatePeer and before MiniRtcInit; passing nullptr or
+ * MiniRtcProxyNone clears proxy settings.
+ * @return 0 on success, -1 for an invalid peer or invalid proxy configuration.
+ */
+MINIRTC_API int MiniRtcSetProxy(
+    MiniRtcPeerPtr* peer_ptr, const MiniRtcProxyConfig* proxy);
 
 /**
  * @brief Read configuration and start asynchronous signaling/login.

@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "proxy_config.h"
 #include "websocketpp/client.hpp"
 #include "websocketpp/common/memory.hpp"
 #include "websocketpp/config/asio_client.hpp"
@@ -50,6 +51,8 @@ enum WsStatus {
 
 namespace minirtc {
 
+class Socks5LocalBridge;
+
 class WsClient : public std::enable_shared_from_this<WsClient> {
  public:
   WsClient(std::function<void(const std::string&)> on_receive_msg_cb,
@@ -59,6 +62,8 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
 
  public:
   void Shutdown();
+
+  void SetProxy(const ProxyConfig& proxy);
 
   int Connect(const std::string& uri);
 
@@ -206,6 +211,10 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   std::atomic<int> reconnect_attempts_{0}, retry_floor_seconds_{0};
   std::atomic<int> tls_failure_count_{0};
   std::atomic<uint64_t> reconnect_generation_{0};
+
+  std::mutex proxy_mutex_;
+  ProxyConfig proxy_config_;
+  std::shared_ptr<Socks5LocalBridge> socks5_bridge_;
 
   std::function<void(const std::string&)> on_receive_msg_ = nullptr;
   std::function<void(WsStatus)> on_ws_status_ = nullptr;

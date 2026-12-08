@@ -29,6 +29,7 @@
 #include "ws_client.h"
 #include "reconnect_login.h"
 #include "announcement_sync.h"
+#include "proxy_config.h"
 
 namespace minirtc {
 
@@ -86,6 +87,7 @@ typedef struct {
   int relay_start_bitrate_bps;
   bool disable_receiver_padding_probing;
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
+  ProxyConfig proxy_config;
 } PeerConnectionParams;
 
 class PeerConnection {
@@ -104,6 +106,7 @@ class PeerConnection {
   int UpdateConnectionSettings(bool hardware_acceleration, MiniRtcVideoCodec codec,
                                MiniRtcTurnMode turn_mode,
                                std::optional<bool> desktop_realtime_rate_control = std::nullopt);
+  void SetProxy(const ProxyConfig& proxy);
 
   int Join(const std::string& transmission_id);
 
@@ -234,6 +237,7 @@ class PeerConnection {
   bool try_rejoin_with_turn_ = false;
   int reconnect_count_ = 0;
   MiniRtcTraversalMode mode_ = MiniRtcTraversalMode::MiniRtcTraversalP2P;
+  ProxyConfig proxy_config_;
 
   std::vector<int> video_payload_types_ = {rtp::PAYLOAD_TYPE::H264,
                                            rtp::PAYLOAD_TYPE::AV1};

@@ -68,6 +68,7 @@ class IceTransport {
     direct_policy_ = policy;
     direct_error_ = std::move(error);
   }
+  void SetProxyConfig(const ProxyConfig& proxy) { proxy_config_ = proxy; }
   int InitIceTransmission(const IceServerConfiguration& ice_config);
 
   int DestroyIceTransmission();
@@ -288,6 +289,7 @@ class IceTransport {
   std::atomic<bool> is_closed_{false};
   std::shared_ptr<SignalSender> ice_ws_transport_ = nullptr;
   DirectIcePolicy direct_policy_;
+  ProxyConfig proxy_config_;
   std::function<void(MiniRtcDirectError)> direct_error_;
   std::atomic<bool> secure_ready_reported_{false};
 

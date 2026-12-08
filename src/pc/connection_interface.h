@@ -13,10 +13,11 @@
 #include <string>
 #include <vector>
 
-#include "direct_ice_policy.h"
 #include "bitrate_limits.h"
+#include "direct_ice_policy.h"
 #include "ice_server_config.h"
 #include "minirtc.h"
+#include "proxy_config.h"
 
 namespace minirtc {
 
@@ -31,6 +32,7 @@ struct ConnectionInfo {
   bool disable_receiver_padding_probing = false;
   bool desktop_realtime_rate_control = true;
   DirectIcePolicy direct_policy;
+  ProxyConfig proxy_config;
   std::function<void(MiniRtcDirectError)> direct_error;
   std::optional<IceServerConfiguration> ice_config;
   std::string route_generation;

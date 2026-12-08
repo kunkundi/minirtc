@@ -14,6 +14,7 @@
 #endif
 
 #include "log.h"
+#include "socks5_local_bridge.h"
 
 namespace minirtc {
 
@@ -124,6 +125,10 @@ void WsClient::Shutdown() {
   JoinThread(callback_thread_);
   {
     std::lock_guard lock(transport_mutex_);
+    if (socks5_bridge_) {
+      socks5_bridge_->Stop();
+      socks5_bridge_.reset();
+    }
     m_endpoint_.reset();
     connection_handle_.reset();
   }
@@ -156,6 +161,10 @@ void WsClient::StopThreads() {
 
   {
     std::lock_guard lock(transport_mutex_);
+    if (socks5_bridge_) {
+      socks5_bridge_->Stop();
+      socks5_bridge_.reset();
+    }
     m_endpoint_.reset();
     connection_handle_.reset();
   }
@@ -453,6 +462,11 @@ void WsClient::RegisterHandlers() {
       });
 }
 
+void WsClient::SetProxy(const ProxyConfig& proxy) {
+  std::lock_guard lock(proxy_mutex_);
+  proxy_config_ = proxy;
+}
+
 int WsClient::Connect(const std::string& uri) {
   if (shutdown_) {
     return -1;
@@ -511,6 +525,58 @@ int WsClient::Connect(const std::string& uri) {
     LOG_ERROR("get_connection error: {}", ec.message());
     StopThreads();
     return -1;
+  }
+
+  ProxyConfig proxy;
+  {
+    std::lock_guard lock(proxy_mutex_);
+    proxy = proxy_config_;
+  }
+  if (proxy.enabled()) {
+    if (proxy.type == ProxyType::Http) {
+      con->set_proxy(BuildHttpProxyUri(proxy), ec);
+      if (ec) {
+        LOG_ERROR("Set HTTP proxy error: {}", ec.message());
+        StopThreads();
+        return -1;
+      }
+      if (!proxy.username.empty() || !proxy.password.empty()) {
+        con->set_proxy_basic_auth(proxy.username, proxy.password, ec);
+        if (ec) {
+          LOG_ERROR("Set HTTP proxy auth error: {}", ec.message());
+          StopThreads();
+          return -1;
+        }
+      }
+      LOG_INFO("Signaling WebSocket using HTTP proxy [port={}]", proxy.port);
+    } else if (proxy.type == ProxyType::Socks5) {
+      std::string bridge_secret;
+      auto bridge = Socks5LocalBridge::Create(
+          endpoint->get_io_service(), proxy, bridge_secret);
+      if (!bridge) {
+        LOG_ERROR("Failed to initialize SOCKS5 signaling bridge");
+        StopThreads();
+        return -1;
+      }
+      {
+        std::lock_guard lock(transport_mutex_);
+        socks5_bridge_ = bridge;
+      }
+      con->set_proxy("http://127.0.0.1:" + std::to_string(bridge->local_port()),
+                     ec);
+      if (ec) {
+        LOG_ERROR("Set SOCKS5 bridge proxy error: {}", ec.message());
+        StopThreads();
+        return -1;
+      }
+      con->set_proxy_basic_auth("minirtc", bridge_secret, ec);
+      if (ec) {
+        LOG_ERROR("Set SOCKS5 bridge auth error: {}", ec.message());
+        StopThreads();
+        return -1;
+      }
+      LOG_INFO("Signaling WebSocket using SOCKS5 proxy [port={}]", proxy.port);
+    }
   }
 
 #ifndef NDEBUG
@@ -694,8 +760,10 @@ void WsClient::PingLoop(websocketpp::connection_hdl hdl, asio::ip::tcp::endpoint
   std::weak_ptr<WsClient> weak_self = shared_from_this();
 #if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
   // A connected UDP socket asks the kernel for the selected local route. No
-  // datagram is written. This also works in headless desktop hosts without a
-  // GUI event loop or permission to subscribe to platform connectivity events.
+  // datagram is written. Skip when connected through a local proxy socket
+  // because the loopback peer never reflects WAN interface switches.
+  const bool check_direct_route =
+      peer.port() && !peer.address().is_loopback();
   const auto source_address = [&] {
     asio::error_code ec;
     asio::ip::udp::socket route(endpoint->get_io_service());
@@ -703,7 +771,7 @@ void WsClient::PingLoop(websocketpp::connection_hdl hdl, asio::ip::tcp::endpoint
     if (!ec) return route.local_endpoint(ec).address();
     return asio::ip::address{};
   };
-  auto source = peer.port() ? source_address() : asio::ip::address{};
+  auto source = check_direct_route ? source_address() : asio::ip::address{};
   auto next_route_check = Clock::now() + std::chrono::seconds(5);
   auto previous_wall_check = std::chrono::system_clock::now();
 #endif
@@ -716,7 +784,7 @@ void WsClient::PingLoop(websocketpp::connection_hdl hdl, asio::ip::tcp::endpoint
         : next_ping;
     if (!verify_requested_ && Clock::now() < deadline) {
 #if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
-      if (server_heartbeat_seconds_ && peer.port()) {
+      if (server_heartbeat_seconds_ && check_direct_route) {
         if (Clock::now() >= next_route_check) {
           const auto wall = std::chrono::system_clock::now();
           const auto current = source_address();

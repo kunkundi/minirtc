@@ -29,6 +29,7 @@
 #include "minirtc.h"
 #include "nat_traversal.h"
 #include "nice/agent.h"
+#include "proxy_config.h"
 #include "punch_config.h"
 #include "punch_protocol.h"
 #include "punch_runtime.h"
@@ -81,7 +82,8 @@ class IceAgent {
   IceAgent(bool offer_peer, bool use_trickle_ice, bool use_reliable_ice,
            MiniRtcTurnMode turn_mode, bool enable_srtp,
            const IceServerConfiguration& ice_config,
-           const DirectIcePolicy& direct_policy = {});
+           const DirectIcePolicy& direct_policy = {},
+           const ProxyConfig& proxy_config = {});
   ~IceAgent();
 
   int CreateIceAgent(nice_cb_state_changed_t on_state_changed,
@@ -123,6 +125,7 @@ class IceAgent {
 
   IceServerConfiguration ice_config_;
   DirectIcePolicy direct_policy_;
+  ProxyConfig proxy_config_;
   std::function<void(MiniRtcDirectError)> direct_error_;
 
   bool has_video_stream_ = true;

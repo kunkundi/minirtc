@@ -75,7 +75,7 @@ package("libnice")
 
         if not package:config("include_virtual_interfaces") then
             table.insert(configs,
-                "-Dignored-network-interface-prefix=docker,veth,virbr,vnet,utun,tun,tap,wg,Wintun,WireGuard,Tailscale,tailscale,ZeroTier,zerotier")
+                "-Dignored-network-interface-prefix=docker,veth,virbr,vnet,utun,tun,tap,wg,Wintun,WireGuard,Tailscale,tailscale,ZeroTier,zerotier,Meta,Mihomo,Clash,FlClash,sing-tun,singbox,nekoray,hiddify,v2rayN,mihomo,clash")
         end
 
         if package:is_plat("macosx", "iphoneos") then

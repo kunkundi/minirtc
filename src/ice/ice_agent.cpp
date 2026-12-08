@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cassert>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string_view>
@@ -14,11 +15,45 @@
 #include "ice_server_resolver.h"
 #include "ice_utils.h"
 #include "log.h"
+#include "network_interface_policy.h"
 #include "nice/interfaces.h"
 #include "nice/punch.h"
 
 // Keep g_networking_init's Windows resolver macros out of public headers.
 #include <gio/gnetworking.h>
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <net/if_types.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#if defined(TARGET_OS_OSX) && TARGET_OS_OSX
+#include <CoreFoundation/CoreFoundation.h>
+#include <SystemConfiguration/SystemConfiguration.h>
+#endif
+#elif defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
+#include <net/if.h>
+#include <net/if_arp.h>
+#include <netdb.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#endif
 
 // #define SAVE_IO_STREAM
 
@@ -48,29 +83,313 @@ std::optional<UdpPortRange> ParseUdpPortRange(std::string_view text) {
   return ports;
 }
 
-void PreferUnscopedLocalAddresses(NiceAgent* agent) {
-  // Signaled candidates do not identify the peer's local interface/zone.
-  // Link-local pairs can pass initial checks but lose the reverse data or
-  // consent path on multi-interface hosts. Keep scoped IPv6 in direct_policy;
-  // ordinary signaling uses IPv4/global/ULA addresses when they are available.
-  GList* interfaces = nice_interfaces_get_local_ips(FALSE);
-  std::vector<NiceAddress> addresses;
-  size_t link_local_count = 0;
-  for (GList* item = interfaces; item; item = item->next) {
-    NiceAddress address{};
-    if (!nice_address_set_from_string(&address, static_cast<const char*>(item->data))) continue;
-    if (nice_address_ip_version(&address) == 6 && nice_address_is_linklocal(&address)) {
-      ++link_local_count;
-    } else {
-      addresses.push_back(address);
+#ifdef _WIN32
+std::string WideToUtf8(const wchar_t* text) {
+  if (!text || !text[0]) return {};
+  const int bytes =
+      WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+  if (bytes <= 1) return {};
+  std::string out(static_cast<size_t>(bytes - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), bytes, nullptr,
+                      nullptr);
+  return out;
+}
+#endif
+
+std::vector<LocalInterfaceCandidate> EnumerateLocalInterfaceCandidates() {
+  std::vector<LocalInterfaceCandidate> candidates;
+#ifdef _WIN32
+  ULONG bytes = 16384;
+  std::vector<unsigned char> buffer(bytes);
+  auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+  ULONG code = GetAdaptersAddresses(
+      AF_UNSPEC,
+      GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+          GAA_FLAG_SKIP_DNS_SERVER,
+      nullptr, adapters, &bytes);
+  if (code == ERROR_BUFFER_OVERFLOW) {
+    buffer.resize(bytes);
+    adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    code = GetAdaptersAddresses(
+        AF_UNSPEC,
+        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+            GAA_FLAG_SKIP_DNS_SERVER,
+        nullptr, adapters, &bytes);
+  }
+  if (code == NO_ERROR) {
+    constexpr IFTYPE kIfTypePropVirtual = 53;
+    for (auto* a = adapters; a; a = a->Next) {
+      if (a->OperStatus != IfOperStatusUp ||
+          a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+        continue;
+      }
+      MIB_IF_ROW2 row{};
+      row.InterfaceLuid = a->Luid;
+      const bool has_if_row = GetIfEntry2(&row) == NO_ERROR;
+      const bool is_hardware =
+          has_if_row && row.InterfaceAndOperStatusFlags.HardwareInterface &&
+          a->PhysicalAddressLength > 0;
+      const bool is_wired =
+          is_hardware && a->IfType == IF_TYPE_ETHERNET_CSMACD &&
+          row.PhysicalMediumType == NdisPhysicalMedium802_3;
+      const bool is_wireless =
+          is_hardware && !is_wired &&
+          (a->IfType == IF_TYPE_IEEE80211 ||
+           row.PhysicalMediumType == NdisPhysicalMediumNative802_11 ||
+           row.PhysicalMediumType == NdisPhysicalMediumWirelessLan);
+      const bool is_tunnel_type =
+          a->IfType == IF_TYPE_TUNNEL || a->IfType == IF_TYPE_PPP ||
+          a->IfType == kIfTypePropVirtual;
+      const std::string friendly = WideToUtf8(a->FriendlyName);
+      const std::string desc = WideToUtf8(a->Description);
+      for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+        if (!u->Address.lpSockaddr || (u->DadState != IpDadStatePreferred &&
+                                       u->DadState != IpDadStateDeprecated)) {
+          continue;
+        }
+        char text[INET6_ADDRSTRLEN]{};
+        bool is_v6 = false;
+        bool is_link_local = false;
+        if (u->Address.lpSockaddr->sa_family == AF_INET) {
+          const auto* in4 =
+              reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+          if (!inet_ntop(AF_INET, &in4->sin_addr, text, sizeof(text))) continue;
+        } else if (u->Address.lpSockaddr->sa_family == AF_INET6) {
+          is_v6 = true;
+          const auto* in6 =
+              reinterpret_cast<const sockaddr_in6*>(u->Address.lpSockaddr);
+          is_link_local = IN6_IS_ADDR_LINKLOCAL(&in6->sin6_addr) != 0;
+          if (!inet_ntop(AF_INET6, &in6->sin6_addr, text, sizeof(text)))
+            continue;
+        } else {
+          continue;
+        }
+        LocalInterfaceCandidate item;
+        item.address = text;
+        item.name = friendly.empty() ? (a->AdapterName ? a->AdapterName : "")
+                                     : friendly;
+        item.description = desc;
+        item.if_index = is_v6 ? a->Ipv6IfIndex : a->IfIndex;
+        item.is_ipv6 = is_v6;
+        item.is_link_local = is_link_local;
+        item.is_hardware = is_hardware;
+        item.is_wired = is_wired;
+        item.is_wireless = is_wireless;
+        item.is_point_to_point = a->IfType == IF_TYPE_PPP;
+        item.is_tunnel_or_virtual_type = is_tunnel_type;
+        candidates.push_back(std::move(item));
+      }
     }
   }
-  g_list_free_full(interfaces, g_free);
-  // Preserve the existing gather behavior on link-local-only networks.
-  if (!link_local_count || addresses.empty()) return;
-  for (auto& address : addresses) nice_agent_add_local_address(agent, &address);
-  LOG_INFO("ICE local address policy: excluded {} IPv6 link-local addresses; retained {} addresses",
-           link_local_count, addresses.size());
+#elif defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+  std::vector<std::string> wired_names;
+  std::vector<std::string> wifi_names;
+  if (CFArrayRef interfaces = SCNetworkInterfaceCopyAll()) {
+    for (CFIndex i = 0; i < CFArrayGetCount(interfaces); ++i) {
+      auto iface = reinterpret_cast<SCNetworkInterfaceRef>(
+          CFArrayGetValueAtIndex(interfaces, i));
+      CFStringRef type = SCNetworkInterfaceGetInterfaceType(iface);
+      CFStringRef bsd = SCNetworkInterfaceGetBSDName(iface);
+      char bsd_name[IF_NAMESIZE]{};
+      if (!type || !bsd ||
+          !CFStringGetCString(bsd, bsd_name, sizeof(bsd_name),
+                              kCFStringEncodingUTF8)) {
+        continue;
+      }
+      if (CFEqual(type, kSCNetworkInterfaceTypeEthernet)) {
+        wired_names.emplace_back(bsd_name);
+      } else if (CFEqual(type, kSCNetworkInterfaceTypeIEEE80211)) {
+        wifi_names.emplace_back(bsd_name);
+      }
+    }
+    CFRelease(interfaces);
+  }
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) == 0) {
+    for (auto* a = list; a; a = a->ifa_next) {
+      if (!a->ifa_addr ||
+          (a->ifa_addr->sa_family != AF_INET &&
+           a->ifa_addr->sa_family != AF_INET6) ||
+          !(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK)) {
+        continue;
+      }
+      char text[INET6_ADDRSTRLEN]{};
+      bool is_v6 = false;
+      bool is_link_local = false;
+      if (a->ifa_addr->sa_family == AF_INET) {
+        const auto* in4 = reinterpret_cast<const sockaddr_in*>(a->ifa_addr);
+        if (!inet_ntop(AF_INET, &in4->sin_addr, text, sizeof(text))) continue;
+      } else {
+        is_v6 = true;
+        auto in6 = *reinterpret_cast<const sockaddr_in6*>(a->ifa_addr);
+        is_link_local = IN6_IS_ADDR_LINKLOCAL(&in6.sin6_addr) != 0;
+        if (is_link_local) {
+          in6.sin6_addr.s6_addr[2] = 0;
+          in6.sin6_addr.s6_addr[3] = 0;
+        }
+        if (!inet_ntop(AF_INET6, &in6.sin6_addr, text, sizeof(text))) continue;
+      }
+      const std::string if_name = a->ifa_name ? a->ifa_name : "";
+      const bool is_wired =
+          std::find(wired_names.begin(), wired_names.end(), if_name) !=
+          wired_names.end();
+      const bool is_wireless =
+          std::find(wifi_names.begin(), wifi_names.end(), if_name) !=
+          wifi_names.end();
+      LocalInterfaceCandidate item;
+      item.address = text;
+      item.name = if_name;
+      item.if_index = if_nametoindex(if_name.c_str());
+      item.is_ipv6 = is_v6;
+      item.is_link_local = is_link_local;
+      item.is_hardware = is_wired || is_wireless;
+      item.is_wired = is_wired;
+      item.is_wireless = is_wireless;
+      item.is_point_to_point = (a->ifa_flags & IFF_POINTOPOINT) != 0;
+      candidates.push_back(std::move(item));
+    }
+    freeifaddrs(list);
+  }
+#elif defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
+  ifaddrs* list = nullptr;
+  const int ioctl_sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (getifaddrs(&list) == 0) {
+    for (auto* a = list; a; a = a->ifa_next) {
+      if (!a->ifa_addr ||
+          (a->ifa_addr->sa_family != AF_INET &&
+           a->ifa_addr->sa_family != AF_INET6) ||
+          !(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK)) {
+        continue;
+      }
+      char text[INET6_ADDRSTRLEN]{};
+      bool is_v6 = false;
+      bool is_link_local = false;
+      if (a->ifa_addr->sa_family == AF_INET) {
+        const auto* in4 = reinterpret_cast<const sockaddr_in*>(a->ifa_addr);
+        if (!inet_ntop(AF_INET, &in4->sin_addr, text, sizeof(text))) continue;
+      } else {
+        is_v6 = true;
+        const auto* in6 = reinterpret_cast<const sockaddr_in6*>(a->ifa_addr);
+        is_link_local = IN6_IS_ADDR_LINKLOCAL(&in6->sin6_addr) != 0;
+        if (!inet_ntop(AF_INET6, &in6->sin6_addr, text, sizeof(text))) continue;
+      }
+      const std::string if_name = a->ifa_name ? a->ifa_name : "";
+      const std::string base = "/sys/class/net/" + if_name;
+      const bool has_device = access((base + "/device").c_str(), F_OK) == 0;
+      const bool has_wireless =
+          access((base + "/phy80211").c_str(), F_OK) == 0 ||
+          access((base + "/wireless").c_str(), F_OK) == 0;
+      bool is_wired = false;
+      if (has_device && !has_wireless && ioctl_sock >= 0) {
+        struct ifreq req{};
+        std::snprintf(req.ifr_name, sizeof(req.ifr_name), "%s",
+                      if_name.c_str());
+        if (ioctl(ioctl_sock, SIOCGIFHWADDR, &req) == 0 &&
+            req.ifr_hwaddr.sa_family == ARPHRD_ETHER) {
+          struct ethtool_cmd settings{};
+          settings.cmd = ETHTOOL_GSET;
+          req.ifr_data = reinterpret_cast<char*>(&settings);
+          if (ioctl(ioctl_sock, SIOCETHTOOL, &req) == 0) {
+            switch (settings.port) {
+              case PORT_TP:
+              case PORT_AUI:
+              case PORT_MII:
+              case PORT_FIBRE:
+              case PORT_BNC:
+              case PORT_DA:
+                is_wired = true;
+                break;
+              default:
+                break;
+            }
+          }
+        }
+      }
+      LocalInterfaceCandidate item;
+      item.address = text;
+      item.name = if_name;
+      item.if_index = if_nametoindex(if_name.c_str());
+      item.is_ipv6 = is_v6;
+      item.is_link_local = is_link_local;
+      item.is_hardware = has_device;
+      item.is_wired = is_wired;
+      item.is_wireless = has_device && has_wireless;
+      item.is_point_to_point = (a->ifa_flags & IFF_POINTOPOINT) != 0;
+      candidates.push_back(std::move(item));
+    }
+    freeifaddrs(list);
+  }
+  if (ioctl_sock >= 0) close(ioctl_sock);
+#endif
+  if (candidates.empty()) {
+    GList* interfaces = nice_interfaces_get_local_ips(FALSE);
+    for (GList* item = interfaces; item; item = item->next) {
+      NiceAddress address{};
+      const char* raw = static_cast<const char*>(item->data);
+      if (!raw || !nice_address_set_from_string(&address, raw)) continue;
+      LocalInterfaceCandidate candidate;
+      candidate.address = raw;
+      candidate.is_ipv6 = nice_address_ip_version(&address) == 6;
+      candidate.is_link_local =
+          candidate.is_ipv6 && nice_address_is_linklocal(&address);
+      candidates.push_back(std::move(candidate));
+    }
+    g_list_free_full(interfaces, g_free);
+  }
+  return candidates;
+}
+
+void SelectPreferredLocalAddresses(NiceAgent* agent) {
+  const auto candidates = EnumerateLocalInterfaceCandidates();
+  const auto selection = SelectOrderedLocalAddresses(candidates);
+  if (selection.addresses.empty()) return;
+  size_t registered = 0;
+  for (const auto& addr_str : selection.addresses) {
+    NiceAddress address{};
+    if (!nice_address_set_from_string(&address, addr_str.c_str())) continue;
+    if (nice_agent_add_local_address(agent, &address)) {
+      ++registered;
+    }
+  }
+  LOG_INFO(
+      "ICE local address policy: registered {} addresses (excluded {} "
+      "TUN/proxy, {} IPv6 link-local)",
+      registered, selection.excluded_tun_or_proxy,
+      selection.excluded_link_local);
+}
+
+std::string ResolveProxyIp(const std::string& host) {
+  NiceAddress direct{};
+  if (nice_address_set_from_string(&direct, host.c_str())) {
+    return host;
+  }
+  struct addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo* result = nullptr;
+  if (getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0 || !result) {
+    return {};
+  }
+  std::string resolved;
+  for (int family : {AF_INET, AF_INET6}) {
+    for (const auto* rp = result; rp; rp = rp->ai_next) {
+      if (rp->ai_family != family) continue;
+      char buf[INET6_ADDRSTRLEN]{};
+      const void* src = family == AF_INET
+          ? static_cast<const void*>(
+                &reinterpret_cast<const sockaddr_in*>(rp->ai_addr)->sin_addr)
+          : static_cast<const void*>(
+                &reinterpret_cast<const sockaddr_in6*>(rp->ai_addr)
+                     ->sin6_addr);
+      if (inet_ntop(family, src, buf, sizeof(buf))) {
+        resolved = buf;
+        break;
+      }
+    }
+    if (!resolved.empty()) break;
+  }
+  freeaddrinfo(result);
+  return resolved;
 }
 
 bool AddTurnRelay(NiceAgent* agent, guint stream_id, const std::string& address,
@@ -131,13 +450,15 @@ static int DtlsVerifyCallback(X509_STORE_CTX* ctx, void* arg) {
 IceAgent::IceAgent(bool offer_peer, bool use_trickle_ice, bool use_reliable_ice,
                    MiniRtcTurnMode turn_mode, bool enable_srtp,
                    const IceServerConfiguration& ice_config,
-                   const DirectIcePolicy& direct_policy)
+                   const DirectIcePolicy& direct_policy,
+                   const ProxyConfig& proxy_config)
     : use_trickle_ice_(use_trickle_ice),
       use_reliable_ice_(use_reliable_ice),
       turn_mode_(turn_mode),
       enable_srtp_(enable_srtp),
       ice_config_(ice_config),
       direct_policy_(direct_policy),
+      proxy_config_(proxy_config),
       controlling_(offer_peer),
       punch_offer_peer_(offer_peer) {}
 
@@ -354,7 +675,30 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
                    "direct-peer-address", direct_policy_.remote_address.c_str(),
                    nullptr);
     } else {
-      PreferUnscopedLocalAddresses(agent);
+      SelectPreferredLocalAddresses(agent);
+      if (proxy_config_.enabled() &&
+          g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
+                                       "proxy-type") != nullptr) {
+        const std::string proxy_ip = ResolveProxyIp(proxy_config_.host);
+        if (!proxy_ip.empty()) {
+          const NiceProxyType nice_proxy =
+              proxy_config_.type == ProxyType::Socks5 ? NICE_PROXY_TYPE_SOCKS5
+                                                      : NICE_PROXY_TYPE_HTTP;
+          g_object_set(agent, "proxy-type", nice_proxy, "proxy-ip",
+                       proxy_ip.c_str(), "proxy-port",
+                       static_cast<guint>(proxy_config_.port), nullptr);
+          if (!proxy_config_.username.empty() || !proxy_config_.password.empty()) {
+            g_object_set(agent, "proxy-username",
+                         proxy_config_.username.c_str(), "proxy-password",
+                         proxy_config_.password.c_str(), nullptr);
+          }
+          LOG_INFO("ICE configured {} proxy for TURN-TCP relay [port={}]",
+                   proxy_config_.type == ProxyType::Socks5 ? "SOCKS5" : "HTTP",
+                   proxy_config_.port);
+        } else {
+          LOG_WARN("Failed to resolve proxy host for libnice TURN-TCP relay");
+        }
+      }
     }
 
     // Allow room for multi-interface candidates and promoted punch sockets.

@@ -1,6 +1,7 @@
 #include "minirtc_inner.h"
 #include "video_frame_rate.h"
 
+#include <cstring>
 #include <iostream>
 #include <nlohmann/json.hpp>
 
@@ -8,6 +9,7 @@
 #include "log.h"
 #include "minirtc.h"
 #include "native_video_frame.h"
+#include "proxy_config.h"
 #include "ws_client.h"
 
 using nlohmann::json;
@@ -103,6 +105,36 @@ void MiniRtcDestroyPeer(MiniRtcPeerPtr** peer_ptr) {
   (*peer_ptr)->peer_connection = nullptr;
   delete *peer_ptr;
   *peer_ptr = nullptr;
+}
+
+int MiniRtcSetProxy(MiniRtcPeerPtr* peer_ptr, const MiniRtcProxyConfig* proxy) {
+  if (!peer_ptr || !peer_ptr->peer_connection) return -1;
+  ProxyConfig parsed;
+  if (proxy && proxy->type != MiniRtcProxyNone) {
+    ProxyType type = ProxyType::None;
+    if (proxy->type == MiniRtcProxyHttp) {
+      type = ProxyType::Http;
+    } else if (proxy->type == MiniRtcProxySocks5) {
+      type = ProxyType::Socks5;
+    } else {
+      return -1;
+    }
+    const auto bounded = [](const char* src, size_t cap) {
+      return std::string_view(src, strnlen(src, cap));
+    };
+    if (!ValidateProxyConfig(type, bounded(proxy->host, sizeof(proxy->host)),
+                             proxy->port,
+                             bounded(proxy->username, sizeof(proxy->username)),
+                             bounded(proxy->password, sizeof(proxy->password)),
+                             &parsed)) {
+      return -1;
+    }
+  }
+  peer_ptr->pc_params.proxy_config = parsed;
+#ifndef USE_LIBDATACHANNEL_CONNECTION
+  peer_ptr->peer_connection->SetProxy(parsed);
+#endif
+  return 0;
 }
 
 int MiniRtcInit(MiniRtcPeerPtr* peer_ptr) {

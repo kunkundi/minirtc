@@ -5,8 +5,10 @@
 #include <TargetConditionals.h>
 #endif
 
-#include <chrono>
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <exception>
 #include <regex>
 
@@ -253,6 +255,31 @@ int PeerConnection::Init(PeerConnectionParams params) {
     } else {
       video_quality_ = MiniRtcVideoQuality::MiniRtcVideoQualityHigh;
     }
+    std::string cfg_proxy_type = reader.Get("proxy", "type", "none");
+    for (auto& ch : cfg_proxy_type) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    ProxyType parsed_proxy_type = ProxyType::None;
+    if (cfg_proxy_type == "http") {
+      parsed_proxy_type = ProxyType::Http;
+    } else if (cfg_proxy_type == "socks5") {
+      parsed_proxy_type = ProxyType::Socks5;
+    }
+    const std::string cfg_proxy_host = reader.Get("proxy", "host", "");
+    const long cfg_proxy_port = reader.GetInteger("proxy", "port", 0);
+    const std::string cfg_proxy_user = reader.Get("proxy", "username", "");
+    const std::string cfg_proxy_pass = reader.Get("proxy", "password", "");
+    ProxyConfig parsed_proxy;
+    if (parsed_proxy_type != ProxyType::None &&
+        ValidateProxyConfig(parsed_proxy_type, cfg_proxy_host,
+                            static_cast<int>(cfg_proxy_port), cfg_proxy_user,
+                            cfg_proxy_pass, &parsed_proxy)) {
+      proxy_config_ = std::move(parsed_proxy);
+    } else if (cfg_proxy_type == "none" || cfg_proxy_type.empty()) {
+      proxy_config_ = params.proxy_config;
+    } else {
+      proxy_config_ = {};
+    }
   } else {
     starting_bitrates = StartingBitrates::Normalize(
         params.direct_start_bitrate_bps, params.relay_start_bitrate_bps);
@@ -279,6 +306,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
         params.video_degradation_preference);
 
     cfg_signal_server_port_ = std::to_string(signal_server_port_);
+    proxy_config_ = params.proxy_config;
   }
 
   const auto address = ParseSignalServerAddress(cfg_signal_server_ip_);
@@ -310,6 +338,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
   connection_info_.video_frame_rate = video_frame_rate_;
   connection_info_.video_degradation_preference =
       video_degradation_preference_;
+  connection_info_.proxy_config = proxy_config_;
 
   LOG_INFO("Read config success, use configure file [{}]", params.use_cfg_file);
 
@@ -443,6 +472,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
         return 0;
       });
   if (ws_transport_) {
+    ws_transport_->SetProxy(proxy_config_);
 #ifndef NDEBUG
     LOG_INFO("Signaling peer: client={} local_user={}",
              ws_transport_->DiagnosticId(), user_id_);
@@ -473,6 +503,15 @@ int PeerConnection::UpdateConnectionSettings(bool hardware_acceleration,
   if (desktop_realtime_rate_control.has_value())
     connection_info_.desktop_realtime_rate_control = *desktop_realtime_rate_control;
   return 0;
+}
+
+void PeerConnection::SetProxy(const ProxyConfig& proxy) {
+  {
+    std::lock_guard lock(connection_info_mutex_);
+    proxy_config_ = proxy;
+    connection_info_.proxy_config = proxy;
+  }
+  if (ws_transport_) ws_transport_->SetProxy(proxy);
 }
 
 int PeerConnection::ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::string& message) {

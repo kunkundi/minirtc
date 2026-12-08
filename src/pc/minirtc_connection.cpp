@@ -278,6 +278,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           callbacks_.on_net_status_report);
 
       ice_transport_->SetDirectPolicy(info_.direct_policy, info_.direct_error);
+      ice_transport_->SetProxyConfig(info_.proxy_config);
       if (ice_transport_->InitIceTransmission(
               info_.ice_config.value_or(IceServerConfiguration{})) != 0) {
         is_ice_transport_ready_ = false;
@@ -347,6 +348,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           callbacks_.on_net_status_report);
 
       ice_transport_->SetDirectPolicy(info_.direct_policy, info_.direct_error);
+      ice_transport_->SetProxyConfig(info_.proxy_config);
       if (ice_transport_->InitIceTransmission(
               info_.ice_config.value_or(IceServerConfiguration{})) != 0) {
         is_ice_transport_ready_ = false;

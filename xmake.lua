@@ -217,10 +217,13 @@ target("ice")
     add_deps("log", "common", "ws")
     add_files("src/ice/*.cpp")
     add_includedirs("src/ws", "src/ice", "src/api", {public = true})
-    
+    if is_os("windows") then
+        add_syslinks("Iphlpapi", "Ws2_32", {public = true})
+    end
+
 target("ws")
     set_kind("object")
-    add_deps("log")
+    add_deps("log", "common")
     add_files("src/ws/*.cpp")
     add_includedirs("src/ws", {public = true})
 
