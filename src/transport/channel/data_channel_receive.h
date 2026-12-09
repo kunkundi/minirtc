@@ -18,7 +18,8 @@
 
 namespace minirtc {
 
-class DataChannelReceive : public MediaChannel {
+class DataChannelReceive : public MediaChannel,
+                           public std::enable_shared_from_this<DataChannelReceive> {
  public:
   DataChannelReceive(TaskQueue& data_queue, const std::string& channel_name,
                      uint32_t ssrc, std::shared_ptr<IceAgent> ice_agent,
@@ -44,6 +45,8 @@ class DataChannelReceive : public MediaChannel {
   std::string channel_name_;
   uint32_t ssrc_ = 0;
   bool use_reliable_ = false;
+  const bool bulk_;
+  bool ack_timer_pending_ = false;
   std::shared_ptr<IceAgent> ice_agent_ = nullptr;
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;
   std::unique_ptr<RtpDataReceiver> rtp_data_receiver_ = nullptr;

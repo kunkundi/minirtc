@@ -12,6 +12,7 @@
 #include <tuple>
 #include <vector>
 
+#include "bulk_data_channel.h"
 #include "data_channel_send.h"
 #include "native_video_frame.h"
 #include "resolution_adapter.h"
@@ -112,6 +113,7 @@ IceTransportController::~IceTransportController() {
   if (paced_sender_) {
     paced_sender_->Shutdown();
   }
+  bulk_data_queue_.Stop();
   data_queue_.Stop();
   if (task_queue_cc_) {
     task_queue_cc_->Stop();
@@ -497,6 +499,7 @@ void IceTransportController::Destroy() {
     paced_sender_->Shutdown();
   }
 
+  bulk_data_queue_.Stop();
   data_queue_.Stop();
   if (task_queue_cc_) {
     task_queue_cc_->Stop();
@@ -649,7 +652,8 @@ uint32_t IceTransportController::AddDataSendChannel(
   }
   if (!context->transceiver) {
     context->transceiver = std::make_shared<DataChannelSend>(
-        data_queue_, channel_name, ice_agent_, ice_io_statistics_, reliable);
+        reliable && IsBulkDataChannel(channel_name) ? bulk_data_queue_ : data_queue_,
+        channel_name, ice_agent_, ice_io_statistics_, reliable);
     if (!context->transceiver) {
       LOG_ERROR("Data stream sender [{}] create failed", channel_name);
       return -1;
@@ -778,7 +782,8 @@ uint32_t IceTransportController::AddDataReceiveChannel(
   if (!context->transceiver) {
     std::weak_ptr<IceTransportController> weak_self = shared_from_this();
     context->transceiver = std::make_shared<DataChannelReceive>(
-        data_queue_, channel_name, ssrc, ice_agent_, ice_io_statistics_,
+        reliable && IsBulkDataChannel(channel_name) ? bulk_data_queue_ : data_queue_,
+        channel_name, ssrc, ice_agent_, ice_io_statistics_,
         [this, weak_self, channel_name](const char* data, size_t size) {
           if (auto self = weak_self.lock()) {
             OnReceiveCompleteData(data, size, channel_name);

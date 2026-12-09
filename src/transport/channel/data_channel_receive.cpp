@@ -3,6 +3,7 @@
 #include <chrono>
 #include <vector>
 
+#include "bulk_data_channel.h"
 #include "log.h"
 
 namespace {
@@ -29,6 +30,7 @@ DataChannelReceive::DataChannelReceive(
       channel_name_(channel_name),
       ssrc_(ssrc),
       use_reliable_(use_reliable),
+      bulk_(use_reliable && IsBulkDataChannel(channel_name)),
       ice_agent_(ice_agent),
       ice_io_statistics_(ice_io_statistics),
       on_receive_data_(on_receive_data) {}
@@ -115,8 +117,9 @@ bool DataChannelReceive::InitKcpLocked() {
     return false;
   }
 
+  const int window = bulk_ ? kBulkWindowSegments : 256;
   ikcp_nodelay(kcp_, 1, 10, 2, 1);
-  ikcp_wndsize(kcp_, 256, 256);
+  ikcp_wndsize(kcp_, window, window);
   if (ikcp_setmtu(kcp_, kReliableDataKcpMtu) != 0) {
     LOG_ERROR("Failed to set KCP MTU for data channel [{}], mtu={}",
               channel_name_, kReliableDataKcpMtu);
@@ -183,7 +186,18 @@ void DataChannelReceive::ReceiveKcpData(const char* data, size_t size) {
     // This half only emits ACKs and window advertisements. Flush after
     // draining so the peer sees the reopened window, including on a probe.
     ikcp_update(kcp_, now);
-    if (kcp_->ackcount || kcp_->probe) ikcp_flush(kcp_);
+    if (!bulk_ || kcp_->probe || kcp_->ackcount >= 4) {
+      if (kcp_->ackcount || kcp_->probe) ikcp_flush(kcp_);
+    } else if (kcp_->ackcount && !ack_timer_pending_) {
+      ack_timer_pending_ = data_queue_.PostDelayedTask([weak = weak_from_this()] {
+        if (auto self = weak.lock()) {
+          std::lock_guard lock(self->kcp_mutex_);
+          self->ack_timer_pending_ = false;
+          if (self->kcp_ && self->kcp_->ackcount) ikcp_flush(self->kcp_);
+        }
+      }, 3);
+      if (!ack_timer_pending_) ikcp_flush(kcp_);
+    }
   }
 
   // Deliver all received messages outside the lock

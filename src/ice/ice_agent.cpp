@@ -1060,6 +1060,23 @@ int IceAgent::GatherCandidates() {
     return -1;
   }
 
+  // libnice creates the component sockets during gathering. The OS may
+  // clamp these requests; keep its existing buffers if a setting is rejected.
+  for (guint component = 1; component <= n_components_; ++component) {
+    auto* sockets = nice_agent_get_sockets(agent_, stream_id_, component);
+    if (!sockets) continue;
+    for (guint i = 0; i < sockets->len; ++i) {
+      auto* socket = G_SOCKET(g_ptr_array_index(sockets, i));
+      if (g_socket_get_socket_type(socket) != G_SOCKET_TYPE_DATAGRAM) continue;
+      for (int option : {SO_RCVBUF, SO_SNDBUF}) {
+        int current = 0;
+        constexpr int target = 4 * 1024 * 1024;
+        if (g_socket_get_option(socket, SOL_SOCKET, option, &current, nullptr) && current < target)
+          g_socket_set_option(socket, SOL_SOCKET, option, target, nullptr);
+      }
+    }
+    g_ptr_array_unref(sockets);
+  }
   return 0;
 }
 

@@ -652,6 +652,7 @@ class IceTransportController
   mutable std::mutex transport_feedback_adapter_mutex_;
   std::unique_ptr<CongestionControl> controller_;
   BitrateProber prober_;
+  TaskQueue bulk_data_queue_{"bulk data", TaskQueue::Precision::kHigh};
   TaskQueue data_queue_{"data channels", TaskQueue::Precision::kHigh};
   std::shared_ptr<TaskQueue> task_queue_cc_;
   std::shared_ptr<TaskQueue> task_queue_pacer_;

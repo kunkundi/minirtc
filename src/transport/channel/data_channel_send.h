@@ -9,6 +9,7 @@
 
 #include <mutex>
 
+#include "bulk_data_channel.h"
 #include "ice_agent.h"
 #include "ikcp.h"
 #include "media_channel.h"
@@ -51,6 +52,13 @@ class DataChannelSend : public MediaChannel,
   TaskQueue& data_queue_;
   std::string channel_name_;
   bool use_reliable_ = false;
+  const bool bulk_;
+  unsigned bulk_rate_ = kInitialBulkBytesPerSecond;
+  uint32_t sample_start_ = 0;
+  uint64_t delivered_bytes_ = 0;
+  int32_t baseline_rtt_ = 0;
+  void UpdateBulkRateLocked(uint32_t now, unsigned delivered);
+  void FlushBulkLocked(uint32_t now);
   std::shared_ptr<PacedSender> paced_sender_ = nullptr;
   std::shared_ptr<IceAgent> ice_agent_ = nullptr;
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;

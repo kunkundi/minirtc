@@ -1,16 +1,21 @@
 #include "rtp_data_sender.h"
 
+#include <algorithm>
 #include <array>
+
+#include "bulk_data_channel.h"
 
 #include "common.h"
 
 namespace minirtc {
 
 RtpDataSender::RtpDataSender(TaskQueue& queue,
-                             std::shared_ptr<IOStatistics> statistics)
+                             std::shared_ptr<IOStatistics> statistics, bool pace_bulk)
     : queue_(queue),
       statistics_(std::move(statistics)),
-      ssrc_(GenerateUniqueSsrc()) {}
+      ssrc_(GenerateUniqueSsrc()),
+      pace_bulk_(pace_bulk),
+      bytes_per_second_(kInitialBulkBytesPerSecond) {}
 
 RtpDataSender::~RtpDataSender() { SSRCManager::Instance().DeleteSsrc(ssrc_); }
 
@@ -28,16 +33,33 @@ void RtpDataSender::Stop() {
 
 bool RtpDataSender::Enqueue(std::vector<std::unique_ptr<RtpPacket>>& packets) {
   if (packets.empty()) return true;
-  constexpr size_t kMaxQueuedPackets = 1280;
+  // A KCP flush can retransmit an entire window in addition to the small
+  // amount already admitted for pacing.
+  const size_t capacity = pace_bulk_ ? 2 * kBulkWindowSegments : 1280;
   std::lock_guard lock(queue_mutex_);
-  if (packets.size() > kMaxQueuedPackets - pending_.size()) return false;
+  if (packets.size() > capacity - pending_.size()) return false;
   for (auto& packet : packets) pending_.push_back(std::move(packet));
-  return scheduled_ || ScheduleBatchLocked();
+  if (scheduled_) return true;
+  if (pace_bulk_) next_batch_ = std::max(next_batch_, std::chrono::steady_clock::now());
+  return ScheduleBatchLocked();
+}
+
+size_t RtpDataSender::BulkAllowance(unsigned bytes_per_second, unsigned mtu) {
+  std::lock_guard lock(queue_mutex_);
+  bytes_per_second_ = bytes_per_second;
+  const size_t target = 4 + bytes_per_second / (500 * mtu);
+  return target - std::min(target, pending_.size());
 }
 
 bool RtpDataSender::ScheduleBatchLocked() {
-  scheduled_ =
-      queue_.PostTask([self = shared_from_this()] { self->SendBatch(); });
+  auto send = [self = shared_from_this()] { self->SendBatch(); };
+  const auto now = std::chrono::steady_clock::now();
+  if (pace_bulk_ && next_batch_ > now) {
+    scheduled_ = queue_.PostDelayedHighPrecisionTask(
+        std::move(send), std::chrono::ceil<std::chrono::microseconds>(next_batch_ - now));
+  } else {
+    scheduled_ = queue_.PostTask(std::move(send));
+  }
   if (!scheduled_) pending_.clear();
   return scheduled_;
 }
@@ -45,13 +67,28 @@ bool RtpDataSender::ScheduleBatchLocked() {
 void RtpDataSender::SendBatch() {
   // Yield to other channels and KCP deadlines between bursts. Each channel
   // occupies at most one position on the connection's shared worker queue.
-  std::array<std::unique_ptr<RtpPacket>, 16> batch;
+  std::array<std::unique_ptr<RtpPacket>, 32> batch;
   size_t count = 0;
   {
     std::lock_guard lock(queue_mutex_);
-    while (count < batch.size() && !pending_.empty()) {
+    // Amortize timer wakeups on a fast path while keeping a train below a
+    // quarter millisecond of traffic (or four packets at startup).
+    const size_t limit = pace_bulk_
+        ? std::clamp<size_t>(bytes_per_second_ / (4000 * MAX_NALU_LEN), 4, batch.size())
+        : 16;
+    size_t bytes = 0;
+    while (count < limit && !pending_.empty()) {
+      bytes += pending_.front()->Size();
       batch[count++] = std::move(pending_.front());
       pending_.pop_front();
+    }
+    if (pace_bulk_) {
+      const auto service_time = std::chrono::microseconds(
+          1000000ULL * bytes / bytes_per_second_);
+      // Keep at most one batch of credit for a late wakeup. Charging from
+      // the prior deadline avoids accumulating timer jitter on fast LANs.
+      next_batch_ = std::max(next_batch_, std::chrono::steady_clock::now() - service_time)
+                    + service_time;
     }
   }
   bool disconnected = false;

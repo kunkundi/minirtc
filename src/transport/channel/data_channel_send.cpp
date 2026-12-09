@@ -1,5 +1,6 @@
 #include "data_channel_send.h"
 
+#include <algorithm>
 #include <chrono>
 #include <limits>
 
@@ -31,11 +32,12 @@ DataChannelSend::DataChannelSend(
     std::shared_ptr<IOStatistics> ice_io_statistics, bool use_reliable)
     : data_queue_(data_queue),
       channel_name_(channel_name),
+      use_reliable_(use_reliable),
+      bulk_(use_reliable && IsBulkDataChannel(channel_name)),
       ice_agent_(ice_agent),
       ice_io_statistics_(ice_io_statistics),
-      use_reliable_(use_reliable),
       rtp_data_sender_(
-          std::make_shared<RtpDataSender>(data_queue, ice_io_statistics)) {}
+          std::make_shared<RtpDataSender>(data_queue, ice_io_statistics, bulk_)) {}
 
 void DataChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                  std::shared_ptr<PacedSender> packet_sender) {
@@ -75,6 +77,10 @@ int DataChannelSend::SendReliableData(const char* data, size_t size) {
       size > static_cast<size_t>(std::numeric_limits<int>::max()))
     return -1;
 
+  if (bulk_) {
+    const size_t segments = (size + kcp_->mss - 1) / kcp_->mss;
+    if (ikcp_waitsnd(kcp_) + segments > 2 * kBulkWindowSegments) return -1;
+  }
   int ret = ikcp_send(kcp_, data, static_cast<int>(size));
   if (ret < 0) {
     LOG_ERROR("ikcp_send failed, ret={}", ret);
@@ -82,8 +88,13 @@ int DataChannelSend::SendReliableData(const char* data, size_t size) {
   }
 
   const uint32_t now = GetCurrentTimeMs();
-  ikcp_update(kcp_, now);
-  if (kcp_->nsnd_que) ikcp_flush(kcp_);
+  if (!bulk_) {
+    ikcp_update(kcp_, now);
+    if (kcp_->nsnd_que) ikcp_flush(kcp_);
+  } else if (size <= kcp_->mss && kcp_->nsnd_que == 1) {
+    // A small feedback message should not wait for the next retransmit tick.
+    FlushBulkLocked(now);
+  }
   ScheduleUpdateLocked(now);
   return 0;
 }
@@ -105,8 +116,11 @@ bool DataChannelSend::InitKcpLocked() {
     return false;
   }
 
-  ikcp_nodelay(kcp_, 1, 10, 2, 1);
-  ikcp_wndsize(kcp_, 256, 256);
+  const int window = bulk_ ? kBulkWindowSegments : 256;
+  ikcp_nodelay(kcp_, 1, 10, bulk_ ? 3 : 2, 1);
+  ikcp_wndsize(kcp_, window, window);
+  // Allow a WAN RTT before the first sample. KCP adapts RTO on subsequent ACKs.
+  if (bulk_) kcp_->rx_rto = 500;
   if (ikcp_setmtu(kcp_, kReliableDataKcpMtu) != 0) {
     LOG_ERROR("Failed to set KCP MTU for data channel [{}], mtu={}",
               channel_name_, kReliableDataKcpMtu);
@@ -163,6 +177,7 @@ int DataChannelSend::OnReceiveRtpPacket(const char* data, size_t size) {
   if (!InitKcpLocked()) return -1;
   const uint32_t now = GetCurrentTimeMs();
   kcp_->current = now;  // ikcp_input uses this timestamp for RTT samples.
+  const auto outstanding = kcp_->nsnd_buf;
   int ret = ikcp_input(kcp_, (const char*)rtp_packet.Payload(),
                        static_cast<long>(rtp_packet.PayloadSize()));
   if (ret < 0) {
@@ -171,16 +186,73 @@ int DataChannelSend::OnReceiveRtpPacket(const char* data, size_t size) {
     return -1;
   }
 
-  ikcp_update(kcp_, now);
-  if (kcp_->nsnd_que || kcp_->ackcount || kcp_->probe) ikcp_flush(kcp_);
+  if (bulk_) {
+    UpdateBulkRateLocked(now, outstanding - kcp_->nsnd_buf);
+  } else {
+    ikcp_update(kcp_, now);
+    if (kcp_->nsnd_que || kcp_->ackcount || kcp_->probe) ikcp_flush(kcp_);
+  }
   ScheduleUpdateLocked(now);
   return 0;
+}
+
+void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
+  if (!delivered || !kcp_->nsnd_que || kcp_->rx_srtt <= 0) {
+    if (!kcp_->nsnd_que) delivered_bytes_ = 0;
+    return;
+  }
+  if (!delivered_bytes_) sample_start_ = now;
+  delivered_bytes_ += uint64_t(delivered) * kcp_->mss;
+  const int32_t rtt = kcp_->rx_srtt;
+  if (!baseline_rtt_ && rtt < 30) {
+    // Seed a nearby peer with a small flight (32 packets per observed RTT).
+    // Subsequent samples use its actual delivery rate, including on slow Wi-Fi.
+    bulk_rate_ = std::max<unsigned>(bulk_rate_, 32 * kcp_->mtu * 1000 / rtt);
+  }
+  const uint32_t elapsed = now - sample_start_;
+  if (!baseline_rtt_ || rtt < baseline_rtt_) baseline_rtt_ = rtt;
+  const bool short_path = rtt < 30;
+  const int sample_ms = short_path ? std::max(4, rtt) : std::clamp(rtt, 50, 500);
+  if (elapsed < static_cast<unsigned>(sample_ms)) return;
+
+  // Probe above the delivered rate while RTT is stable; yield when queuing
+  // delay grows. Age the baseline so the rate can recover after a route change.
+  const auto delay_margin = std::max(short_path ? 5 : 20, baseline_rtt_ / 4);
+  const bool queued = rtt > baseline_rtt_ + delay_margin;
+  const unsigned gain = queued ? 900 : (short_path ? 2000 : 1250);
+  const auto target = std::clamp<uint64_t>(
+      delivered_bytes_ * gain / elapsed, 64 * 1024, 128 * 1024 * 1024);
+  bulk_rate_ = short_path ? target : (3 * bulk_rate_ + target) / 4;
+  if (queued) baseline_rtt_ += std::max(1, (rtt - baseline_rtt_) / 64);
+  delivered_bytes_ = 0;
+}
+
+void DataChannelSend::FlushBulkLocked(uint32_t now) {
+  const auto allowance = rtp_data_sender_->BulkAllowance(bulk_rate_, kcp_->mtu);
+  if (!allowance) return;
+  // Start KCP's retransmission clock close to the actual socket send. Leave
+  // excess new segments in snd_queue, where their RTO has not started yet.
+  const uint32_t flight = kcp_->snd_nxt - kcp_->snd_una;
+  kcp_->snd_wnd = std::min<size_t>(kBulkWindowSegments, flight + allowance);
+  if (!kcp_->updated || static_cast<int32_t>(now - kcp_->ts_flush) >= 0) {
+    ikcp_update(kcp_, now);
+  } else if (kcp_->nsnd_que) {
+    kcp_->current = now;
+    ikcp_flush(kcp_);
+  }
 }
 
 void DataChannelSend::ScheduleUpdateLocked(uint32_t now) {
   if (update_scheduled_ || ikcp_waitsnd(kcp_) == 0) return;
   // KCP time is modulo 2^32. Subtract before converting to a signed delay.
-  const int32_t delay = static_cast<int32_t>(ikcp_check(kcp_, now) - now);
+  int32_t delay;
+  if (bulk_) {
+    const uint32_t window = std::min<uint32_t>(kBulkWindowSegments, kcp_->rmt_wnd);
+    const uint32_t flight = kcp_->snd_nxt - kcp_->snd_una;
+    delay = kcp_->nsnd_que && flight < window ? 1 : 10;
+  } else {
+    delay = static_cast<int32_t>(ikcp_check(kcp_, now) - now);
+  }
   update_scheduled_ = data_queue_.PostDelayedTask(
       [weak = weak_from_this()] {
         auto self = weak.lock();
@@ -189,7 +261,8 @@ void DataChannelSend::ScheduleUpdateLocked(uint32_t now) {
         self->update_scheduled_ = false;
         if (!self->kcp_ || ikcp_waitsnd(self->kcp_) == 0) return;
         const uint32_t now = GetCurrentTimeMs();
-        ikcp_update(self->kcp_, now);
+        if (self->bulk_) self->FlushBulkLocked(now);
+        else ikcp_update(self->kcp_, now);
         self->ScheduleUpdateLocked(now);
       },
       std::max<int32_t>(delay, 1));
