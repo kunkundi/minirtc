@@ -1,0 +1,36 @@
+--- a/websocketpp/transport/asio/endpoint.hpp
++++ b/websocketpp/transport/asio/endpoint.hpp
+@@ -92,4 +92,12 @@
+     typedef lib::function<lib::error_code(acceptor_ptr)> tcp_pre_bind_handler;
+ 
++    // Return true to take ownership of connecting the resolved TCP endpoints.
++    typedef lib::function<bool(transport_con_ptr, lib::asio::ip::tcp::resolver::iterator,
++        connect_handler)> tcp_connect_handler;
++
++    void set_tcp_connect_handler(tcp_connect_handler h) {
++        m_tcp_connect_handler = h;
++    }
++
+     // generate and manage our own io_service
+     explicit endpoint()
+@@ -131,4 +139,5 @@
+     endpoint (endpoint && src)
+       : config::socket_type(std::move(src))
++      , m_tcp_connect_handler(std::move(src.m_tcp_connect_handler))
+       , m_tcp_pre_init_handler(src.m_tcp_pre_init_handler)
+       , m_tcp_post_init_handler(src.m_tcp_post_init_handler)
+@@ -998,4 +1007,8 @@
+         m_alog->write(log::alevel::devel,"Starting async connect");
+ 
++        if (m_tcp_connect_handler && m_tcp_connect_handler(tcon, iterator, callback)) {
++            return;
++        }
++
+         timer_ptr con_timer;
+ 
+@@ -1155,4 +1168,5 @@
+     // Handlers
+     tcp_pre_bind_handler    m_tcp_pre_bind_handler;
++    tcp_connect_handler m_tcp_connect_handler;
+     tcp_init_handler    m_tcp_pre_init_handler;
+     tcp_init_handler    m_tcp_post_init_handler;

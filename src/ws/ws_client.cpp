@@ -523,6 +523,7 @@ int WsClient::Connect(const std::string& uri) {
   // its I/O service first so that a setup exception leaves teardown safe.
   auto endpoint = std::make_shared<client>();
   endpoint->init_asio();
+  endpoint->set_tcp_connect_handler(WsClientConfig::ConnectResolved);
   endpoint->start_perpetual();
   {
     std::lock_guard lock(transport_mutex_);
