@@ -189,16 +189,18 @@ void TestNegotiationHandshakeStableStable() {
   assert(offer_neg.Begin(*offer_hello, now, deadline));
   assert(answer_neg.Begin(*answer_hello, now, deadline));
 
-  for (int step = 0; step < 16 && (!to_answer.empty() || !to_offer.empty()); ++step) {
+  for (int64_t t = now; t < deadline && !(offer_started && answer_started); t += 10) {
+    offer_neg.Tick(t);
+    answer_neg.Tick(t);
     while (!to_answer.empty()) {
       auto pkt = std::move(to_answer.front());
       to_answer.pop();
-      answer_neg.Receive(pkt.data(), pkt.size(), now + step * 10);
+      answer_neg.Receive(pkt.data(), pkt.size(), t);
     }
     while (!to_offer.empty()) {
       auto pkt = std::move(to_offer.front());
       to_offer.pop();
-      offer_neg.Receive(pkt.data(), pkt.size(), now + step * 10);
+      offer_neg.Receive(pkt.data(), pkt.size(), t);
     }
   }
 

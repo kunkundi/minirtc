@@ -148,7 +148,7 @@ bool PunchRuntime::Prepare(const Json& p) {
   if (!observation_valid) return reject("local-mapping-unusable");
   if (now >= remote_snapshot_deadline_) return reject("peer-mapping-expired");
   // Both peers independently computed this plan from their authenticated HELLOs.
-  stable_pair_ = p.value("max_attempts", 0u) == 1;
+  stable_pair_ = IsStablePairPlan(p);
   pool_ = (p["anchor"] == "offer") != offer_;
   anchor_ = Address(p["anchor_endpoint"]["ip"], p["anchor_endpoint"]["port"]);
   peer_ip_ = pool_ ? Ip(anchor_) : p["peer_ip"].get<std::string>();

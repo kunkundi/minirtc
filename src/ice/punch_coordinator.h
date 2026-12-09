@@ -19,6 +19,7 @@ class PunchNegotiation {
   enum class State {
     Idle,
     Hello,
+    StableGrace,
     Allocating,
     Preparing,
     Ready,
@@ -73,6 +74,7 @@ class PunchNegotiation {
   std::string digest_;
   uint32_t next_sequence_ = 1, attempts_ = 0, limit_ = 48, retries_ = 0;
   int64_t deadline_ = 0, retry_at_ = 0;
+  int64_t stable_prepare_after_ms_ = 0;
 };
 }  // namespace minirtc
 

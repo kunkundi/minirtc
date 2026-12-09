@@ -6,8 +6,8 @@
 namespace minirtc {
 bool PunchConfig::Validate() const {
   if (mode != PunchMode::Off && mode != PunchMode::PoolWide) return false;
-  if (trigger_delay_ms > 15000 || !mapping_sample_max_age_ms ||
-      mapping_sample_max_age_ms > 15000 || !pool_size || pool_size > 128 ||
+  if (!mapping_sample_max_age_ms || mapping_sample_max_age_ms > 15000 ||
+      !pool_size || pool_size > 128 ||
       !target_port_count || target_port_count > 1024 || !probe_pps ||
       probe_pps > 200 || !burst_packets || burst_packets > 8 ||
       !pool_probe_rounds || pool_probe_rounds > 3 || !round_duration_ms ||
@@ -30,7 +30,6 @@ PunchConfig ReadPunchConfig(const std::function<std::string(const char*)>& get,
     uint32_t PunchConfig::* member;
   };
   const Field fields[] = {
-      {"TRIGGER_DELAY_MS", &PunchConfig::trigger_delay_ms},
       {"SAMPLE_MAX_AGE_MS", &PunchConfig::mapping_sample_max_age_ms},
       {"POOL_SIZE", &PunchConfig::pool_size},
       {"TARGET_PORT_COUNT", &PunchConfig::target_port_count},

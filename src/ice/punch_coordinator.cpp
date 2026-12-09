@@ -6,6 +6,11 @@
 
 namespace minirtc {
 using namespace punch;
+
+namespace {
+constexpr int64_t kStablePairGraceMs = 1250;
+}
+
 PunchNegotiation::PunchNegotiation(bool offer, Id generation, const Keys& keys,
                                    Hooks hooks)
     : offer_(offer),
@@ -19,7 +24,7 @@ PunchNegotiation::~PunchNegotiation() {
 }
 void PunchNegotiation::SetState(State next) {
   static constexpr const char* names[] = {
-      "idle",        "hello",   "allocating", "await-ready",
+      "idle", "hello", "stable-grace", "allocating", "await-ready",
       "await-start", "probing", "stopped"};
   state_ = next;
   if (hooks_.stage_changed)
@@ -56,6 +61,7 @@ bool PunchNegotiation::Begin(const Json& hello, int64_t now, int64_t deadline) {
     return false;
   SetState(State::Hello);
   deadline_ = deadline;
+  stable_prepare_after_ms_ = now + kStablePairGraceMs;
   local_hello_ = hello;
   limit_ = hello["budget"]["control_packet_budget"].get<uint32_t>();
   hello_ = Make(Kind::Hello, hello);
@@ -76,6 +82,10 @@ void PunchNegotiation::Tick(int64_t now) {
   if (state_ == State::Idle || state_ == State::Stopped) return;
   if (now >= deadline_) {
     Stop("timeout");
+    return;
+  }
+  if (state_ == State::StableGrace) {
+    if (now >= stable_prepare_after_ms_) BeginPreparation(now);
     return;
   }
   if (state_ == State::Allocating) {
@@ -193,6 +203,12 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
     plan_ = *proposal;
     if (!hooks_.random_round(round_) || IsZero(round_)) {
       Stop("resources", false);
+      return;
+    }
+    // Defer PREPARE on the offerer so neither peer opens sockets during grace.
+    if (IsStablePairPlan(plan_) && now < stable_prepare_after_ms_) {
+      pending_.clear();
+      SetState(State::StableGrace);
       return;
     }
     BeginPreparation(now);

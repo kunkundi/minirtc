@@ -18,7 +18,6 @@ enum class PunchMode { Off, PoolWide };
 // Copied into each connection, then held const. No public MiniRtcParams ABI change.
 struct PunchConfig {
   PunchMode mode = PunchMode::Off;
-  uint32_t trigger_delay_ms = 1500;
   uint32_t mapping_sample_max_age_ms = 15000;
   uint32_t pool_size = 128;
   uint32_t target_port_count = 1024;

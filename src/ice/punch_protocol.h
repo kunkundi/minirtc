@@ -57,6 +57,10 @@ std::optional<Packet> Decode(const uint8_t* data, size_t size, const Key& key,
                              Domain domain, const Id& generation);
 std::optional<Json> ParseControl(Kind kind, const Bytes& payload);
 Bytes ControlPayload(Kind kind, const Json& value);
+// A negotiated stable/stable pair uses a single punch attempt.
+inline bool IsStablePairPlan(const Json& plan) {
+  return plan.value("max_attempts", 0u) == 1;
+}
 Bytes ProbePayload(const Probe& probe);
 std::optional<Probe> ParseProbe(const Bytes& payload);
 std::string Digest(const Bytes& bytes);
