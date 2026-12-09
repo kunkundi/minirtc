@@ -9,6 +9,9 @@ package("glib")
             description = "Separate macOS build tools from iOS configure probes"})
         add_configs("ios_pipe_revision", {default = "1", type = "string", readonly = true,
             description = "Use pipe and fcntl on iOS deployment targets without pipe2"})
+    elseif is_plat("macosx") then
+        add_configs("macos_pipe_revision", {default = "1", type = "string", readonly = true,
+            description = "Use pipe and fcntl for compatibility with macOS versions before 27"})
     end
 
     add_urls("https://download.gnome.org/sources/glib/$(version).tar.xz", {alias = "home", version = function (version)
@@ -160,6 +163,12 @@ _g_unix_mount_points_get_from_file (const char *path, uint64_t *time_out, size_t
   if (count_out != NULL) *count_out = 0;
   return NULL;
 }]], {plain = true})
+        elseif package:is_plat("macosx") then
+            -- The SDK 27 link probe finds pipe2 even when it is unavailable at
+            -- runtime. Xmake shares packages across deployment targets, so
+            -- always use GLib's pipe + fcntl fallback on macOS.
+            io.replace("meson.build", "if cc.has_function(f)",
+                "if f != 'pipe2' and cc.has_function(f)", {plain = true})
         end
         if package:is_plat("macosx") and package:version():le("2.61.0") then
             table.insert(configs, "-Diconv=native")
