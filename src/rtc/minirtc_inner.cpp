@@ -211,6 +211,22 @@ int MiniRtcJoinConnection(MiniRtcPeerPtr* peer_ptr,
   return ret;
 }
 
+int MiniRtcStartTrackedJoin(MiniRtcPeerPtr* peer, const char* target,
+                            uint64_t attempt_id, uint32_t timeout_ms) {
+  if (!peer || !peer->peer_connection || !target || !*target || !attempt_id || !timeout_ms)
+    return -1;
+  return peer->peer_connection->Join(target, attempt_id, timeout_ms);
+}
+
+MiniRtcJoinProgress MiniRtcPollTrackedJoin(MiniRtcPeerPtr* peer, uint64_t attempt_id) {
+  return peer && peer->peer_connection ? peer->peer_connection->PollJoin(attempt_id)
+                                       : MiniRtcJoinProgress::Unknown;
+}
+
+void MiniRtcCancelTrackedJoin(MiniRtcPeerPtr* peer, uint64_t attempt_id) {
+  if (peer && peer->peer_connection) peer->peer_connection->CancelJoin(attempt_id);
+}
+
 int MiniRtcUpdateConnectionSettings(MiniRtcPeerPtr* peer_ptr,
                                     bool hardware_acceleration,
                                     bool av1_encoding,

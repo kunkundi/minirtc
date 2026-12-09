@@ -22,6 +22,7 @@
 namespace minirtc {
 
 using nlohmann::json;
+using JoinPhase = MiniRtcJoinProgress;
 
 namespace {
 
@@ -366,10 +367,23 @@ int PeerConnection::Init(PeerConnectionParams params) {
           return;
         }
       }
+      if (t == "join_delivery" && !j.contains("request_id")) {
+        std::lock_guard lock(signal_status_mutex_);
+        if (tracked_join_.id) return;
+      }
       if ((t == "join_delivery" || t == "user_join_transmission") && j.contains("request_id")) {
         std::lock_guard lock(signal_status_mutex_);
         const auto it = outgoing_joins_.find(j.value("transmission_id", ""));
         if (it == outgoing_joins_.end() || j["request_id"] != it->second.id) return;
+        if (t == "join_delivery" && tracked_join_.id && tracked_join_.target == it->first) {
+          tracked_join_.Poll();
+          if (!tracked_join_.WaitingForOffer()) return;
+          if (j["status"] == "received" && tracked_join_.phase == JoinPhase::Submitted) {
+            tracked_join_.phase = JoinPhase::Received;
+            LOG_INFO("ID join attempt={} stage=received elapsed_ms={}", tracked_join_.id,
+                     tracked_join_.ElapsedMs());
+          }
+        }
         if (t == "user_join_transmission")
           outgoing_joins_.erase(it);
       }
@@ -497,11 +511,7 @@ int PeerConnection::ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::
         SendSignalMessage(response.data(), size) == 0) return 1;
   }
   reconnect_login_.Clear();
-  {
-    std::lock_guard lock(signal_status_mutex_);
-    signal_status_ = MiniRtcSignalStatus::MiniRtcSignalFailed;
-    pending_join_transmission_id_.reset();
-  }
+  SetSignalStatus(MiniRtcSignalFailed);
   on_signal_status_(MiniRtcSignalStatus::MiniRtcSignalFailed, user_id_.data(), user_id_.size(), user_data_);
   return -1;
 }
@@ -552,6 +562,7 @@ int PeerConnection::Login() {
 
 int PeerConnection::SendJoinRequestLocked(
     const std::string& transmission_id) {
+  if (tracked_join_.id && tracked_join_.Poll() != JoinPhase::WaitingForLogin) return 0;
   offer_peer_ = false;
   leave_ = false;
 
@@ -560,14 +571,21 @@ int PeerConnection::SendJoinRequestLocked(
                   {"transmission_id", transmission_id}};
   if (join_delivery_enabled_) {
     const auto target = transmission_id.substr(0, transmission_id.find('@'));
-    const auto id = std::to_string(++join_sequence_);
+    const auto id = std::to_string(tracked_join_.id ? tracked_join_.id : ++join_sequence_);
     outgoing_joins_[target] = {id, std::chrono::steady_clock::now()};
     message["request_id"] = id;
   }
   remote_transmission_id_ = transmission_id;
 
-  if (ws_transport_) {
-    ws_transport_->Send(message.dump());
+  const bool submitted = ws_transport_ && ws_transport_->Send(message.dump());
+  if (tracked_join_.id) {
+    tracked_join_.submitted = submitted;
+    tracked_join_.phase = submitted ? JoinPhase::Submitted : JoinPhase::SendFailed;
+    if (!submitted) outgoing_joins_.erase(tracked_join_.target);
+    else LOG_INFO("ID join attempt={} stage=submitted elapsed_ms={}", tracked_join_.id,
+                  tracked_join_.ElapsedMs());
+  }
+  if (submitted) {
     if (join_delivery_enabled_) ws_transport_->VerifyConnection();
 #ifndef NDEBUG
     ws_transport_->TraceSignal("join_submitted");
@@ -580,18 +598,66 @@ int PeerConnection::SendJoinRequestLocked(
   return 0;
 }
 
+// Keep transport errors after handoff on the existing ICE callback path.
+bool PeerConnection::FailPendingOffer() {
+  std::lock_guard lock(signal_status_mutex_);
+  tracked_join_.Poll();
+  if (!tracked_join_.id || tracked_join_.phase == JoinPhase::Negotiating) return true;
+  if (!tracked_join_.WaitingForOffer()) return false;
+  tracked_join_.phase = JoinPhase::InvalidOffer;
+  return true;
+}
+
 void PeerConnection::SetSignalStatus(MiniRtcSignalStatus signal_status) {
   std::lock_guard<std::mutex> lock(signal_status_mutex_);
   signal_status_ = signal_status;
+  signal_status_seen_ = true;
+  tracked_join_.Poll();
+  if (signal_status == MiniRtcSignalFailed) pending_join_transmission_id_.reset();
+  if (!tracked_join_.Waiting()) return;
+  if (signal_status == MiniRtcSignalTlsCertError) {
+    tracked_join_.phase = JoinPhase::CertificateError;
+  } else if (tracked_join_.WaitingForOffer() || signal_status == MiniRtcSignalFailed ||
+             signal_status == MiniRtcSignalClosed || signal_status == MiniRtcSignalServerClosed) {
+    tracked_join_.phase = JoinPhase::SignalInterrupted;
+  }
+  if (!tracked_join_.Waiting()) pending_join_transmission_id_.reset();
 }
 
-int PeerConnection::Join(const std::string& transmission_id) {
+MiniRtcJoinProgress PeerConnection::PollJoin(uint64_t id) {
+  std::lock_guard lock(signal_status_mutex_);
+  if (!id || tracked_join_.id != id) return JoinPhase::Unknown;
+  const auto phase = tracked_join_.Poll();
+  if (!tracked_join_.Waiting()) pending_join_transmission_id_.reset();
+  return phase;
+}
+
+void PeerConnection::CancelJoin(uint64_t id) {
+  std::lock_guard lock(signal_status_mutex_);
+  if (!id || tracked_join_.id != id) return;
+  tracked_join_.Poll();
+  if (tracked_join_.Waiting()) tracked_join_.phase = JoinPhase::Cancelled;
+  pending_join_transmission_id_.reset();
+}
+
+int PeerConnection::Join(const std::string& transmission_id, uint64_t attempt_id, uint32_t timeout_ms) {
   std::lock_guard<std::mutex> lock(signal_status_mutex_);
+  if (tracked_join_.id) return -1;  // A tracked viewer owns this peer until teardown.
+  if (attempt_id) {
+    if (!inited_ || direct_ || pending_join_transmission_id_ || !outgoing_joins_.empty()) return -1;
+    const auto now = TrackedJoin::Clock::now();
+    tracked_join_.id = attempt_id;
+    tracked_join_.target = transmission_id.substr(0, transmission_id.find('@'));
+    tracked_join_.started = now;
+    tracked_join_.deadline = now + std::chrono::milliseconds(timeout_ms);
+    tracked_join_.phase = JoinPhase::WaitingForLogin;
+  }
   if (MiniRtcSignalStatus::MiniRtcSignalConnected == signal_status_) {
     return SendJoinRequestLocked(transmission_id);
   }
 
-  if (signal_status_ == MiniRtcSignalStatus::MiniRtcSignalConnecting ||
+  if ((attempt_id && !signal_status_seen_) ||
+      signal_status_ == MiniRtcSignalStatus::MiniRtcSignalConnecting ||
       signal_status_ == MiniRtcSignalStatus::MiniRtcSignalReconnecting ||
       signal_status_ == MiniRtcSignalStatus::MiniRtcSignalServerRestarting) {
     pending_join_transmission_id_ = transmission_id;
@@ -603,6 +669,11 @@ int PeerConnection::Join(const std::string& transmission_id) {
     return 0;
   }
 
+  if (attempt_id) {
+    tracked_join_.phase = signal_status_ == MiniRtcSignalTlsCertError
+                              ? JoinPhase::CertificateError : JoinPhase::SignalInterrupted;
+    return 0;
+  }
   LOG_ERROR("Signal server not connected, status = [{}]",
             SignalStatusToString(signal_status_));
   return -1;
@@ -614,9 +685,10 @@ int PeerConnection::Leave(const std::string& transmission_id) {
   {
     std::lock_guard<std::mutex> lock(signal_status_mutex_);
     signal_status = signal_status_;
+    if (tracked_join_.Waiting()) tracked_join_.phase = JoinPhase::Cancelled;
     outgoing_joins_.erase(transmission_id.substr(0, transmission_id.find('@')));
-    if (pending_join_transmission_id_) {
-      LOG_INFO("Cancel queued join transmission");
+    if (pending_join_transmission_id_ || (tracked_join_.id && !tracked_join_.submitted)) {
+      LOG_INFO("Leave before join submission");
       pending_join_transmission_id_.reset();
       cancelled_pending_join = true;
     } else if (MiniRtcSignalStatus::MiniRtcSignalConnected == signal_status_) {
@@ -833,7 +905,7 @@ void PeerConnection::QueueTransportCleanup(
 void PeerConnection::RetirePeerConnection(
     const std::string& remote_user_id,
     const std::shared_ptr<ConnectionInterface>& connection,
-    MiniRtcConnectionStatus status) {
+    MiniRtcConnectionStatus status, bool notify) {
   std::unique_lock lock(peer_connection_map_mutex_);
   const auto it = peer_connection_map_.find(remote_user_id);
   if (it == peer_connection_map_.end() || it->second != connection) return;
@@ -850,7 +922,7 @@ void PeerConnection::RetirePeerConnection(
     session_tickets_.erase(ticket);
   }
   LOG_INFO("Retire peer connection after status [{}]", ConnectionStatusToString(status));
-  if (!direct_ || !direct_terminal_reported_.exchange(true)) {
+  if (notify && (!direct_ || !direct_terminal_reported_.exchange(true))) {
     pending_statuses_.emplace_back(status, remote_user_id);
     DrainConnectionStatuses(lock);
   }
@@ -894,7 +966,8 @@ PeerConnection::ReplaceOrCreatePeerConnection(const std::string& remote_user_id,
   }
 
   if (init_result != 0) {
-    RetirePeerConnection(remote_user_id, connection, MiniRtcConnectionFailed);
+    const bool notify = origin != ConnectionOrigin::Offer || FailPendingOffer();
+    RetirePeerConnection(remote_user_id, connection, MiniRtcConnectionFailed, notify);
     return nullptr;
   }
 
@@ -1358,7 +1431,7 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
         LOG_DEBUG("Local user id: [{}]", user_id_);
         {
           std::lock_guard<std::mutex> lock(signal_status_mutex_);
-          outgoing_joins_.clear();
+          if (!tracked_join_.WaitingForOffer()) outgoing_joins_.clear();
           join_delivery_enabled_ = j.contains("join_delivery_version") && j["join_delivery_version"] == 1;
           signal_status_ = MiniRtcSignalStatus::MiniRtcSignalConnected;
           if (pending_join_transmission_id_) {
@@ -1384,11 +1457,7 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
           break;
         }
         LOG_WARN("Login failed");
-        {
-          std::lock_guard<std::mutex> lock(signal_status_mutex_);
-          signal_status_ = MiniRtcSignalStatus::MiniRtcSignalFailed;
-          pending_join_transmission_id_.reset();
-        }
+        SetSignalStatus(MiniRtcSignalFailed);
         on_signal_status_(MiniRtcSignalStatus::MiniRtcSignalFailed, user_id_.data(),
                           user_id_.size(), user_data_);
       }
@@ -1408,6 +1477,14 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
       std::string transmission_id = j["transmission_id"].get<std::string>();
       std::string status = j["status"].get<std::string>();
       if (status == "failed") {
+        {
+          std::lock_guard lock(signal_status_mutex_);
+          if (tracked_join_.id) {
+            tracked_join_.Poll();
+            if (transmission_id != tracked_join_.target || !tracked_join_.WaitingForOffer()) break;
+            tracked_join_.phase = JoinPhase::Rejected;
+          }
+        }
         LOG_ERROR("Join transmission failed: status={}",
                   ConnectionStatusToString(ParseJoinFailure(j).status));
         // Expose structured rejection details before the status notification,
@@ -1458,6 +1535,13 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
     }
     case "user_leave_transmission"_H: {
       std::string remote_user_id = j["user_id"];
+      {
+        std::lock_guard lock(signal_status_mutex_);
+        tracked_join_.Poll();
+        if (tracked_join_.WaitingForOffer() && tracked_join_.target == remote_user_id &&
+            j.contains("request_id") && j["request_id"] == std::to_string(tracked_join_.id))
+          tracked_join_.phase = JoinPhase::RemoteLeft;
+      }
       std::shared_ptr<ConnectionInterface> connection;
       {
         std::unique_lock lock(peer_connection_map_mutex_);
@@ -1473,11 +1557,20 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
       break;
     }
     case "offer"_H: {
+      if (!j.contains("transmission_id") || !j["transmission_id"].is_string() ||
+          !j.contains("remote_user_id") || !j["remote_user_id"].is_string()) break;
       std::string transmission_id = j["transmission_id"].get<std::string>();
       std::string remote_user_id = j["remote_user_id"].get<std::string>();
+      {
+        std::lock_guard lock(signal_status_mutex_);
+        if (tracked_join_.id) {
+          if (tracked_join_.target != transmission_id || !tracked_join_.AcceptsOffer(remote_user_id) ||
+              (j.contains("request_id") && j["request_id"] != std::to_string(tracked_join_.id))) break;
+        }
+      }
       remote_user_id_ = remote_user_id;
 
-      if (j.contains("sdp")) {
+      if (j.contains("sdp") && j["sdp"].is_string() && !j["sdp"].get_ref<const std::string&>().empty()) {
         std::string remote_sdp = j["sdp"].get<std::string>();
 #ifndef NDEBUG
         if (ws_transport_) ws_transport_->TraceSignal("offer_received");
@@ -1491,6 +1584,7 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
 
         ConnectionInfo info;
         if (!BuildConnectionInfo(j, transmission_id, remote_user_id, info)) {
+          if (!FailPendingOffer()) break;
           on_connection_status_(MiniRtcConnectionStatus::MiniRtcConnectionFailed, remote_user_id.data(),
                                 remote_user_id.size(), user_data_);
           break;
@@ -1505,6 +1599,7 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
         msg.remote_sdp = remote_sdp;
         PushIceWorkMsg(msg);
       } else {
+        FailPendingOffer();
         LOG_ERROR("Invalid offer msg");
       }
 
@@ -1679,8 +1774,20 @@ void PeerConnection::PushIceWorkMsg(const IceWorkMsg& msg) {
   const auto it = peer_connection_map_.find(msg.remote_user_id);
   if (it == peer_connection_map_.end()) return;
   {
-    std::lock_guard work_lock(ice_work_mutex_);
+    std::unique_lock attempt_lock(signal_status_mutex_, std::defer_lock);
+    if (msg.type == IceWorkMsg::Offer && !direct_) attempt_lock.lock();
+    std::unique_lock work_lock(ice_work_mutex_);
+    if (attempt_lock.owns_lock() && tracked_join_.id && !tracked_join_.AcceptsOffer(msg.remote_user_id)) {
+      // Initialization raced cancellation or expiry. Retire only this generation.
+      const auto connection = it->second;
+      work_lock.unlock();
+      attempt_lock.unlock();
+      lock.unlock();
+      RetirePeerConnection(msg.remote_user_id, connection, MiniRtcConnectionClosed, false);
+      return;
+    }
     ice_work_msg_queue_.push({msg, it->second});
+    if (attempt_lock.owns_lock() && tracked_join_.id) tracked_join_.phase = JoinPhase::Negotiating;
   }
   ice_work_cv_.notify_one();
   if (!direct_ && (msg.type == IceWorkMsg::Offer || msg.type == IceWorkMsg::Answer)) {

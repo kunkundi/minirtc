@@ -27,6 +27,7 @@
 #include "video_decoder_factory.h"
 #include "video_encoder_factory.h"
 #include "ws_client.h"
+#include "tracked_join.h"
 #include "reconnect_login.h"
 #include "announcement_sync.h"
 #include "client_diagnostics.h"
@@ -108,7 +109,9 @@ class PeerConnection {
                                MiniRtcTurnMode turn_mode,
                                std::optional<bool> desktop_realtime_rate_control = std::nullopt);
 
-  int Join(const std::string& transmission_id);
+  int Join(const std::string& transmission_id, uint64_t attempt_id = 0, uint32_t timeout_ms = 0);
+  MiniRtcJoinProgress PollJoin(uint64_t attempt_id);
+  void CancelJoin(uint64_t attempt_id);
 
   int Leave(const std::string& transmission_id);
   int DisconnectPeer(const std::string& transmission_id,
@@ -170,6 +173,7 @@ class PeerConnection {
   std::string diagnostic_directory_;
   ClientDiagnostics diagnostics_;
   int Login();
+  bool FailPendingOffer();
   int ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::string& message);
   int SendJoinRequestLocked(const std::string& transmission_id);
   void SetSignalStatus(MiniRtcSignalStatus signal_status);
@@ -186,7 +190,7 @@ class PeerConnection {
   void RetirePeerConnection(
       const std::string& remote_user_id,
       const std::shared_ptr<ConnectionInterface>& connection,
-      MiniRtcConnectionStatus status);
+      MiniRtcConnectionStatus status, bool notify = true);
   bool IsCurrentPeerConnection(
       const std::string& remote_user_id,
       const std::shared_ptr<ConnectionInterface>& connection);
@@ -267,6 +271,8 @@ class PeerConnection {
   MiniRtcSignalStatus signal_status_ = MiniRtcSignalStatus::MiniRtcSignalClosed;
   std::mutex signal_status_mutex_;
   std::optional<std::string> pending_join_transmission_id_;
+  TrackedJoin tracked_join_;
+  bool signal_status_seen_ = false;
   bool join_delivery_enabled_ = false;  // signal_status_mutex_
   uint64_t join_sequence_ = 0;
   struct JoinAttempt {

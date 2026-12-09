@@ -383,8 +383,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       int ret = ice_transport_->SetRemoteSdp(remote_sdp);
       if (0 != ret) {
         LOG_ERROR("Set remote sdp failed");
-        if (info_.direct_policy.enabled())
-          on_ice_status_change_("failed", remote_user_id);
+        on_ice_status_change_("failed", remote_user_id);
         break;
       }
       FlushRemoteIceCandidates();

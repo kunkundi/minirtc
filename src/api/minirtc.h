@@ -137,6 +137,13 @@ inline constexpr const char *MiniRtcTurnModeName(MiniRtcTurnMode mode)
     return MiniRtcIsValidTurnMode(mode) ? names[mode] : "invalid";
 }
 
+/// Progress of one outbound, deadline-bound Join on a dedicated viewer peer.
+enum class MiniRtcJoinProgress : uint8_t {
+  Unknown, WaitingForLogin, Submitted, Received, Negotiating, Rejected,
+  LoginTimeout, ResponseTimeout, ReceivedTimeout, SendFailed,
+  SignalInterrupted, CertificateError, RemoteLeft, InvalidOffer, Cancelled
+};
+
 /// Detailed join rejection category from signaling error_code or legacy reason.
 enum class MiniRtcJoinFailureKind : uint8_t {
   PasswordRequired,
@@ -847,6 +854,16 @@ MINIRTC_API void MiniRtcDestroyPeer(MiniRtcPeerPtr** peer_ptr);
  * through MiniRtcOnConnectionStatus before sending media or application data.
  */
 MINIRTC_API int MiniRtcJoinConnection(MiniRtcPeerPtr* peer_ptr, const char* transmission_id);
+
+/// Start one tracked Join per dedicated peer. A fresh retry uses a new peer.
+/// A return of zero means the attempt was registered; inspect its progress
+/// for immediate failures. attempt_id and timeout_ms must both be nonzero.
+MINIRTC_API int MiniRtcStartTrackedJoin(MiniRtcPeerPtr* peer, const char* transmission_id,
+                                        uint64_t attempt_id, uint32_t timeout_ms);
+/// Evaluates the original monotonic deadline, including while login is queued.
+MINIRTC_API MiniRtcJoinProgress MiniRtcPollTrackedJoin(MiniRtcPeerPtr* peer, uint64_t attempt_id);
+/// Stop waiting and suppress a queued Join. Leave/destroy the peer to release it.
+MINIRTC_API void MiniRtcCancelTrackedJoin(MiniRtcPeerPtr* peer, uint64_t attempt_id);
 
 /**
  * @brief Request session leave or cancel a pending join.

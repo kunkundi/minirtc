@@ -675,24 +675,26 @@ void WsClient::TraceSignal(const char* event) {
 }
 #endif
 
-void WsClient::Send(const std::string& message) {
+bool WsClient::Send(const std::string& message) {
   websocketpp::lib::error_code ec;
   const auto transport = GetTransport();
   if (!transport.endpoint) {
     LOG_WARN("Send failed: WebSocket endpoint is unavailable");
-    return;
+    return false;
   }
   auto con = transport.endpoint->get_con_from_hdl(transport.handle, ec);
   if (ec || !con || con->get_state() != websocketpp::session::state::open) {
     LOG_WARN("Send failed: not connected or error: {}", ec.message());
-    return;
+    return false;
   }
   transport.endpoint->send(transport.handle, message,
                            websocketpp::frame::opcode::text, ec);
   if (ec) {
     // Signaling payloads may contain passwords or reconnect bearer tokens.
     LOG_ERROR("Sending message error: {}", ec.message());
+    return false;
   }
+  return true;
 }
 
 WsStatus WsClient::GetStatus() { return ws_status_; }

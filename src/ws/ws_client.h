@@ -87,7 +87,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
 
   void Close();
 
-  void Send(const std::string& message);
+  bool Send(const std::string& message);
 
   WsStatus GetStatus();
 
