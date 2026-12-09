@@ -67,7 +67,7 @@ bool RtpDataSender::ScheduleBatchLocked() {
 void RtpDataSender::SendBatch() {
   // Yield to other channels and KCP deadlines between bursts. Each channel
   // occupies at most one position on the connection's shared worker queue.
-  std::array<std::unique_ptr<RtpPacket>, 32> batch;
+  std::array<std::unique_ptr<RtpPacket>, 96> batch;
   size_t count = 0;
   {
     std::lock_guard lock(queue_mutex_);

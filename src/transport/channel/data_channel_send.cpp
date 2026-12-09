@@ -91,8 +91,8 @@ int DataChannelSend::SendReliableData(const char* data, size_t size) {
   if (!bulk_) {
     ikcp_update(kcp_, now);
     if (kcp_->nsnd_que) ikcp_flush(kcp_);
-  } else if (size <= kcp_->mss && kcp_->nsnd_que == 1) {
-    // A small feedback message should not wait for the next retransmit tick.
+  } else if (!kcp_->updated || (size <= kcp_->mss && kcp_->nsnd_que == 1)) {
+    // Start an idle channel or a small feedback message without a timer hop.
     FlushBulkLocked(now);
   }
   ScheduleUpdateLocked(now);
@@ -205,9 +205,9 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
   delivered_bytes_ += uint64_t(delivered) * kcp_->mss;
   const int32_t rtt = kcp_->rx_srtt;
   if (!baseline_rtt_ && rtt < 30) {
-    // Seed a nearby peer with a small flight (32 packets per observed RTT).
-    // Subsequent samples use its actual delivery rate, including on slow Wi-Fi.
-    bulk_rate_ = std::max<unsigned>(bulk_rate_, 32 * kcp_->mtu * 1000 / rtt);
+    // Probe at most KCP's initial peer window per RTT. The packet pacer
+    // spreads this over the RTT and delivery samples then drive the rate.
+    bulk_rate_ = std::max<unsigned>(bulk_rate_, 128 * kcp_->mtu * 1000 / rtt);
   }
   const uint32_t elapsed = now - sample_start_;
   if (!baseline_rtt_ || rtt < baseline_rtt_) baseline_rtt_ = rtt;
@@ -221,7 +221,8 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
   const bool queued = rtt > baseline_rtt_ + delay_margin;
   const unsigned gain = queued ? 900 : (short_path ? 2000 : 1250);
   const auto target = std::clamp<uint64_t>(
-      delivered_bytes_ * gain / elapsed, 64 * 1024, 128 * 1024 * 1024);
+      delivered_bytes_ * gain / elapsed, 64 * 1024,
+      (short_path ? 512ULL : 128ULL) * 1024 * 1024);
   bulk_rate_ = short_path ? target : (3 * bulk_rate_ + target) / 4;
   if (queued) baseline_rtt_ += std::max(1, (rtt - baseline_rtt_) / 64);
   delivered_bytes_ = 0;
