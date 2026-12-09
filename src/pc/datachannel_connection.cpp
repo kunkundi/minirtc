@@ -417,7 +417,9 @@ DataChannelConnection::CreateDataChannelConnection(
       std::make_shared<::rtc::PeerConnection>(resolved_config);
   auto dc_transport = std::make_shared<DataChannelTransport>(
       clock, peer_connection, info_.user_id, remote_user_id, offer_peer_,
-      callbacks_.on_selected_route);
+      callbacks_.on_selected_route,
+      info_.video_content_type == MiniRtcVideoContentType::ScreenContent
+          ? kMaxScreenNetworkBitrateBps : kDefaultMaxNetworkBitrateBps);
   peer_connection->onIceStateChange(
       [weak = make_weak_ptr(dc_transport)](::rtc::PeerConnection::IceState state) {
         if (state != ::rtc::PeerConnection::IceState::Connected &&

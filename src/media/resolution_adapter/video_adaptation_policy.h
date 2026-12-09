@@ -57,19 +57,21 @@ public:
 
   static int MinimumFrameRate(int configured_frame_rate,
                               bool balanced = false) {
-    return balanced ? kBalancedFrameRate
-                    : (configured_frame_rate <= 30 ? 25 : configured_frame_rate * 3 / 4);
+    if (balanced) return std::min(configured_frame_rate, kBalancedFrameRate);
+    return configured_frame_rate <= 30 ? configured_frame_rate * 5 / 6
+                                       : configured_frame_rate * 3 / 4;
   }
 
   static int UpgradeFrameRate(int configured_frame_rate,
                               bool balanced = false) {
     // Balanced mode trades output above 30 fps for spatial detail.
-    if (balanced) return kBalancedFrameRate;
+    if (balanced) return std::min(configured_frame_rate, kBalancedFrameRate);
     // Keep substantially more headroom than the downgrade floor before
     // probing a higher spatial rung. A 60 fps stream that only just reaches
     // 45 fps at the lower resolution is very likely to fall below the floor
     // immediately after an upgrade.
-    return configured_frame_rate <= 30 ? 28 : configured_frame_rate * 11 / 12;
+    return configured_frame_rate <= 30 ? configured_frame_rate * 14 / 15
+                                       : configured_frame_rate * 11 / 12;
   }
 
   static bool IsUpgradeFrameRateHealthy(int configured_frame_rate,

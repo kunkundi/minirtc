@@ -1,4 +1,5 @@
 #include "resolution_adapter.h"
+#include "screen_bitrate.h"
 #include "video_frame_rate.h"
 
 #include <algorithm>
@@ -11,48 +12,16 @@
 #include "log.h"
 #include "nv12_scaler.h"
 #include "video_resolution_limit.h"
+#include "video_adaptation_policy.h"
 
 namespace minirtc {
 namespace {
-// Standard resolution tiers, ordered from lowest to highest pixel count.
-// These define the discrete "steps" the adaptive algorithm moves between;
-// actual encoded dimensions are aspect-ratio-corrected in GetResolution().
-constexpr std::pair<int, int> kResolutionSteps[] = {
-    {320, 180},    // 180p
-    {480, 270},    // 270p
-    {640, 360},    // 360p
-    {960, 540},    // 540p
-    {1280, 720},   // 720p
-    {1920, 1080},  // 1080p
-    {2560, 1440},  // 1440p
-    {3840, 2160},  // 4K
-};
-
-// Screen-content model: bitrate = coefficient * pixels.
-//
-// At 30 fps the coefficient is calibrated for sharp H.264 desktop text:
-//   720p  -> ~2.5 Mbps | 1080p -> ~5.6 Mbps
-//   1440p -> ~10 Mbps  | 4K    -> ~22 Mbps
-// Frame-rate scaling uses sqrt(fps / 30): temporal prediction means 60 fps
-// does not require exactly twice the bitrate, while still giving it enough
-// headroom to avoid spending the extra frames on coarse quantization.
-constexpr float kBitrateAlpha = 1.0f;
-constexpr float kBitrateCoeff30Fps = 2.70f;
-constexpr float kReferenceFrameRate = 30.0f;
-// Reserve media-pipeline headroom when every captured frame matters. Without
-// this margin, normal throughput variance keeps the pipeline on the edge of
-// its budget and the input queue has to discard frames to stay bounded.
-constexpr float kMaintainFrameRateHeadroom = 1.25f;
-// Balanced mode keeps part of the temporal headroom while still allowing a
-// higher spatial ceiling than frame-rate priority. This is the multiplicative
-// midpoint between quality's 1.0 and frame-rate priority's 1.25 headroom.
-constexpr float kBalancedHeadroom = 1.12f;
 constexpr float kLegacyBitrateAlpha = 0.822f;
 constexpr float kLegacyBitrateCoeff = 10.025f;
 
 // Fraction of min_bitrate used as the minimum-start threshold.
 // Lower values allow the encoder to attempt a resolution sooner.
-constexpr float kStartRatio = 0.60f;
+constexpr double kStartRatio = 0.60;
 
 // Fraction of min_bitrate used as the upgrade ceiling.
 // When available bitrate exceeds this level the next tier becomes a candidate.
@@ -103,7 +72,7 @@ int ClampInt(int value, int min_v, int max_v) {
   return value;
 }
 
-bool BuildStrictAspectResolution(int src_w, int src_h, int64_t target_area,
+bool BuildAspectResolution(int src_w, int src_h, int64_t target_area,
                                  int min_area, int max_area, int* out_w,
                                  int* out_h) {
   if (!out_w || !out_h || src_w <= 0 || src_h <= 0 || min_area <= 0 ||
@@ -126,6 +95,14 @@ bool BuildStrictAspectResolution(int src_w, int src_h, int64_t target_area,
   const int64_t clamped_target_area =
       ClampI64(target_area, static_cast<int64_t>(min_area),
                static_cast<int64_t>(max_area));
+
+  // At 1366x768 the smallest exact even step is the entire display.
+  // Fit to the pixel budget when exact steps are coarser than a 16:9 step.
+  if (int64_t(unit_w) * k_step > 32 || int64_t(unit_h) * k_step > 32) {
+    std::tie(*out_w, *out_h) = FitVideoResolution(
+        src_w, src_h, 0, 0, {}, static_cast<int>(clamped_target_area));
+    return *out_w >= 2 && *out_h >= 2;
+  }
 
   int min_k = static_cast<int>(std::ceil(std::sqrt(
       static_cast<double>(min_area) / static_cast<double>(unit_area))));
@@ -186,14 +163,7 @@ ResolutionAdapter::ResolutionAdapter(MiniRtcVideoQuality video_quality,
 ResolutionAdapter::~ResolutionAdapter() {}
 
 int ResolutionAdapter::GetMaxPixelsForQuality() const {
-  switch (video_quality_) {
-    case MiniRtcVideoQualityHigh:
-      return kMaxVideoPixels;
-    case MiniRtcVideoQualityMedium:
-      return 1920 * 1080;  // up to 1080p
-    default:
-      return 1280 * 720;  // up to 720p
-  }
+  return ScreenQualityMaxPixels(video_quality_);
 }
 
 bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
@@ -202,75 +172,86 @@ bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
          video_degradation_preference_ == MiniRtcVideoDegradationPreference::Balanced;
 }
 
-float ResolutionAdapter::GetBitrateCoefficient() const {
+int ResolutionAdapter::MaxMediaBitrate(int width, int height) const {
+  if (video_content_type_ != MiniRtcVideoContentType::ScreenContent)
+    return std::numeric_limits<int>::max();  // Camera uses its transport allocation.
+  int pixels = GetMaxPixelsForQuality();
+  if (width > 0 && height > 0)
+    pixels = static_cast<int>(std::min<int64_t>(pixels, int64_t(width) * height));
+  return ScreenBitratesForPixels(pixels, video_frame_rate_).maximum_bps;
+}
+
+int ResolutionAdapter::ScreenMotionBudget(double recommended_kbps_60, int pixels,
+                                          int fps) const {
   if (IsHighDetailBalancedHevc()) {
-    // Budget HEVC desktop detail at balanced motion (30 fps). Charging every
-    // requested capture at the AVC rate maps a 1 Mbps text screen below 360p.
-    constexpr float kBitsPerPixelAtBalancedRate = 0.025f;
-    return std::min(video_frame_rate_, 30) * kBitsPerPixelAtBalancedRate;
+    const double motion = std::sqrt(std::max(60, fps) / 60.0);
+    return static_cast<int>(pixels * 0.025 * std::min(fps, 30) * motion);
   }
-  if (video_content_type_ != MiniRtcVideoContentType::ScreenContent) {
-    return kLegacyBitrateCoeff;
-  }
-  const float frame_rate_scale =
-      std::sqrt(static_cast<float>(video_frame_rate_) / kReferenceFrameRate);
-  float headroom = 1.0f;
-  if (video_degradation_preference_ ==
-      MiniRtcVideoDegradationPreference::MaintainFrameRate) {
-    headroom = kMaintainFrameRateHeadroom;
-  } else if (video_degradation_preference_ ==
-             MiniRtcVideoDegradationPreference::Balanced) {
-    headroom = kBalancedHeadroom;
-  }
-  return kBitrateCoeff30Fps * frame_rate_scale * headroom;
+  const double weight =
+      video_degradation_preference_ == MiniRtcVideoDegradationPreference::Balanced
+          ? 0.8 : 1.0;
+  return static_cast<int>(std::lround(recommended_kbps_60 * ScreenBitrateScale(fps) * weight));
 }
 
-float ResolutionAdapter::GetBitrateAlpha() const {
-  return video_content_type_ == MiniRtcVideoContentType::ScreenContent
-             ? kBitrateAlpha
-             : kLegacyBitrateAlpha;
-}
-
-ResolutionBitrateLimits ResolutionAdapter::ComputeBitrateLimitsForResolution(
-    int w, int h, bool is_highest) const {
-  const float pixels = static_cast<float>(w * h);
-  const float pow_pixels = std::pow(pixels, GetBitrateAlpha());
-  const float bitrate_coefficient = GetBitrateCoefficient();
-
-  const int min_bps = static_cast<int>(bitrate_coefficient * pow_pixels);
-  const int start_bps = static_cast<int>(min_bps * kStartRatio);
-  // The top tier has no upper cap so the encoder is never forced above it.
-  const int max_bps = is_highest ? std::numeric_limits<int>::max()
-                                 : static_cast<int>(min_bps * kMaxRatio);
-  return {w, h, start_bps, min_bps, max_bps};
-}
-
-std::vector<ResolutionBitrateLimits> ResolutionAdapter::GetBitrateLimits()
-    const {
-  const int max_pixels = GetMaxPixelsForQuality();
-
-  std::vector<ResolutionBitrateLimits> limits;
-  limits.reserve(std::size(kResolutionSteps));
-
-  int last_valid_idx = -1;
-  for (int i = 0; i < static_cast<int>(std::size(kResolutionSteps)); ++i) {
-    if (kResolutionSteps[i].first * kResolutionSteps[i].second <= max_pixels) {
-      last_valid_idx = i;
+int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
+                                          int previous_fps) const {
+  if (video_content_type_ != MiniRtcVideoContentType::ScreenContent ||
+      video_degradation_preference_ == MiniRtcVideoDegradationPreference::MaintainFrameRate ||
+      width <= 0 || height <= 0) {
+    return video_frame_rate_;
+  }
+  const int pixels = static_cast<int>(std::min<int64_t>(
+      GetMaxPixelsForQuality(), int64_t(width) * height));
+  const double recommended_kbps = ScreenBitratesForPixels(pixels, 60).recommended_bps / 1000.0;
+  const double fraction = IsHighDetailBalancedHevc() ? 1.0 : kStartRatio;
+  const int floor = std::min(video_frame_rate_,
+      video_degradation_preference_ == MiniRtcVideoDegradationPreference::Balanced
+          ? VideoAdaptationPolicy::kBalancedFrameRate : 5);
+  int accepted = floor;
+  for (int rung : {5, 8, 10, 12, 15, 20, 24, 30, 45, 60, 75, 90, 120, 144}) {
+    const int fps = std::min(rung, video_frame_rate_);
+    if (fps > floor) {
+      // Require the full budget to move up. Allow 10% jitter before moving down.
+      const double threshold = fraction * ScreenMotionBudget(recommended_kbps, pixels, fps);
+      if (media_bps < threshold * (fps <= previous_fps ? 0.9 : 1.0)) break;
+      accepted = fps;
     }
+    if (fps == video_frame_rate_) break;
   }
+  return accepted;
+}
 
-  for (int i = 0; i <= last_valid_idx; ++i) {
-    const auto [w, h] = kResolutionSteps[i];
-    limits.push_back(
-        ComputeBitrateLimitsForResolution(w, h, i == last_valid_idx));
+std::vector<ResolutionBitrateLimits> ResolutionAdapter::GetBitrateLimits() const {
+  return GetBitrateLimits(video_frame_rate_);
+}
+
+std::vector<ResolutionBitrateLimits> ResolutionAdapter::GetBitrateLimits(int fps) const {
+  std::vector<ResolutionBitrateLimits> limits;
+  const int max_pixels = GetMaxPixelsForQuality();
+  limits.reserve(std::size(kScreenBitrateTiers));
+  const double scale = ScreenBitrateScale(fps);
+  for (const auto& tier : kScreenBitrateTiers) {
+    const int pixels = tier.width * tier.height;
+    if (pixels > max_pixels) break;
+    int required, maximum;
+    if (video_content_type_ != MiniRtcVideoContentType::ScreenContent) {
+      required = static_cast<int>(kLegacyBitrateCoeff * std::pow(float(pixels), kLegacyBitrateAlpha));
+      maximum = static_cast<int>(required * kMaxRatio);
+    } else {
+      required = ScreenMotionBudget(tier.recommended_kbps_60, pixels, fps);
+      maximum = static_cast<int>(std::lround(tier.maximum_kbps_60 * scale));
+    }
+    limits.emplace_back(tier.width, tier.height, static_cast<int>(required * kStartRatio),
+                        required, maximum);
   }
-
+  if (video_content_type_ != MiniRtcVideoContentType::ScreenContent)
+    limits.back().max_bitrate_bps = std::numeric_limits<int>::max();
   return limits;
 }
 
 std::pair<int, int> ResolutionAdapter::MinimumResolution(int width, int height) {
-  const auto [w, h] = kResolutionSteps[0];
-  return FitVideoResolution(width, height, 0, 0, {}, w * h);
+  const auto& first = kScreenBitrateTiers[0];
+  return FitVideoResolution(width, height, 0, 0, {}, first.width * first.height);
 }
 
 int ResolutionAdapter::GetStartupResolution(int source_width, int source_height,
@@ -282,7 +263,7 @@ int ResolutionAdapter::GetStartupResolution(int source_width, int source_height,
       static_cast<int64_t>(source_width) * source_height;
   const int max_pixels = static_cast<int>(std::min<int64_t>(
       source_pixels, std::min(1280 * 720, GetMaxPixelsForQuality())));
-  if (BuildStrictAspectResolution(source_width, source_height, max_pixels,
+  if (BuildAspectResolution(source_width, source_height, max_pixels,
                                   std::min(320 * 180, max_pixels), max_pixels,
                                   target_width, target_height)) {
     return 0;
@@ -304,7 +285,12 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
     return -1;
   }
 
-  auto limits = GetBitrateLimits();
+  const bool balanced_screen = video_content_type_ == MiniRtcVideoContentType::ScreenContent &&
+      video_degradation_preference_ == MiniRtcVideoDegradationPreference::Balanced;
+  // Balanced restores pixels at its cadence floor, then spends surplus on FPS.
+  auto limits = GetBitrateLimits(balanced_screen
+      ? std::min(video_frame_rate_, VideoAdaptationPolicy::kBalancedFrameRate)
+      : video_frame_rate_);
   if (limits.empty()) {
     *target_width = -1;
     *target_height = -1;
@@ -316,23 +302,36 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
   const int min_pixels =
       std::min(limits.front().width * limits.front().height, max_pixels);
 
-  const float estimated_pixels_f =
-      video_degradation_preference_ ==
-              MiniRtcVideoDegradationPreference::MaintainResolution
-          ? static_cast<float>(max_pixels)
-          : std::pow(
-                static_cast<float>(target_bitrate) / GetBitrateCoefficient(),
-                1.0f / GetBitrateAlpha());
-  const int64_t estimated_pixels = static_cast<int64_t>(std::llround(
-      std::max(static_cast<float>(min_pixels),
-               std::min(estimated_pixels_f, static_cast<float>(max_pixels)))));
+  int64_t estimated_pixels = max_pixels;
+  if (video_degradation_preference_ != MiniRtcVideoDegradationPreference::MaintainResolution) {
+    if (video_content_type_ == MiniRtcVideoContentType::ScreenContent) {
+      // Invert the same piecewise-linear curve used to build the tier table.
+      int previous_pixels = 0, previous_bps = 0;
+      for (const auto& tier : limits) {
+        const int pixels = tier.width * tier.height;
+        const int admission = IsHighDetailBalancedHevc() ? tier.min_bitrate_bps
+                                                          : tier.min_start_bitrate_bps;
+        if (target_bitrate <= admission) {
+          estimated_pixels = previous_pixels + int64_t(pixels - previous_pixels) *
+              (target_bitrate - previous_bps) / (admission - previous_bps);
+          break;
+        }
+        previous_pixels = pixels;
+        previous_bps = admission;
+      }
+    } else {
+      estimated_pixels = std::llround(std::pow(target_bitrate / kLegacyBitrateCoeff,
+                                               1.0f / kLegacyBitrateAlpha));
+    }
+    estimated_pixels = std::clamp<int64_t>(estimated_pixels, min_pixels, max_pixels);
+  }
 
   if (estimated_pixels == min_pixels) {
     std::tie(*target_width, *target_height) =
         MinimumResolution(current_width, current_height);
     return 0;
   }
-  if (!BuildStrictAspectResolution(current_width, current_height,
+  if (!BuildAspectResolution(current_width, current_height,
                                    estimated_pixels, min_pixels, max_pixels,
                                    target_width, target_height)) {
     *target_width = -1;
@@ -443,7 +442,7 @@ std::pair<int, int> ResolutionAdapter::GetNextLowerResolution(int current_w,
   // Always use the original source resolution for aspect ratio.
   const int max_area = static_cast<int>(
       std::min<int64_t>(current_area, static_cast<int64_t>(source_area)));
-  if (!BuildStrictAspectResolution(source_w, source_h, target_area, min_area,
+  if (!BuildAspectResolution(source_w, source_h, target_area, min_area,
                                    max_area, &next_w, &next_h)) {
     return {-1, -1};
   }
@@ -478,7 +477,7 @@ std::pair<int, int> ResolutionAdapter::GetNextHigherResolution(int current_w,
   int next_w = -1;
   int next_h = -1;
   // Always use the original source resolution for aspect ratio.
-  if (!BuildStrictAspectResolution(source_w, source_h, target_area,
+  if (!BuildAspectResolution(source_w, source_h, target_area,
                                    static_cast<int>(current_area), max_area,
                                    &next_w, &next_h)) {
     return {-1, -1};

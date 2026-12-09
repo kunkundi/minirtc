@@ -51,6 +51,8 @@ class ResolutionAdapter {
  public:
   std::vector<ResolutionBitrateLimits> GetBitrateLimits() const;
   int GetMaxPixelsForQuality() const;
+  int FrameRateForBudget(int media_bps, int width, int height, int previous_fps) const;
+  int MaxMediaBitrate(int width, int height) const;
   bool IsHighDetailBalancedHevc() const;
 
   int SetTargetBitrate(int bitrate);
@@ -65,17 +67,8 @@ class ResolutionAdapter {
   }
 
  private:
-  // Compute bitrate limits for a single resolution tier.
-  // |is_highest| marks the top tier whose max_bitrate is set to INT_MAX,
-  // signalling "no upper cap" so the encoder is never forced to upgrade.
-  ResolutionBitrateLimits ComputeBitrateLimitsForResolution(
-      int w, int h, bool is_highest) const;
-
-  float GetBitrateCoefficient() const;
-
-  float GetBitrateAlpha() const;
-
- private:
+  std::vector<ResolutionBitrateLimits> GetBitrateLimits(int fps) const;
+  int ScreenMotionBudget(double recommended_kbps_60, int pixels, int fps) const;
   std::vector<uint8_t> tmp_buffer_;
   std::vector<uint8_t> scale_scratch_buffer_;
   const bool hevc_;

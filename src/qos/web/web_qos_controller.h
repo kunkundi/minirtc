@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "bitrate_limits.h"
 #include "send_side_bandwidth_estimation.h"
 
 namespace minirtc {
@@ -39,7 +40,7 @@ class WebQosController {
     int64_t feedback_age_ms = 0;
   };
 
-  explicit WebQosController(int64_t now_ms);
+  explicit WebQosController(int64_t now_ms, int max_network_bps = kDefaultMaxNetworkBitrateBps);
   void Start(int64_t now_ms);
   void OnPacketSent(size_t bytes);
   void OnKeyFrameBlocked(int64_t now_ms);
@@ -58,6 +59,7 @@ class WebQosController {
   void BackOff(double factor, int64_t now_ms);
   void ApplyReceiverLimit(int64_t now_ms);
   webrtc::SendSideBandwidthEstimation estimator_;
+  const int max_network_bps_;
   Budget budget_;
   int64_t started_ms_;
   int64_t last_feedback_ms_;

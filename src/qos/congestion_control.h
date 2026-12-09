@@ -26,7 +26,8 @@ class CongestionControl {
   explicit CongestionControl(StartingBitrates starting_bitrates = {},
                              bool disable_receiver_padding_probing = true,
                              RelayQosConfig relay_config =
-                                 RelayQosConfig::FromEnvironment());
+                                 RelayQosConfig::FromEnvironment(),
+                             int max_network_bps = kDefaultMaxNetworkBitrateBps);
   ~CongestionControl();
 
  public:

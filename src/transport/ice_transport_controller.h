@@ -267,6 +267,7 @@ class IceTransportController
     VideoEncoderRateControl video_rate_control;
     VideoSendDiagnostics video_send_diagnostics;
     EncoderInputCadence encoder_input_cadence;
+    std::optional<int> admission_frame_rate;
     int applied_input_frame_rate = 0;
     FecAdaptationController fec_controller;
     FecProtectionConfig fec_protection;
@@ -686,6 +687,7 @@ class IceTransportController
   bool audio_codec_inited_ = false;
 
  private:
+  int applied_probe_limit_bps_ = -1;  // Congestion queue.
   int video_bitrate_limit_bps_ = 0;  // Accessed only on the congestion queue.
   int64_t target_bitrate_ = 0;
   int64_t available_transport_bitrate_ = 0;

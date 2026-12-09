@@ -48,6 +48,7 @@ class Stream {
   std::mutex audio_encode_mutex_;
   std::mutex video_admission_mutex_;
   VideoFrameCadence video_frame_cadence_;
+  int network_frame_rate_ = 0;  // Encode queue, before decoder pressure.
   std::atomic<int> adapted_frame_rate_{60};
   uint64_t audio_sample_count_ = 0;
   uint32_t ssrc_ = 0;
@@ -73,7 +74,8 @@ class DataChannelTransport
                        std::shared_ptr<::rtc::PeerConnection> peer_connection,
                        std::string local_id, std::string remote_id,
                        bool offer_peer,
-                       std::function<void(bool)> on_selected_route = {});
+                       std::function<void(bool)> on_selected_route = {},
+                       int max_network_bps = kDefaultMaxNetworkBitrateBps);
   ~DataChannelTransport();
 
   void Shutdown();

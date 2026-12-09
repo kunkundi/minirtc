@@ -25,7 +25,7 @@ namespace minirtc {
 // same aggregate pacing budget. No callbacks into the transport are retained.
 class WebMediaHandler final : public ::rtc::MediaHandler {
  public:
-  WebMediaHandler();
+  explicit WebMediaHandler(int max_network_bps = kDefaultMaxNetworkBitrateBps);
   ~WebMediaHandler() override;
   void Stop();
   void RegisterStream(

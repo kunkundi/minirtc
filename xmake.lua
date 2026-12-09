@@ -439,7 +439,7 @@ target("minirtc")
 
     end
 
-    add_installfiles("src/api/minirtc.h", {prefixdir = "include"})
+    add_installfiles("src/api/minirtc.h", "src/api/screen_bitrate.h", {prefixdir = "include"})
 
     -- add_rules("utils.symbols.export_all", {export_classes = true})
 -- after_install(function (target)

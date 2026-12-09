@@ -994,7 +994,8 @@ MINIRTC_API int MiniRtcSendVideoFrameToPeer(MiniRtcPeerPtr* peer_ptr,
 /** Apply live outgoing video settings to one connected peer without
  * reconnecting. Returns 0 when applied, -1 for invalid settings, an unknown
  * peer, an unsupported transport, or encoder initialization failure. Continue
- * supplying frames (up to 144 fps). Waits for the encode queue; never call from
+ * supplying frames. Live rates are 15, 30, 60, 120 and 144 fps. Waits for
+ * the encode queue; never call from
  * an encoder or encoded-frame callback. Safe to call from the received-data
  * callback.
  */

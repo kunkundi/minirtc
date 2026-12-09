@@ -22,7 +22,7 @@ DataChannelTransport::DataChannelTransport(
     std::shared_ptr<SystemClock> clock,
     std::shared_ptr<::rtc::PeerConnection> peer_connection,
     std::string local_id, std::string remote_id, bool offer_peer,
-    std::function<void(bool)> on_selected_route)
+    std::function<void(bool)> on_selected_route, int max_network_bps)
     : clock_(clock),
       peer_connection_(peer_connection),
       local_id_(local_id),
@@ -33,7 +33,7 @@ DataChannelTransport::DataChannelTransport(
       hardware_acceleration_(false) {
   task_queue_encode_ = std::make_shared<TaskQueueLockFree>("encode");
   task_queue_decode_ = std::make_shared<TaskQueueLockFree>("decode");
-  media_handler_ = std::make_shared<WebMediaHandler>();
+  media_handler_ = std::make_shared<WebMediaHandler>(max_network_bps);
 }
 
 DataChannelTransport::~DataChannelTransport() {
@@ -68,6 +68,8 @@ void DataChannelTransport::SetVideoConfig(
   media_config_.video_content_type = video_content_type;
   media_config_.desktop_realtime_rate_control = desktop_realtime_rate_control;
   media_config_.video_degradation_preference = video_degradation_preference;
+  media_config_.max_bitrate = video_content_type == MiniRtcVideoContentType::ScreenContent
+      ? kMaxScreenEncoderBitrateBps : kDefaultMaxEncoderBitrateBps;
   media_config_.init_bitrate = media_config_.average_bitrate =
       media_handler_->Budget().video_bps;
   media_config_.min_bitrate = 16000;
@@ -87,7 +89,7 @@ int DataChannelTransport::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {
   if (quality < MiniRtcVideoQualityLow || quality > MiniRtcVideoQualityHigh ||
-      !minirtc::IsVideoFrameRate(frame_rate) ||
+      !minirtc::IsLiveVideoFrameRate(frame_rate) ||
       preference > MiniRtcVideoDegradationPreference::Balanced)
     return -1;
   std::future<int> result;
@@ -103,6 +105,7 @@ int DataChannelTransport::UpdateVideoSettings(
               self->media_config_.video_degradation_preference != preference;
           if (self->video_quality_ == quality && !reconfigure_codec) return 0;
           auto config = self->media_config_;
+          ResolutionAdapter adapter(quality, frame_rate, config.video_content_type, preference);
           config.max_frame_rate = frame_rate;
           config.video_degradation_preference = preference;
           // Prepare replacements atomically. A quality-only change affects the
@@ -123,6 +126,9 @@ int DataChannelTransport::UpdateVideoSettings(
               encoder_config.init_bitrate = encoder_config.average_bitrate =
                   self->media_handler_->Budget(stream->ssrc_).video_bps;
               stream->video_limits_.ApplyTo(encoder_config);
+              encoder_config.init_bitrate = encoder_config.average_bitrate = std::min(
+                  encoder_config.init_bitrate,
+                  adapter.MaxMediaBitrate(encoder_config.init_width, encoder_config.init_height));
               codec = VideoEncoderFactory::CreateInitializedVideoEncoder(
                   self->clock_, encoder_config, self->hardware_acceleration_,
                   stream->video_codec_type_);
@@ -140,6 +146,7 @@ int DataChannelTransport::UpdateVideoSettings(
           for (auto& [stream, codec] : encoders) {
             stream->codec_.swap(codec);
             stream->applied_bitrate_ = stream->requested_frame_rate_ = 0;
+            stream->network_frame_rate_ = 0;
             stream->adapted_frame_rate_ = frame_rate;
             stream->adapted_width_ = stream->adapted_height_ = 0;
             std::lock_guard admission_lock(stream->video_admission_mutex_);
@@ -291,10 +298,6 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
 
     auto budget = self->media_handler_->Budget(stream->ssrc_);
     budget.video_bps = std::min(budget.video_bps, stream->video_limits_.max_bitrate);
-    if (stream->applied_bitrate_ != budget.video_bps &&
-        codec->SetTargetBitrate(budget.video_bps) == 0) {
-      stream->applied_bitrate_ = budget.video_bps;
-    }
     const auto now_ms = self->clock_->CurrentTimeMs();
     const bool keep_resolution =
         self->media_config_.video_degradation_preference ==
@@ -302,11 +305,19 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     const int fps_limit = stream->video_limits_.FrameRate(
         std::min(self->media_config_.max_frame_rate, budget.max_fps),
         raw_frame.Width(), raw_frame.Height(), keep_resolution);
-    // Match native quality priority: reduce temporal load under decoder/pacer
-    // pressure instead of mapping a conservative bitrate to tiny desktop pixels.
+    const auto preference = self->media_config_.video_degradation_preference;
+    self->resolution_adapter_->SetPreferences(self->video_quality_, fps_limit, preference);
+    // Price the largest frame this stream can display at its cadence floor.
+    const auto budget_size = stream->video_limits_.Resolution(
+        raw_frame.Width(), raw_frame.Height(), 1, codec->GetEncoderResolutionLimits(),
+        self->resolution_adapter_->GetMaxPixelsForQuality());
+    const int network_fps = self->resolution_adapter_->FrameRateForBudget(
+        budget.video_bps, budget_size.first, budget_size.second,
+        stream->network_frame_rate_);
+    stream->network_frame_rate_ = network_fps;
     const int effective_fps = keep_resolution
-        ? std::max(1, static_cast<int>(fps_limit * budget.decode_scale))
-        : fps_limit;
+        ? std::min(network_fps, std::max(1, static_cast<int>(fps_limit * budget.decode_scale)))
+        : network_fps;
     stream->adapted_frame_rate_ = effective_fps;
     if (stream->requested_frame_rate_ != effective_fps) {
       // Optional encoder hint: unsupported/failed settings must not be retried
@@ -318,8 +329,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     // Keep the negotiated preference intact. MaintainResolution already maps
     // to the source dimensions, bounded by the selected quality tier.
     self->resolution_adapter_->SetPreferences(
-        self->video_quality_, effective_fps,
-        self->media_config_.video_degradation_preference);
+        self->video_quality_, effective_fps, preference);
     const auto [source_width, source_height] = stream->video_limits_.Resolution(
         raw_frame.Width(), raw_frame.Height(), effective_fps,
         codec->GetEncoderResolutionLimits(),
@@ -409,6 +419,12 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     if (encode_width <= 0 || encode_height <= 0) {
       if (should_force_i_frame) self->RequestVideoKeyFrame(stream_id);
       return -1;
+    }
+    budget.video_bps = std::min(budget.video_bps,
+        self->resolution_adapter_->MaxMediaBitrate(encode_width, encode_height));
+    if (stream->applied_bitrate_ != budget.video_bps &&
+        codec->SetTargetBitrate(budget.video_bps) == 0) {
+      stream->applied_bitrate_ = budget.video_bps;
     }
     bool scale = encode_width != static_cast<int>(raw_frame.Width()) ||
                  encode_height != static_cast<int>(raw_frame.Height());

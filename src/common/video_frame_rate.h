@@ -15,6 +15,11 @@ inline constexpr bool IsVideoFrameRate(int fps) {
   return fps == 30 || fps == 60 || fps == 120 || fps == kMaxVideoFrameRate;
 }
 
+// A negotiated DeskHub preview can run the encoder itself at 15 FPS.
+inline constexpr bool IsLiveVideoFrameRate(int fps) {
+  return fps == 15 || IsVideoFrameRate(fps);
+}
+
 inline constexpr int NormalizeVideoFrameRate(int fps) {
   return IsVideoFrameRate(fps) ? fps : 60;
 }

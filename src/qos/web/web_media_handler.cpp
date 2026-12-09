@@ -101,7 +101,7 @@ int64_t WebMediaHandler::NowMs() {
       .count();
 }
 
-WebMediaHandler::WebMediaHandler() : qos_(NowMs()) {
+WebMediaHandler::WebMediaHandler(int max_network_bps) : qos_(NowMs(), max_network_bps) {
   budget_ = qos_.Update(NowMs(), 0);
   worker_ = std::thread([this] { Run(); });
 }

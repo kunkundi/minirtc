@@ -49,7 +49,7 @@ BandwidthLimitedCause GetBandwidthLimitedCause(LossBasedState loss_based_state,
 
 CongestionControl::CongestionControl(StartingBitrates starting_bitrates,
                                      bool disable_receiver_padding_probing,
-                                     RelayQosConfig relay_config)
+                                     RelayQosConfig relay_config, int max_network_bps)
     : relay_config_(relay_config),
       probe_controller_(new ProbeController(disable_receiver_padding_probing,
                                             relay_config)),
@@ -64,7 +64,7 @@ CongestionControl::CongestionControl(StartingBitrates starting_bitrates,
   TargetRateConstraints constraints;
   constraints.min_data_rate = DataRate::BitsPerSec(300000);
   constraints.max_data_rate =
-      DataRate::BitsPerSec(kDefaultMaxNetworkBitrateBps);
+      DataRate::BitsPerSec(max_network_bps);
   constraints.starting_rate =
       DataRate::BitsPerSec(starting_bitrates_.direct_bps);
   initial_constraints_ = constraints;
