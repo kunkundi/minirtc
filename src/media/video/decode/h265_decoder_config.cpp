@@ -7,27 +7,13 @@
 namespace minirtc {
 namespace {
 
-bool SkipProfileTierLevel(h26x::BitReader& bits, unsigned sub_layers) {
-  // H.265 7.3.3. Each profile occupies 88 bits including constraint flags.
-  if (!bits.SkipBits(88 + 8)) return false;
-  uint32_t flags[6]{};
-  for (unsigned i = 0; i < sub_layers; ++i)
-    if (!bits.ReadBits(2, &flags[i])) return false;
-  if (sub_layers && !bits.SkipBits((8 - sub_layers) * 2)) return false;
-  for (unsigned i = 0; i < sub_layers; ++i) {
-    if ((flags[i] & 2) && !bits.SkipBits(88)) return false;
-    if ((flags[i] & 1) && !bits.SkipBits(8)) return false;
-  }
-  return true;
-}
-
 bool ReadResolution(const uint8_t* data, size_t size, int& width, int& height) {
   const auto rbsp = h26x::ParseRbsp(data, size);
   h26x::BitReader bits(rbsp.data(), rbsp.size());
   uint32_t sub_layers, sps_id, chroma, w, h;
   bool cropped;
-  if (!bits.SkipBits(4) || !bits.ReadBits(3, &sub_layers) || sub_layers > 6 ||
-      !bits.SkipBits(1) || !SkipProfileTierLevel(bits, sub_layers) ||
+  if (!bits.SkipBits(4) || !bits.ReadBits(3, &sub_layers) ||
+      !bits.SkipBits(1) || !h26x::SkipHevcProfileTierLevel(bits, sub_layers) ||
       !bits.ReadUnsignedGolomb(&sps_id) || sps_id > 15 ||
       !bits.ReadUnsignedGolomb(&chroma) || chroma != 1 ||
       !bits.ReadUnsignedGolomb(&w) || !bits.ReadUnsignedGolomb(&h) ||

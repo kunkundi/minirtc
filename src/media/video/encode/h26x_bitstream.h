@@ -134,6 +134,20 @@ class BitReader {
   bool ok_ = true;
 };
 
+inline bool SkipHevcProfileTierLevel(BitReader& bits, unsigned sub_layers) {
+  // H.265 7.3.3. Each profile occupies 88 bits including constraint flags.
+  if (sub_layers > 6 || !bits.SkipBits(88 + 8)) return false;
+  uint32_t flags[6]{};
+  for (unsigned i = 0; i < sub_layers; ++i)
+    if (!bits.ReadBits(2, &flags[i])) return false;
+  if (sub_layers && !bits.SkipBits((8 - sub_layers) * 2)) return false;
+  for (unsigned i = 0; i < sub_layers; ++i) {
+    if ((flags[i] & 2) && !bits.SkipBits(88)) return false;
+    if ((flags[i] & 1) && !bits.SkipBits(8)) return false;
+  }
+  return true;
+}
+
 inline bool FindStartCode(const uint8_t* data, size_t size, size_t from,
                    size_t* offset, size_t* length) {
   if (!data || !offset || !length || from >= size) {
