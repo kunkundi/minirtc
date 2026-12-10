@@ -103,7 +103,6 @@ class RtpVideoReceiver : public ThreadBase {
  private:
   void InsertMediaPacket(RtpPacket& packet, bool fec_recovered = false);
   void ProcessH265RtpPacket(RtpPacket& packet);
-  void ProcessAv1RtpPacket(RtpPacketAv1& rtp_packet_av1);
   bool CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1);
 
  private:
@@ -114,8 +113,9 @@ class RtpVideoReceiver : public ThreadBase {
                         uint32_t packet_count, uint32_t timestamp);
   bool RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
                                  RtpPacket* media_packet);
-  void TrackPendingFramePacket(uint32_t timestamp, uint16_t sequence_number,
-                               bool is_keyframe);
+  template <typename Packet>
+  bool StoreFrameFragment(std::map<uint16_t, Packet>& fragments,
+                          const Packet& packet, bool is_keyframe);
   bool GetFrameSequenceRange(uint32_t timestamp, const char* codec_name,
                              uint16_t* start_sequence_number,
                              uint16_t* end_sequence_number,
@@ -131,6 +131,7 @@ class RtpVideoReceiver : public ThreadBase {
                                                      uint32_t timestamp);
   void DropFrameAssembly(uint32_t timestamp);
   bool IsFrameTimestampObsolete(uint32_t timestamp);
+  bool IsFrameTimestampObsoleteLocked(uint32_t timestamp) const;
   void MarkFrameDiscardedLocked(uint32_t timestamp);
   struct FrameRecoveryTiming {
     int64_t soft_deadline_ms;

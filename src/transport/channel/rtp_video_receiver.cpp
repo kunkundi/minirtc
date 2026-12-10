@@ -173,14 +173,26 @@ bool RtpVideoReceiver::RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
   return media_packet->Build(media_buffer.data(), media_buffer.size());
 }
 
-void RtpVideoReceiver::TrackPendingFramePacket(uint32_t timestamp,
-                                               uint16_t sequence_number,
-                                               bool is_keyframe) {
+template <typename Packet>
+bool RtpVideoReceiver::StoreFrameFragment(std::map<uint16_t, Packet>& fragments,
+                                          const Packet& packet, bool is_keyframe) {
+  const uint32_t timestamp = packet.Timestamp();
+  const uint16_t sequence_number = packet.SequenceNumber();
   std::lock_guard<std::mutex> lock(pending_frames_mtx_);
+  // The recovery thread may have retired this frame during packet processing.
+  if (IsFrameTimestampObsoleteLocked(timestamp)) return false;
   PendingFrame& pending_frame = pending_frames_[timestamp];
+  if (pending_frame.is_complete) return false;
+  auto [it, inserted] = fragments.try_emplace(sequence_number, packet);
+  if (!inserted) {
+    if (it->second.Timestamp() == timestamp) return false;
+    it->second = packet;  // Sequence number reused by a different frame.
+  }
+  // A previously missing fragment advances assembly even after the tail arrived.
+  pending_frame.last_progress_time = clock_->CurrentTime().ms();
   if (!pending_frame.last_sequence_number) {
     RequestProcess();  // Arm recovery even if no further fragment arrives.
-    pending_frame.arrival_time = clock_->CurrentTime().ms();
+    pending_frame.arrival_time = pending_frame.last_progress_time;
     pending_frame.request_generation =
         keyframe_request_generation_.load(std::memory_order_relaxed);
   }
@@ -189,9 +201,8 @@ void RtpVideoReceiver::TrackPendingFramePacket(uint32_t timestamp,
       webrtc::AheadOf(sequence_number,
                       *pending_frame.last_sequence_number)) {
     pending_frame.last_sequence_number = sequence_number;
-    // Duplicates and late repairs do not extend the receive deadline.
-    pending_frame.last_progress_time = clock_->CurrentTime().ms();
   }
+  return true;
 }
 
 bool RtpVideoReceiver::GetFrameSequenceRange(
@@ -501,7 +512,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
 #endif
     {
       std::lock_guard<std::mutex> lock(frame_assembly_mtx_);
-      ProcessAv1RtpPacket(rtp_packet_av1);
+      CheckIsAv1FrameCompleted(rtp_packet_av1);
     }
   } else if (payload_type == rtp::PAYLOAD_TYPE::H264) {
     RtpPacketH264 rtp_packet_h264;
@@ -537,8 +548,8 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet) {
   const uint32_t ts = packet.Timestamp();
   const uint16_t seq = packet.SequenceNumber();
   const uint8_t nal_type = fu ? payload[2] & 63 : type;
-  TrackPendingFramePacket(ts, seq, nal_type >= 16 && nal_type <= 21);
-  incomplete_h265_packets_[seq] = packet;
+  if (!StoreFrameFragment(incomplete_h265_packets_, packet,
+                          nal_type >= 16 && nal_type <= 21)) return;
   if (type == 35) fua_start_sequence_numbers_[ts] = seq;
   if (packet.Marker()) fua_end_sequence_numbers_[ts] = seq;
 
@@ -607,20 +618,10 @@ void RtpVideoReceiver::ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264) {
                          std::move(received_frame), is_keyframe,
                          rtp_packet_h264.SequenceNumber(), false);
     } else if (rtp::NAL_UNIT_TYPE::FU_A == nalu_type) {
-      incomplete_h264_frame_list_[rtp_packet_h264.SequenceNumber()] =
-          rtp_packet_h264;
       CheckIsH264FrameCompleted(rtp_packet_h264,
                                 rtp_packet_h264.FuAStart(),
                                 rtp_packet_h264.FuAEnd());
     }
-  }
-}
-
-void RtpVideoReceiver::ProcessAv1RtpPacket(RtpPacketAv1& rtp_packet_av1) {
-  {
-    incomplete_av1_frame_list_[rtp_packet_av1.SequenceNumber()] =
-        rtp_packet_av1;
-    CheckIsAv1FrameCompleted(rtp_packet_av1);
   }
 }
 
@@ -631,10 +632,10 @@ bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
   uint16_t start_seq, end_seq;
   uint32_t packet_count;
 
-  TrackPendingFramePacket(
-      timestamp, seq,
-      is_start && IsH264KeyFrame(rtp_packet_h264.Payload(),
-                                 rtp_packet_h264.PayloadSize()));
+  const bool keyframe_start = is_start && IsH264KeyFrame(
+      rtp_packet_h264.Payload(), rtp_packet_h264.PayloadSize());
+  if (!StoreFrameFragment(incomplete_h264_frame_list_, rtp_packet_h264,
+                          keyframe_start)) return false;
 
   if (is_start) {
     fua_start_sequence_numbers_[timestamp] = seq;
@@ -714,7 +715,8 @@ bool RtpVideoReceiver::CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1) {
   uint16_t start_seq, end_seq;
   uint32_t packet_count;
 
-  TrackPendingFramePacket(timestamp, seq, rtp_packet_av1.IsKeyFrame());
+  if (!StoreFrameFragment(incomplete_av1_frame_list_, rtp_packet_av1,
+                          rtp_packet_av1.IsKeyFrame())) return false;
 
   if (rtp_packet_av1.Av1FrameStart()) {
     fua_start_sequence_numbers_[timestamp] = seq;
@@ -1155,6 +1157,10 @@ void RtpVideoReceiver::DropFrameAssembly(uint32_t timestamp) {
 
 bool RtpVideoReceiver::IsFrameTimestampObsolete(uint32_t timestamp) {
   std::lock_guard<std::mutex> lock(pending_frames_mtx_);
+  return IsFrameTimestampObsoleteLocked(timestamp);
+}
+
+bool RtpVideoReceiver::IsFrameTimestampObsoleteLocked(uint32_t timestamp) const {
   const bool already_completed =
       last_complete_frame_ts_.has_value() &&
       !webrtc::AheadOf(timestamp, *last_complete_frame_ts_);
