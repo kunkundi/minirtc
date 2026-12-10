@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "ice_server_resolver.h"
+#include "turn_latency_probe.h"
 #include "ice_utils.h"
 #include "log.h"
 #include "nice/interfaces.h"
@@ -443,8 +444,12 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
     }
     if (turn_mode_ != MiniRtcTurnDisabled) {
       bool relay_registered = false;
-      for (const auto& server :
-           ResolveTurnServerEndpoints(ice_config_, turn_mode_)) {
+      const auto ranked = RankTurnServerEndpoints(
+          ResolveTurnServerEndpoints(ice_config_, turn_mode_));
+      // libnice derives a relay's preference from its registration position,
+      // and later relays rank higher, so register the fastest one last.
+      for (auto it = ranked.rbegin(); it != ranked.rend(); ++it) {
+        const auto& server = *it;
         const auto type =
             server.tls ? NICE_RELAY_TYPE_TURN_TLS : server.tcp ? NICE_RELAY_TYPE_TURN_TCP : NICE_RELAY_TYPE_TURN_UDP;
         relay_registered |=
