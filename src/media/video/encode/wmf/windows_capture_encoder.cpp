@@ -179,6 +179,8 @@ class WindowsCaptureEncoder final : public MediaCodec {
       // WGC/GDI or a CPU-only output should return to normal backend selection.
       if (using_capture_adapter_ &&
           Clock::now() - last_texture_ >= std::chrono::seconds(1)) {
+        LOG_INFO("No D3D11 NV12 capture texture for one second; restoring the default {} encoder",
+                 VideoCodecMime(codec_));
         observed_device_.Reset();
         RestoreDefault(w, h);
       }

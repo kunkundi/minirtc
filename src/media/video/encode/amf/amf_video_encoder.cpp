@@ -31,14 +31,25 @@ using Clock = std::chrono::steady_clock;
 amf::AMFFactory* AmfFactory() {
   static auto* const factory = []() -> amf::AMFFactory* {
     const auto library = LoadLibraryExW(AMF_DLL_NAME, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!library) return nullptr;
+    if (!library) {
+      const DWORD error = GetLastError();
+      LOG_INFO("AMD AMF runtime unavailable (Windows error {})", error);
+      return nullptr;
+    }
     const auto init = reinterpret_cast<AMFInit_Fn>(
         GetProcAddress(library, AMF_INIT_FUNCTION_NAME));
+    if (!init) {
+      LOG_WARN("AMD AMF runtime does not export AMFInit");
+      FreeLibrary(library);
+      return nullptr;
+    }
     amf::AMFFactory* factory = nullptr;
-    if (init && init(AMF_FULL_VERSION, &factory) == AMF_OK && factory) {
+    const AMF_RESULT status = init(AMF_FULL_VERSION, &factory);
+    if (status == AMF_OK && factory) {
       // Keep the driver module loaded for the lifetime of its interfaces.
       return factory;
     }
+    LOG_WARN("AMD AMF runtime initialization failed (AMF status {})", static_cast<int>(status));
     FreeLibrary(library);
     return nullptr;
   }();
@@ -133,7 +144,11 @@ class AmfVideoEncoder final : public MediaCodec {
     std::lock_guard lock(mutex_);
     consecutive_failures_ = 0;
     config_ = config;
-    if (!BindDevice(device_.Get())) return -1;
+    if (!BindDevice(device_.Get())) {
+      LOG_WARN("{} could not bind the {} D3D11 device", properties_.name,
+               capture_device_ ? "capture" : "CPU upload");
+      return -1;
+    }
     return Configure(config.init_width, config.init_height, true) ? 0 : -1;
   }
 

@@ -27,7 +27,7 @@
 #include "d3d11_capture_feedback.h"
 #include "encoder_input_timing.h"
 #include "h264_bitstream_parser.h"
-#include "openh264/openh264_encoder.h"
+#include "video_encoder_factory.h"
 #include "video_frame_cadence.h"
 #include "wmf_encoder_burst_control.h"
 #include "wmf/wmf_utils.h"
@@ -191,11 +191,11 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     sample_clock_.Reset();
   }
 
-  bool CanRetryH264(int width, int height) {
-    if (h264_retry_after_ == std::chrono::steady_clock::time_point{}) return true;
+  bool CanRetryEncoder(int width, int height) {
+    if (retry_after_ == std::chrono::steady_clock::time_point{}) return true;
     if (width == config_.init_width && height == config_.init_height &&
-        std::chrono::steady_clock::now() < h264_retry_after_) return false;
-    h264_retry_after_ = {};
+        std::chrono::steady_clock::now() < retry_after_) return false;
+    retry_after_ = {};
     reconfigure_ = true;
     return true;
   }
@@ -204,7 +204,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
 
   bool TryCpuAmf(int width, int height) {
 #ifdef MINIRTC_USE_AMF
-    if (codec_ == VideoCodecType::H264 && !capture_device_) {
+    if (!capture_device_ && (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::AV1)) {
       config_.init_width = width;
       config_.init_height = height;
       fallback_ = CreateAmfVideoEncoder(clock_, codec_, nullptr, config_);
@@ -213,7 +213,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         const auto caps = fallback_->GetEncoderResolutionLimits();
         cpu_amf_limits_.store({std::min(caps.max_width, kWmfResolutionLimits.max_width),
                                std::min(caps.max_height, kWmfResolutionLimits.max_height)});
-        LOG_INFO("Using AMD AMF for CPU H.264 input after Media Foundation failed");
+        LOG_INFO("Using {} for CPU input after Media Foundation failed", fallback_->GetEncoderName());
         return true;
       }
     }
@@ -221,21 +221,25 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     return false;
   }
 
-  bool StartOpenH264(int width, int height) {
+  bool StartSoftwareFallback(int width, int height) {
     cpu_amf_limits_.store({0, 0});
     fallback_.reset();
     config_.init_width = width;
     config_.init_height = height;
-    auto software = std::make_unique<OpenH264Encoder>(clock_);
-    if (software->Init(config_) != 0) {
-      h264_retry_after_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-      LOG_WARN("OpenH264 initialization failed at {}x{}", width, height);
+    config_.average_bitrate = config_.init_bitrate;
+    auto software = VideoEncoderFactory::CreateVideoEncoder(clock_, false, codec_);
+    if (!software || software->Init(config_) != 0) {
+      retry_after_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      LOG_WARN("Software {} initialization failed at {}x{}", CodecName(), width, height);
       return false;
     }
-    software->SetTargetFrameRate(input_frame_rate_);
+    if (codec_ == VideoCodecType::H264) software->SetTargetFrameRate(input_frame_rate_);
+    using_svt_ = codec_ == VideoCodecType::AV1;
     fallback_ = std::move(software);
-    LOG_INFO("Using OpenH264 for CPU H.264 input");
-    return true;
+    LOG_INFO("Using {} for CPU input", fallback_->GetEncoderName());
+    // Keep the new backend if this frame needs scaling. The next frame will
+    // use its published resolution limits.
+    return fallback_->PrepareEncodeResolution(width, height) == std::make_pair(width, height);
   }
 
   void ConfigureBufferControl(const char* phase, bool verify_current) {
@@ -1440,7 +1444,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   std::unique_ptr<MediaCodec> fallback_;
   // Publish the active AMF limits to resolution selection outside the codec worker.
   std::atomic<VideoResolutionLimits> cpu_amf_limits_{{0, 0}};
-  std::chrono::steady_clock::time_point h264_retry_after_{};
+  std::chrono::steady_clock::time_point retry_after_{};
   std::atomic<bool> using_svt_{false};
 };
 
@@ -1458,7 +1462,7 @@ bool WmfVideoEncoder::IsSupported(VideoCodecType codec) {
     // A registered encoder may reject NV12 / Main or fail to start. Probe
     // with the same initial configuration used by native sessions.
     WmfVideoEncoder probe(std::make_shared<SystemClock>(), codec);
-    return probe.Init(MediaCodecConfig{}) == 0;
+    return probe.Init(MediaCodecConfig{}, false) == 0;
   }
   if (codec != VideoCodecType::H264) return false;
   wmf::CodecThread worker;
@@ -1474,6 +1478,10 @@ bool WmfVideoEncoder::IsSupported(VideoCodecType codec) {
 }
 
 int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
+  return Init(config, true);
+}
+
+int WmfVideoEncoder::Init(const MediaCodecConfig& config, bool allow_cpu_amf) {
   auto bounded = config;
   const auto limits = impl_->using_svt_ ? SvtAv1Encoder::ResolutionLimits() : kWmfResolutionLimits;
   const auto [width, height] = FitVideoResolution(
@@ -1486,7 +1494,7 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
     impl_->Reset();
     impl_->fallback_.reset();
     impl_->cpu_amf_limits_.store({0, 0});
-    impl_->h264_retry_after_ = {};
+    impl_->retry_after_ = {};
     impl_->using_svt_ = false;
     impl_->initialized_ = false;
     impl_->failed_amd_pairs_.clear();
@@ -1500,7 +1508,7 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
         ClampEncoderTargetBitrate(config.init_bitrate, config.max_bitrate);
   });
   impl_->initialized_ = PrepareEncodeResolution(width, height).first > 0;
-  if (!impl_->initialized_ && impl_->codec_ == VideoCodecType::H264 && !impl_->capture_device_) {
+  if (!impl_->initialized_ && allow_cpu_amf) {
     impl_->initialized_ = impl_->worker_.Call([&] {
       return impl_->TryCpuAmf(bounded.init_width, bounded.init_height);
     });
@@ -1525,7 +1533,7 @@ std::pair<int, int> WmfVideoEncoder::PrepareEncodeResolution(int width, int heig
     return FitVideoResolution(width, height, 0, 0, limits);
   auto size = resolution_selector_.Select(width, height, limits, [&](int w, int h) {
     return impl_->worker_.Call([&] {
-      if (!impl_->CanRetryH264(w, h)) return EncoderSizeSupport::Unavailable;
+      if (!impl_->CanRetryEncoder(w, h)) return EncoderSizeSupport::Unavailable;
       if (impl_->fallback_ || (impl_->encoder_ && impl_->config_.init_width == w &&
                                impl_->config_.init_height == h && !impl_->reconfigure_))
         return EncoderSizeSupport::Supported;
@@ -1554,7 +1562,7 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_ || HasPersistentHevcTimeout()) return -1;
     if (!impl_->fallback_) {
-      if (!impl_->CanRetryH264(raw.Width(), raw.Height())) return -1;
+      if (!impl_->CanRetryEncoder(raw.Width(), raw.Height())) return -1;
       const HRESULT hr = impl_->EncodeWithRecovery(raw, frames);
       if (SUCCEEDED(hr)) return 0;
       if (impl_->capture_device_) {
@@ -1575,18 +1583,10 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
       }
       impl_->Reset();
       LOG_WARN("Media Foundation hardware encoding failed (0x{:08x})", static_cast<uint32_t>(hr));
-      if (impl_->codec_ == VideoCodecType::AV1) {
-        impl_->fallback_ = std::make_unique<SvtAv1Encoder>(impl_->clock_);
-        impl_->config_.average_bitrate = impl_->config_.init_bitrate;
-        if (impl_->fallback_->Init(impl_->config_) != 0) {
-          impl_->fallback_.reset();
-          return -1;
-        }
-        impl_->using_svt_ = true;
-        if (impl_->fallback_->PrepareEncodeResolution(raw.Width(), raw.Height()) !=
-            std::make_pair(int(raw.Width()), int(raw.Height()))) return -1;
-      } else if (!impl_->TryCpuAmf(raw.Width(), raw.Height()) &&
-                 !impl_->StartOpenH264(raw.Width(), raw.Height())) {
+      if (impl_->TryCpuAmf(raw.Width(), raw.Height())) {
+        const auto limits = GetEncoderResolutionLimits();
+        if (int(raw.Width()) > limits.max_width || int(raw.Height()) > limits.max_height) return -1;
+      } else if (!impl_->StartSoftwareFallback(raw.Width(), raw.Height())) {
         return -1;
       }
     }
@@ -1596,9 +1596,9 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
     };
     const int result = impl_->fallback_->Encode(raw, collect);
     if (result == 0 || !impl_->UsingCpuAmf()) return result;
-    LOG_WARN("AMD AMF encoding failed; retrying the current frame with OpenH264");
+    LOG_WARN("AMD AMF encoding failed; retrying the current frame with software {}", impl_->CodecName());
     frames.clear();
-    if (!impl_->StartOpenH264(raw.Width(), raw.Height())) return -1;
+    if (!impl_->StartSoftwareFallback(raw.Width(), raw.Height())) return -1;
     return impl_->fallback_->Encode(raw, collect);
   });
   for (const auto& frame : frames)

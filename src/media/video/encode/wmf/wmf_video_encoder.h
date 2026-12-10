@@ -13,7 +13,7 @@ struct ID3D11Device;
 
 namespace minirtc {
 
-// Prefers hardware MFTs. CPU H.264 can fall back to AMF, then OpenH264.
+// Prefers hardware MFTs. CPU H.264 and AV1 try AMF before software encoding.
 // Accepts packed NV12 or capture-device DXGI
 // surfaces when bound to an adapter. Outputs Annex B H.264/HEVC or low-overhead AV1 OBUs.
 class WmfVideoEncoder final : public MediaCodec {
@@ -39,6 +39,7 @@ class WmfVideoEncoder final : public MediaCodec {
   bool HasPersistentHevcTimeout() const override;
 
  private:
+  int Init(const MediaCodecConfig& config, bool allow_cpu_amf);
   class Impl;
   std::unique_ptr<Impl> impl_;
   EncoderResolutionSelector resolution_selector_;

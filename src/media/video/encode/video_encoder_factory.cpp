@@ -169,6 +169,8 @@ std::pair<std::shared_ptr<MediaCodec>, bool> VideoEncoderFactory::CreateWindowsC
   if (try_amf && D3D11AdapterVendorId(device) == kAmdAdapterVendorId) {
     if (auto encoder = CreateAmfVideoEncoder(clock, codec_type, device, config))
       return {std::move(encoder), true};
+    LOG_WARN("AMD capture-adapter AMF initialization failed for {} at {}x{}; trying Media Foundation",
+             VideoCodecMime(codec_type), config.init_width, config.init_height);
   }
 #else
   (void)try_amf;
@@ -195,15 +197,15 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsFallbackEncoder(
           std::make_unique<WmfVideoEncoder>(clock, codec_type), config)) {
     return encoder;
   }
-  auto software = TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
-  if (software) return software;
 #if defined(MINIRTC_USE_AMF)
   // HEVC has no software encoder. Allow the negotiated stream to start
   // before we receive the first texture from the capture adapter.
   if (codec_type == VideoCodecType::H265)
     return CreateAmfVideoEncoder(clock, codec_type, nullptr, config);
 #endif
-  return nullptr;
+  // For CPU H.264 and AV1, WmfVideoEncoder tries AMF both during Init and
+  // after a running MFT fails, keeping a software fallback for AMF failures.
+  return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
 }
 #endif
 
