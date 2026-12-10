@@ -259,6 +259,9 @@ class IceTransportController
     VideoResolutionLimits encoder_limits;  // published by the encode queue
     int source_width = 0;   // capture fitted to viewport and encoder limits
     int source_height = 0;  // aspect-ratio anchor for further adaptation
+    int64_t last_encoded_capture_us = 0;  // Guarded by stream_senders_mutex_.
+    int last_encoded_width = 0;  // Guarded by stream_senders_mutex_.
+    int last_encoded_height = 0;  // Guarded by stream_senders_mutex_.
     std::optional<int64_t> last_active_time;
     std::optional<int64_t> last_capture_time;
     std::optional<int> desired_target_bitrate;
