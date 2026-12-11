@@ -116,7 +116,7 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   config.min_qp_allowed = 10;
   config.intra_period_length = key_frame_interval_;
   config.screen_content_mode =
-      video_content_type_ == MiniRtcVideoContentType::ScreenContent ? 1 : 0;
+      video_content_type_ == MiniRtcVideoContentTypeScreenContent ? 1 : 0;
   // config.intra_refresh_type = SVT_AV1_KF_REFRESH;
   if (level_.number) {
     config.level = level_.number;
@@ -127,9 +127,9 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   // A negotiated AV1 level can lower the frame rate at this resolution.
   const bool prefer_speed =
       video_degradation_preference_ ==
-          MiniRtcVideoDegradationPreference::MaintainFrameRate ||
+          MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
       (video_degradation_preference_ ==
-           MiniRtcVideoDegradationPreference::Balanced &&
+           MiniRtcVideoDegradationPreferenceBalanced &&
        config.frame_rate_numerator > 60);
   config.enc_mode = prefer_speed ? ENC_M10 : ENC_M8;
   // config.qp = 63;

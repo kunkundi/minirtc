@@ -70,9 +70,9 @@ webrtc::TimeDelta PacerBurstInterval(bool relay_path, bool host_direct_lan) {
 }
 
 bool UsesKeyframeSizeBudget(const MediaCodecConfig& config) {
-  return config.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+  return config.video_content_type == MiniRtcVideoContentTypeScreenContent &&
          config.video_degradation_preference !=
-             MiniRtcVideoDegradationPreference::MaintainResolution;
+             MiniRtcVideoDegradationPreferenceMaintainResolution;
 }
 
 }  // namespace
@@ -103,7 +103,7 @@ IceTransportController::IceTransportController(
   media_config_.desktop_realtime_rate_control = desktop_realtime_rate_control;
   media_config_.max_frame_rate = NormalizeVideoFrameRate(video_frame_rate);
   media_config_.video_content_type = video_content_type;
-  if (video_content_type == MiniRtcVideoContentType::ScreenContent)
+  if (video_content_type == MiniRtcVideoContentTypeScreenContent)
     media_config_.max_bitrate = kMaxScreenEncoderBitrateBps;
   media_config_.video_degradation_preference =
       video_degradation_preference;
@@ -196,7 +196,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
 
   controller_ = std::make_unique<CongestionControl>(
       starting_bitrates_, disable_receiver_padding_probing_, RelayQosConfig::FromEnvironment(),
-      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent
+      media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent
           ? kMaxScreenNetworkBitrateBps : kDefaultMaxNetworkBitrateBps);
   if (video_bitrate_limit_bps_ > 0)
     controller_->SetMaxTotalAllocatedBitrate(
@@ -215,13 +215,13 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
       ice_agent_, webrtc_clock_, task_queue_pacer_,
       // Desktop admission bounds queue growth. Do not accelerate large frames
       // to meet the 100 ms admission limit at the expense of path capacity.
-      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent,
+      media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent,
       disable_receiver_padding_probing_);
   paced_sender_->SetPacingRates(DataRate::BitsPerSec(300000), DataRate::Zero());
   paced_sender_->SetSendBurstInterval(
       PacerBurstInterval(relay_path_state == 1, host_direct_path_state == 1));
   paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(
-      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent
+      media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent
           ? kDesktopPacerQueueLimitMs
           : 2000));
   paced_sender_->SetAllowProbeWithoutMediaPacket(false);
@@ -832,7 +832,7 @@ bool IceTransportController::IsStreamActive(const StreamContext& context,
   // A still desktop refreshes around once a second. Allow a missed tick
   // without removing its encoder and protection budgets between refreshes.
   const bool screen = video && media_config_.video_content_type ==
-                                   MiniRtcVideoContentType::ScreenContent;
+                                   MiniRtcVideoContentTypeScreenContent;
   const int64_t timeout_ms = screen ? 2500 : 100;
   const auto recent = [&](const std::optional<int64_t>& time) {
     return time && now_ms - *time < timeout_ms;
@@ -912,7 +912,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         return 0;
       }
     }
-    if (media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+    if (media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
         paced_sender_) {
       const auto expected_queue = paced_sender_->ExpectedQueueTime();
       const auto oldest_wait = paced_sender_->OldestPacketWaitTime();
@@ -1252,9 +1252,9 @@ bool IceTransportController::PrepareStartupKeyframe(
   if (!context->startup_resolution_attempted) {
     context->startup_resolution_attempted = true;
     int width = 0, height = 0;
-    if (media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+    if (media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
         media_config_.video_degradation_preference ==
-            MiniRtcVideoDegradationPreference::Balanced &&
+            MiniRtcVideoDegradationPreferenceBalanced &&
         !context->resolution_upgrade_network_blocked && resolution_adapter_ &&
         resolution_adapter_->GetStartupResolution(context->source_width,
                                                   context->source_height,
@@ -1341,12 +1341,12 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   const int admission_fps = context->admission_frame_rate.value_or(media_config_.max_frame_rate);
   const bool maintain_frame_rate =
       media_config_.video_degradation_preference ==
-      MiniRtcVideoDegradationPreference::MaintainFrameRate;
+      MiniRtcVideoDegradationPreferenceMaintainFrameRate;
   const bool maintain_resolution =
       media_config_.video_degradation_preference ==
-      MiniRtcVideoDegradationPreference::MaintainResolution;
+      MiniRtcVideoDegradationPreferenceMaintainResolution;
   const bool balanced = media_config_.video_degradation_preference ==
-                        MiniRtcVideoDegradationPreference::Balanced;
+                        MiniRtcVideoDegradationPreferenceBalanced;
   const int minimum_frame_rate = VideoAdaptationPolicy::MinimumFrameRate(
       admission_fps, balanced);
   const int minimum_upgrade_frame_rate =
@@ -1364,7 +1364,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           : (balanced ? std::max(4, frame_budget_ms / 2) : 8);
   const bool balanced_screen_content =
       balanced &&
-      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent;
+      media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
   constexpr int kCriticalFrameRate = 20;
   constexpr int kUpgradeProbeInputWaitMs = 5000;
   constexpr int kQueueBacklogSustainMs = 500;
@@ -1815,7 +1815,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       !context->encoding_speed_priority_enabled &&
       (sustained_encode_backlog || startup_critical_encode_backlog) &&
       context->codec &&
-      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+      media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
       context->codec->SupportsDynamicEncodingSpeedPriority()) {
     if (set_encoding_speed_priority(true)) {
       // The encode queue resets observation windows after applying the change.
@@ -1854,7 +1854,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   // H.264 QP can rise briefly after a resize. Widen the trial window only
   // when recent frames show a clean encoder queue and clean pacer admission.
   const bool h264_screen =
-      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+      media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
       video_codec_type_ == VideoCodecType::H264;
   const bool healthy_h264_screen = h264_screen &&
       !context->resolution_upgrade_network_blocked &&
@@ -2408,8 +2408,8 @@ int IceTransportController::OnVideoEncoded(
           static_cast<double>(encoded_frame.Size()) <= budget * 1.25;
       const bool retry_same_resolution =
           media_config_.video_degradation_preference ==
-              MiniRtcVideoDegradationPreference::Balanced &&
-          media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+              MiniRtcVideoDegradationPreferenceBalanced &&
+          media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
           !context->resolution_upgrade_probe_active &&
           !context->awaiting_budget_keyframe &&
           !context->resolution_upgrade_network_blocked &&
@@ -3407,7 +3407,7 @@ int IceTransportController::UpdateVideoSettings(
         return;
       }
       prepared.speed_priority =
-          preference == MiniRtcVideoDegradationPreference::MaintainFrameRate &&
+          preference == MiniRtcVideoDegradationPreferenceMaintainFrameRate &&
           prepared.codec->SupportsDynamicEncodingSpeedPriority() &&
           prepared.codec->SetPrioritizeEncodingSpeedOverQuality(true) == 0;
       // NVENC and OpenH264 may only report dimensions after their first output.
@@ -3599,7 +3599,7 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
         clock_, config, video_codec_hardware_, video_codec_type_);
     speed_priority =
         codec && config.video_degradation_preference ==
-                     MiniRtcVideoDegradationPreference::MaintainFrameRate &&
+                     MiniRtcVideoDegradationPreferenceMaintainFrameRate &&
         codec->SupportsDynamicEncodingSpeedPriority() &&
         codec->SetPrioritizeEncodingSpeedOverQuality(true) == 0;
   } else {
@@ -3985,13 +3985,13 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
         const auto& network_estimate = *video_network_estimate_;
         const bool maintain_frame_rate =
             media_config_.video_degradation_preference ==
-            MiniRtcVideoDegradationPreference::MaintainFrameRate;
+            MiniRtcVideoDegradationPreferenceMaintainFrameRate;
         const bool allow_spatial_downgrade =
             media_config_.video_degradation_preference !=
-            MiniRtcVideoDegradationPreference::MaintainResolution;
+            MiniRtcVideoDegradationPreferenceMaintainResolution;
         const bool is_screen_content =
             media_config_.video_content_type ==
-            MiniRtcVideoContentType::ScreenContent;
+            MiniRtcVideoContentTypeScreenContent;
         const int64_t network_rtt_ms =
             network_estimate.round_trip_time.IsFinite()
                 ? network_estimate.round_trip_time.ms()
@@ -4435,7 +4435,7 @@ void IceTransportController::UpdateFecProtection() {
         int64_t(audio) * 64000 + (data ? target_bitrate_ / 10 : 0);
     // Bound padding probes by the active displays, with room for repair and
     // RTP overhead. Preserve the negotiated aggregate DeskHub limit.
-    if (videos && media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent) {
+    if (videos && media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
       const int demand = static_cast<int>(std::min<int64_t>(kMaxScreenNetworkBitrateBps,
           total_media_demand * 5 / 4 + other));
       probe_limit = probe_limit > 0 ? std::min(probe_limit, demand) : demand;

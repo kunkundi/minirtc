@@ -252,7 +252,7 @@ class IceTransportController
     std::optional<uint32_t> rtx_ssrc;
     StreamType type;
     StreamDirection direction;
-    MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentType::Speech;
+    MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentTypeSpeech;
 
     std::optional<int> target_width;
     std::optional<int> target_height;

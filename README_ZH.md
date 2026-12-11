@@ -20,7 +20,7 @@
 - **数据传输：** 可靠与非可靠数据流；键鼠、剪贴板、文件等数据的序列化与业务处理由应用实现。
 - **浏览器互通：** 通过 libdatachannel 路径与 [CrossDesk Web Client](https://github.com/kunkundi/crossdesk-web-client) 交互。需要匹配的信令与媒体协商，不是任意 WebRTC 服务的即插即用客户端。
 
-构建产物是 **C++17 静态库**，公开函数采用 `extern "C"` 链接。当前头文件含 C++ 类型与语法，不能直接作为纯 C 头文件使用。
+构建产物是 **C++17 静态库**，公开函数使用 C 链接。C11 和 C++17 程序均可直接包含 `<minirtc.h>`，链接时需带上 C++ 运行库和 MiniRTC 的依赖库。
 
 <a id="platforms"></a>
 
@@ -36,7 +36,7 @@
 | Android arm64 | H.264 / AV1：MediaCodec，失败回退 OpenH264 / SVT-AV1 | H.265：MediaCodec 硬解。H.264 / AV1：MediaCodec，失败回退 OpenH264 / dav1d |
 | HarmonyOS arm64（开发版） | H.264：OpenH264；AV1：SVT-AV1 | H.265：OHCodec 硬解。H.264 / AV1 原生解码，失败回退 OpenH264 / dav1d |
 
-创建原生连接时，向 `MiniRtcCreatePeerWithVideoCodec` 传入 `MiniRtcVideoCodec::H265` 即可优先使用 HEVC Main（8 位 4:2:0）。要将后续连接切换到 HEVC，可调用 `MiniRtcUpdateConnectionParams`，在参数中指定 `video_codec = MiniRtcVideoCodec::H265`，启用硬件加速，并传入所需的 TURN 模式和桌面编码模式。发送视频流需要 HEVC 硬编，接收解码帧需要 HEVC 硬解。Windows 可使用 Media Foundation 硬件编码器和支持 D3D11 的 HEVC 解码器（如 HEVC 视频扩展），启用 CUDA 构建时也可使用 NVENC/NVDEC。macOS 使用 VideoToolbox，Linux 使用 NVENC/NVDEC。默认使用 H.264，与旧版对端协商时也可回退到 H.264。若要固定使用 H.264，可传入 `MiniRtcVideoCodec::H264Only`，即使对端优先选择 HEVC 或 AV1 也会使用 H.264。
+创建原生连接时，向 `MiniRtcCreatePeerWithVideoCodec` 传入 `MiniRtcVideoCodecH265` 即可优先使用 HEVC Main（8 位 4:2:0）。要将后续连接切换到 HEVC，可调用 `MiniRtcUpdateConnectionParams`，在参数中指定 `video_codec = MiniRtcVideoCodecH265`，启用硬件加速，并传入所需的 TURN 模式和桌面编码模式。发送视频流需要 HEVC 硬编，接收解码帧需要 HEVC 硬解。Windows 可使用 Media Foundation 硬件编码器和支持 D3D11 的 HEVC 解码器（如 HEVC 视频扩展），启用 CUDA 构建时也可使用 NVENC/NVDEC。macOS 使用 VideoToolbox，Linux 使用 NVENC/NVDEC。默认使用 H.264，与旧版对端协商时也可回退到 H.264。若要固定使用 H.264，可传入 `MiniRtcVideoCodecH264Only`，即使对端优先选择 HEVC 或 AV1 也会使用 H.264。
 
 SVT-AV1 软件编码在「平衡」模式下，目标超过 60 FPS 时使用 M10，目标不超过 60 FPS 时使用 M8。「帧率优先」使用 M10，「画质优先」使用 M8。M10 以部分压缩效率换取编码速度，实际帧率取决于画面内容与 CPU 性能。
 

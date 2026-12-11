@@ -160,7 +160,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   if (direct_policy_.enabled() &&
       (!IsDirectAddressPair(direct_policy_.local_address,
                             direct_policy_.remote_address) ||
-       use_reliable_ice_ || turn_mode_ != MiniRtcTurnMode::MiniRtcTurnDisabled ||
+       use_reliable_ice_ || turn_mode_ != MiniRtcTurnDisabled ||
        !enable_srtp_))
     return -1;
   if (nice_thread_.joinable() || nice_inited_) {
@@ -695,7 +695,7 @@ bool IceAgent::CanAdvertiseUdpPunch() const {
   return agent && !destroyed_ &&
          PunchEligible(punch_config_, PunchPlatformSupported(),
                        nice_agent_punch_get_v1_abi(), use_reliable_ice_,
-                       turn_mode_ == MiniRtcTurnMode::MiniRtcTurnAutoUdpTcp, n_components_) &&
+                       turn_mode_ == MiniRtcTurnAutoUdpTcp, n_components_) &&
          g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
                                       "relay-upgrade-timeout") &&
          g_object_class_find_property(G_OBJECT_GET_CLASS(agent),

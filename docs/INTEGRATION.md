@@ -59,7 +59,7 @@ xmake b minirtc
 
 Android 适配直接维护在本仓库内。宿主工程可直接包含本仓库的 `xmake.lua`，同时为构建产物和依赖缓存设置独立目录。创建 Peer 前，Android 宿主需将系统 TrustManager 根证书导出到应用私有 PEM 文件，并将 `SSL_CERT_FILE` 设置为该路径；MiniRTC 显式加载此文件并校验证书链及主机名。Android 与其他平台使用相同的解码任务提交逻辑，当前未限制压缩帧的解码排队长度和等待时间。
 
-AV1 发送端设置 `MiniRtcParams::av1_encoding=true`，添加视频流后提交 NV12 帧。启用硬件加速时先尝试 MediaCodec，失败后回退 SVT-AV1；关闭硬件加速时直接使用 SVT-AV1。实时性能取决于实际选中的编解码器、设备、分辨率和帧率。
+AV1 发送端设置 `params.av1_encoding = true`，添加视频流后提交 NV12 帧。启用硬件加速时先尝试 MediaCodec，失败后回退 SVT-AV1；关闭硬件加速时直接使用 SVT-AV1。实时性能取决于实际选中的编解码器、设备、分辨率和帧率。
 
 ### HarmonyOS
 
@@ -87,9 +87,9 @@ xmake install -o build/install minirtc
 
 ## 接入流程
 
-以 [src/api/minirtc.h](../src/api/minirtc.h) 为接口依据。当前流程是：
+公开头文件使用 C11 声明。C 和 C++ 调用方都使用带类型前缀的常量，例如 `MiniRtcVideoCodecH264`。C 调用方使用 `MiniRtcParams params = {0};` 初始化配置。依赖旧版作用域枚举的 C++ 源码需要改用这些常量。自行构造网络统计时，将 `rtt_ms` 显式设为 `-1` 表示尚无采样，零表示有效的 0 ms。详见[公开头文件](../src/api/minirtc.h)。
 
-1. 使用 `MiniRtcParams params{}` 清零，填写地址、媒体选项和回调。`MiniRtcParams` 没有应用级默认配置，零初始化也不会自动启用 TURN 或 SRTP。
+1. 将 `MiniRtcParams` 清零，然后填写地址、媒体选项和回调。根据需要启用 TURN 和 SRTP。
 2. `MiniRtcCreatePeer(&params)` 创建实例；检查返回值。注册 `MiniRtcAddVideoStream`、`MiniRtcAddAudioStream` 和 `MiniRtcAddDataStream`，在会话协商前固定流名称。
 3. 调用 `MiniRtcInit(peer)` 启动异步信令连接。**返回 0 不表示登录成功**；以 `on_signal_status` 收到 `MiniRtcSignalConnected` 为准。
 4. 发起方使用 `MiniRtcJoinConnection(peer, "远端ID@密码")` 加入 CrossDesk 会话。`user_id` 是本地登录身份，不能用远端目标 ID 替代；具体身份注册与密码规则由信令服务决定。
@@ -100,18 +100,18 @@ xmake install -o build/install minirtc
 
 以下函数构造直接配置模式的参数，不发起网络连接。替换示例 IP；回调由应用实现，在 `MiniRtcCreatePeer` 前补充需要的媒体和数据接收回调。
 
-```cpp
-#include <cstdio>
+```c
+#include <stdio.h>
 #include "minirtc.h"
 
 MiniRtcParams MakeParams(const char* login_identity,
                          MiniRtcOnSignalStatus on_signal,
                          MiniRtcOnConnectionStatus on_connection,
                          MiniRtcOnNetStatusReport on_stats, void* context) {
-  MiniRtcParams params{};
+  MiniRtcParams params = {0};
   params.use_cfg_file = false;
-  std::snprintf(params.signal_server_ip, sizeof(params.signal_server_ip), "%s",
-                "203.0.113.10");
+  snprintf(params.signal_server_ip, sizeof(params.signal_server_ip), "%s",
+           "203.0.113.10");
   params.signal_server_port = 9099;
   params.hardware_acceleration = true;
   params.native_video_output = false;
@@ -121,11 +121,11 @@ MiniRtcParams MakeParams(const char* login_identity,
   params.relay_start_bitrate_bps = 1500000;
   params.disable_receiver_padding_probing = true;
   params.enable_srtp = true;
-  params.video_content_type = MiniRtcVideoContentType::ScreenContent;
+  params.video_content_type = MiniRtcVideoContentTypeScreenContent;
   params.video_quality = MiniRtcVideoQualityHigh;
   params.video_frame_rate = 60;
   params.video_degradation_preference =
-      MiniRtcVideoDegradationPreference::MaintainResolution;
+      MiniRtcVideoDegradationPreferenceMaintainResolution;
   params.on_signal_status = on_signal;
   params.on_connection_status = on_connection;
   params.on_net_status_report = on_stats;
@@ -141,15 +141,34 @@ MiniRtcParams MakeParams(const char* login_identity,
 
 `disable_receiver_padding_probing` 默认为 `false`，保留接收端填充探测。设为 `true` 时，每条原生连接在首个本地视频 RTP 包进入发送队列前不发送填充探测包；收到远端视频、发送音频或应用数据不会解除限制。本地视频开始发送后保留正常探测及静态画面时的 ALR 带宽恢复，视频暂停仍由暂停接口控制。该选项同时适用于直连和中继，不影响浏览器 WebRTC。INI 模式读取 `[bandwidth]` 下的同名布尔键，缺失或非法值为 `false`；创建连接后修改参数不影响已有连接。
 
+### 使用已有信令通道（可选 C 接口）
+
+创建 peer 并注册媒体和数据流后，可在 C 或 C++ 中包含 `<signaling.h>`，将已认证的设备 ID 和发送回调绑定到 peer。发送回调接收 JSON 指针、字节数和调用方上下文，入队成功返回 `0`，失败返回 `-1`。描述结构在初始化期间读取，回调和上下文须有效至 peer 销毁完成。
+
+```c
+#include <signaling.h>
+
+int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
+                   MiniRtcSignalingSend send, void* context) {
+  MiniRtcSignalingTransport transport = {sizeof(transport), local_id, send, context};
+  return MiniRtcInitWithSignaling(peer, &transport);
+}
+```
+
+如果应用自行授权入站连接，可调用 `MiniRtcStartIncomingSession(peer, remote_id, ice, ice_size, observe, context)` 发起 offer。`ice` 是版本 1 的 ICE 配置 JSON，包含有效期、配置 ID 和服务器列表。`ice_size` 是 JSON 的字节数。可选的观察回调接收本次协商的 `MiniRtcSessionEvent` 和上下文。应用保管自己的票据并负责重连重报。
+
+采用内置信令协议时，信令模块负责处理已授权的接入、交付回执、会话票据和重连重报。通过 `MiniRtcReceiveSignalingMessage(peer, message, size)` 按序投递发给该 peer 的信令。临时断线时调用 `MiniRtcSetSignalingStatus` 并传入 `MiniRtcSignalReconnecting` 以保留已有 RTC 会话。重新认证后传入 `MiniRtcSignalConnected` 恢复信令并重报会话。通道最终关闭时传入 `MiniRtcSignalClosed` 清理会话。
+
 ### 回调与线程
 
-可选的 `MiniRtcParams::on_signal_exchange` 用于应用自定义信令认证协议。`PrepareLogin` 在每次 WebSocket 打开时提供默认登录请求，`IncomingMessage` 在内置处理前提供入站消息（包括登录结果）。返回 `0` 继续默认处理；正数表示写入 `response` 的 JSON 字节数，引擎发送该回复并消费当前消息；返回 `-1` 则报告认证失败，不自动回退。输出不得超过传入的容量，回调内不可同步销毁 Peer。
+可选的 `params.on_signal_exchange` 用于应用自定义信令认证协议。`MiniRtcSignalExchangeStagePrepareLogin` 在每次 WebSocket 打开时提供默认登录请求，`MiniRtcSignalExchangeStageIncomingMessage` 在内置处理前提供入站消息（包括登录结果）。返回 `0` 继续默认处理；正数表示写入 `response` 的 JSON 字节数，引擎发送该回复并消费当前消息；返回 `-1` 则报告认证失败，不自动回退。输出不得超过传入的容量，回调内不可同步销毁 Peer。
 
-配置此回调后，应用负责认证状态及重连凭据；MiniRTC 不使用内置重连令牌或密码回退。标准成功登录回复仍交由引擎更新连接状态。引擎不解释应用的密钥、令牌或授权字段，未配置回调的客户端保留原行为。`MiniRtcParams` 增加了字段，接入方需使用 `MiniRtcParams{}` 初始化，并重新编译应用及库。
+配置此回调后，应用负责认证状态及重连凭据；MiniRTC 不使用内置重连令牌或密码回退。标准成功登录回复仍交由引擎更新连接状态。引擎不解释应用的密钥、令牌或授权字段，未配置回调的客户端保留原行为。`MiniRtcParams` 增加了字段，接入方需使用 `MiniRtcParams params = {0};` 初始化，并重新编译应用及库。
 
 - **必须提供有效的 `on_signal_status`、`on_connection_status` 和 `on_net_status_report`。** 当前实现有直接调用这些回调的路径；不使用时也应提供同签名空函数。
 - 视频使用 `on_receive_video_frame`，音频使用 `on_receive_audio_buffer`，应用数据使用 `on_receive_data_buffer`。旧字段 `on_receive_video_buffer` 不接入当前视频帧分发路径。
 - `on_signal_message` 接收未被库内部信令处理器消费的消息；它不是全部原始信令的监听器。
+- `on_net_status_report` 收到的 `rtt_ms` 为 `-1` 时表示尚无样本。C 程序自行构造统计值时，可用 `MiniRtcNetTrafficStats stats = { .rtt_ms = -1 };` 表示同一初始状态。
 - 回调可来自内部工作线程。将 UI 操作投递到应用线程，及时复制或保留需要的数据，并避免在回调内同步销毁 Peer。`user_data` 在 Peer 完全销毁前必须有效；`user_id` 指向的字符串至少保持到 `MiniRtcInit` 完成读取。
 - 标识和缓冲区按回调给出的长度读取，不依赖额外的 `\0` 终止符。网络报告的指针也是回调期间借用的。
 
@@ -168,7 +187,7 @@ MiniRtcParams MakeParams(const char* login_identity,
 
 所有发送接口都有相应的 `*ToPeer` 形式用于指定远端。`MiniRtcRequestVideoKeyFrame` / `MiniRtcRequestAllVideoKeyFrames` 用于请求本地发送编码器产生关键帧，不是通用的远端解码恢复命令。
 
-启用原生输出后，`MiniRtcVideoFrame::data` 可以为空，即使 `size` 仍为逻辑 NV12 大小。接收端应先检查 `native_frame`；需要连续 CPU 数据时先检查 `copy_to_nv12` 是否存在，再调用并检查返回值，不能直接解引用 CUDA 地址。Android MediaCodec 输出没有 `copy_to_nv12`，应使用 `payload.android_media_codec.render(owner, ANativeWindow*)`，该操作只消费一次输出缓冲区；此类型不能作为编码输入，编解码器重置后保留的令牌会失效。
+启用原生输出后，`frame.data` 可以为空，即使 `size` 仍为逻辑 NV12 大小。接收端应先检查 `native_frame`；需要连续 CPU 数据时先检查 `copy_to_nv12` 是否存在，再调用并检查返回值，不能直接解引用 CUDA 地址。Android MediaCodec 输出没有 `copy_to_nv12`，应使用 `payload.android_media_codec.render(owner, ANativeWindow*)`，该操作只消费一次输出缓冲区；此类型不能作为编码输入，编解码器重置后保留的令牌会失效。
 
 **跨回调保留原生帧：** 描述符指针只在当前调用 / 回调中有效。先复制描述符并调用 `retain(owner)`，最后调用 `release(owner)`；仅保存指针或复制 `MiniRtcVideoFrame` 不会延长所有者生命周期。CPU 缓冲区也应在异步使用前复制。输入描述符须正确设置 `struct_size`、尺寸、载荷、所有者与回调，具体校验见 [native_video_frame.h](../src/frame/native_video_frame.h)。
 
@@ -207,7 +226,7 @@ MiniRtcParams MakeParams(const char* login_identity,
 
 `use_cfg_file=true` 时，从 `cfg_path` 指向的 INI 读取服务器与媒体配置，直接填写的对应 `MiniRtcParams` 字段不会作为逐项回退值。`cfg_path` 是固定字符数组，应复制路径内容；回调、`user_id`、`user_data` 仍由 `MiniRtcParams` 提供。
 
-[config/config.ini](../config/config.ini) 是历史配置示例，包含旧地址和静态 TURN 凭据，不能直接作为当前部署配置使用。INI 缺省值与 `MiniRtcParams{}` 的零值也不同；支持的字段与解析规则以 [PeerConnection::Init](../src/pc/peer_connection.cpp) 为准。
+[config/config.ini](../config/config.ini) 是历史配置示例，包含旧地址和静态 TURN 凭据，不能直接作为当前部署配置使用。INI 缺省值与零初始化的 `MiniRtcParams` 也不同；支持的字段与解析规则以 [PeerConnection::Init](../src/pc/peer_connection.cpp) 为准。
 
 <a id="validation"></a>
 
@@ -229,4 +248,4 @@ MiniRtcParams MakeParams(const char* login_identity,
 
 ### 当前中继协议
 
-原生传输的网络统计通过 `MiniRtcNetTrafficStats::relay_protocol` 报告本机到 TURN 服务器实际使用的协议（`UDP`、`TCP` 或 `TLS`）。选定候选对之前、直连时或仅对端使用中继时，该字段为空。更新 SDK 后需重新编译使用此统计结构的程序。
+原生传输的网络统计通过 `stats.relay_protocol` 报告本机到 TURN 服务器实际使用的协议（`UDP`、`TCP` 或 `TLS`）。选定候选对之前、直连时或仅对端使用中继时，该字段为空。更新 SDK 后需重新编译使用此统计结构的程序。

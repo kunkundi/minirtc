@@ -9,10 +9,9 @@
 
 /**
  * @file minirtc.h
- * @brief Public C++17 API for signaling, media, and application data transport.
+ * @brief Public C API for signaling, media, and application data transport.
  *
- * Functions have C linkage, but the types in this header require C++.
- * Start with MiniRtcParams{} and configure endpoints and callbacks. Call
+ * Zero-initialize MiniRtcParams and set the endpoints and callbacks. Call
  * MiniRtcCreatePeer, register streams, then MiniRtcInit. Wait for
  * MiniRtcSignalConnected before MiniRtcJoinConnection and for
  * MiniRtcConnectionConnected before sending media or data. Finish with
@@ -29,16 +28,11 @@
  * callback duration; copy data or retain a native frame before asynchronous use.
  */
 
-#if defined(_MSC_VER)
-#define MINIRTC_API __declspec(dllexport)
-#elif defined(__GNUC__)
-#define MINIRTC_API __attribute__((visibility("default")))
-#else
-#define MINIRTC_API
-#endif
+#include "minirtc_types.h"
 
-#include <cstddef>
-#include <cstdint>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,14 +42,15 @@ extern "C" {
 // Connection types and routing policy
 // -----------------------------------------------------------------------------
 
-/// Opaque owned handle. Create with MiniRtcCreatePeer; release only with MiniRtcDestroyPeer.
-typedef struct MiniRtcPeer MiniRtcPeerPtr;
-
 /// Legacy payload categories; current send functions use typed frames/streams.
-enum MiniRtcDataType { MiniRtcDataTypeVideo = 0, MiniRtcDataTypeAudio, MiniRtcDataTypeData };
+typedef enum MiniRtcDataType {
+  MiniRtcDataTypeVideo = 0,
+  MiniRtcDataTypeAudio,
+  MiniRtcDataTypeData
+} MiniRtcDataType;
 
 /// Status of a remote session, independent of the WSS signaling connection.
-enum MiniRtcConnectionStatus {
+typedef enum MiniRtcConnectionStatus {
   /// Session negotiation or transport setup is starting.
   MiniRtcConnectionConnecting = 0,
   /// The transport reports that the session is usable.
@@ -76,37 +71,18 @@ enum MiniRtcConnectionStatus {
   MiniRtcConnectionRemoteUnavailable,
   /// The enabled network proxy produced no usable local TURN relay candidate.
   MiniRtcConnectionProxyRelayUnavailable
-};
-
-/// Signaling connection/login events; MiniRtcInit() does not wait for these events.
-enum MiniRtcSignalStatus {
-  /// Opening the signaling connection.
-  MiniRtcSignalConnecting = 0,
-  /// Signaling login completed successfully.
-  MiniRtcSignalConnected,
-  /// Connection or login failed.
-  MiniRtcSignalFailed,
-  /// Signaling connection closed.
-  MiniRtcSignalClosed,
-  /// Attempting to reconnect to the signaling server.
-  MiniRtcSignalReconnecting,
-  /// Signaling transport reported server closure.
-  MiniRtcSignalServerClosed,
-  /// TLS certificate verification failed.
-  MiniRtcSignalTlsCertError,
-  /// The server announced shutdown or restart. The client will reconnect.
-  MiniRtcSignalServerRestarting
-};
+} MiniRtcConnectionStatus;
 
 /// Observed transport path in a network report, not a requested TURN policy.
-enum MiniRtcTraversalMode {
+typedef enum MiniRtcTraversalMode {
   MiniRtcTraversalP2P = 0,
   MiniRtcTraversalRelay,
   MiniRtcTraversalUnknown
-};
+} MiniRtcTraversalMode;
 
 /// ICE candidate policy; enabled relay modes still require valid TURN access.
-enum MiniRtcTurnMode : uint8_t {
+typedef uint8_t MiniRtcTurnMode;
+enum {
   /// Direct/STUN candidates only.
   MiniRtcTurnDisabled = 0,
   /// Direct candidates plus TURN/UDP and TURN/TCP fallback.
@@ -119,41 +95,62 @@ enum MiniRtcTurnMode : uint8_t {
   MiniRtcTurnForceUdpTcp,
 };
 
+// The library also emits the original linkable symbols for prebuilt callers.
+#ifndef MINIRTC_TURN_INLINE
+#define MINIRTC_TURN_INLINE static inline
+#endif
+
 /// Validate before narrowing a persisted or IPC integer to the uint8_t enum.
-inline constexpr bool MiniRtcIsValidTurnMode(int64_t mode)
+MINIRTC_TURN_INLINE bool MiniRtcIsValidTurnMode(int64_t mode)
 {
     return mode >= MiniRtcTurnDisabled && mode <= MiniRtcTurnForceUdpTcp;
 }
 
 /// Candidate policy is independent of the available server-issued transports.
-inline constexpr bool MiniRtcIsRelayOnly(MiniRtcTurnMode mode)
+MINIRTC_TURN_INLINE bool MiniRtcIsRelayOnly(MiniRtcTurnMode mode)
 {
     return mode == MiniRtcTurnForceUdp || mode == MiniRtcTurnForceTcp || mode == MiniRtcTurnForceUdpTcp;
 }
 
-inline constexpr const char *MiniRtcTurnModeName(MiniRtcTurnMode mode)
+MINIRTC_TURN_INLINE const char *MiniRtcTurnModeName(MiniRtcTurnMode mode)
 {
-    constexpr const char *names[] = {"disabled", "auto_udp_tcp", "force_udp", "force_tcp", "force_udp_tcp"};
+    const char *const names[] = {"disabled", "auto_udp_tcp", "force_udp", "force_tcp", "force_udp_tcp"};
     return MiniRtcIsValidTurnMode(mode) ? names[mode] : "invalid";
 }
 
+#undef MINIRTC_TURN_INLINE
+
 /// Progress of one outbound, deadline-bound Join on a dedicated viewer peer.
-enum class MiniRtcJoinProgress : uint8_t {
-  Unknown, WaitingForLogin, Submitted, Received, Negotiating, Rejected,
-  LoginTimeout, ResponseTimeout, ReceivedTimeout, SendFailed,
-  SignalInterrupted, CertificateError, RemoteLeft, InvalidOffer, Cancelled
+typedef uint8_t MiniRtcJoinProgress;
+enum {
+  MiniRtcJoinProgressUnknown = 0,
+  MiniRtcJoinProgressWaitingForLogin = 1,
+  MiniRtcJoinProgressSubmitted = 2,
+  MiniRtcJoinProgressReceived = 3,
+  MiniRtcJoinProgressNegotiating = 4,
+  MiniRtcJoinProgressRejected = 5,
+  MiniRtcJoinProgressLoginTimeout = 6,
+  MiniRtcJoinProgressResponseTimeout = 7,
+  MiniRtcJoinProgressReceivedTimeout = 8,
+  MiniRtcJoinProgressSendFailed = 9,
+  MiniRtcJoinProgressSignalInterrupted = 10,
+  MiniRtcJoinProgressCertificateError = 11,
+  MiniRtcJoinProgressRemoteLeft = 12,
+  MiniRtcJoinProgressInvalidOffer = 13,
+  MiniRtcJoinProgressCancelled = 14,
 };
 
 /// Detailed join rejection category from signaling error_code or legacy reason.
-enum class MiniRtcJoinFailureKind : uint8_t {
-  PasswordRequired,
-  AuthenticationFailed,
-  NoSuchTransmission,
-  RemoteUnavailable,
-  Throttled,
-  Busy,
-  NotAuthenticated,
-  Unknown,
+typedef uint8_t MiniRtcJoinFailureKind;
+enum {
+  MiniRtcJoinFailureKindPasswordRequired = 0,
+  MiniRtcJoinFailureKindAuthenticationFailed = 1,
+  MiniRtcJoinFailureKindNoSuchTransmission = 2,
+  MiniRtcJoinFailureKindRemoteUnavailable = 3,
+  MiniRtcJoinFailureKindThrottled = 4,
+  MiniRtcJoinFailureKindBusy = 5,
+  MiniRtcJoinFailureKindNotAuthenticated = 6,
+  MiniRtcJoinFailureKindUnknown = 7,
 };
 
 typedef struct {
@@ -165,7 +162,7 @@ typedef struct {
 
 /// Parsed secure signaling endpoint. host preserves IPv6 brackets. target is
 /// empty for the root path; an initial query is normalized to start with '/'.
-/// port is zero when omitted. host + target fits MiniRtcParams::signal_server_ip.
+/// port is zero when omitted. host + target fits the signal_server_ip field of MiniRtcParams.
 typedef struct {
   char host[256];
   char target[256];
@@ -177,52 +174,60 @@ typedef struct {
 // -----------------------------------------------------------------------------
 
 /// Video quality preset used by adaptation/bitrate policy, not a fixed bitrate.
-enum MiniRtcVideoQuality {
+typedef enum MiniRtcVideoQuality {
   MiniRtcVideoQualityLow = 0,
   MiniRtcVideoQualityMedium,
   MiniRtcVideoQualityHigh
-};
+} MiniRtcVideoQuality;
 
 /// Preferred native video codec. H.265 requires hardware HEVC Main encoding to send and decoding to receive.
-enum class MiniRtcVideoCodec : uint8_t {
-  H264 = 0, AV1 = 1, H265 = 2,
-  H264Only = 3  ///< Negotiate only H.264, even if the other peer prefers another codec.
+typedef uint8_t MiniRtcVideoCodec;
+enum {
+  MiniRtcVideoCodecH264 = 0,
+  MiniRtcVideoCodecAV1 = 1,
+  MiniRtcVideoCodecH265 = 2,
+  MiniRtcVideoCodecH264Only = 3,  ///< Negotiate only H.264, even if the other peer prefers another codec.
 };
 
 /// Encoding policy for desktop content. Zero selects the low-load policy.
-enum class MiniRtcDesktopEncodingMode : uint8_t {
-  LowLoad = 0,        ///< Prefer lower encoder load when supported.
-  EncoderDefault = 1  ///< Use the encoder's own rate-control settings.
+typedef uint8_t MiniRtcDesktopEncodingMode;
+enum {
+  MiniRtcDesktopEncodingModeLowLoad = 0,  ///< Prefer lower encoder load when supported.
+  MiniRtcDesktopEncodingModeEncoderDefault = 1,  ///< Use the encoder's own rate-control settings.
 };
 
 /// Local encoder application for an outgoing audio stream; not signaled.
-enum class MiniRtcAudioContentType : uint8_t {
-  Speech = 0,       ///< Legacy voice-optimized mode (default).
-  SystemAudio = 1  ///< Playback/mixed audio without the speech input filter.
+typedef uint8_t MiniRtcAudioContentType;
+enum {
+  MiniRtcAudioContentTypeSpeech = 0,  ///< Legacy voice-optimized mode (default).
+  MiniRtcAudioContentTypeSystemAudio = 1,  ///< Playback/mixed audio without the speech input filter.
 };
 
 /// Content hint supplied to video encoding and adaptation logic.
-enum class MiniRtcVideoContentType : uint8_t {
+typedef uint8_t MiniRtcVideoContentType;
+enum {
   /// Camera/video content.
-  RealtimeVideo = 0,
+  MiniRtcVideoContentTypeRealtimeVideo = 0,
   /// Screen sharing and desktop content.
-  ScreenContent = 1,
+  MiniRtcVideoContentTypeScreenContent = 1,
 };
 
 /// Preferred tradeoff when video must adapt to bandwidth or processing limits.
-enum class MiniRtcVideoDegradationPreference : uint8_t {
+typedef uint8_t MiniRtcVideoDegradationPreference;
+enum {
   /// Prefer temporal smoothness over resolution.
-  MaintainFrameRate = 0,
+  MiniRtcVideoDegradationPreferenceMaintainFrameRate = 0,
   /// Prefer spatial detail over frame rate.
-  MaintainResolution = 1,
+  MiniRtcVideoDegradationPreferenceMaintainResolution = 1,
   /// Balance frame-rate and resolution adjustments.
-  Balanced = 2,
+  MiniRtcVideoDegradationPreferenceBalanced = 2,
 };
 
-struct MiniRtcNativeVideoFrame;
+typedef struct MiniRtcNativeVideoFrame MiniRtcNativeVideoFrame;
 
 /// Tag selecting exactly one MiniRtcNativeVideoFramePayload member.
-enum MiniRtcNativeVideoFrameType : uint32_t {
+typedef uint32_t MiniRtcNativeVideoFrameType;
+enum {
   /// No native payload.
   MiniRtcNativeVideoFrameNone = 0,
   /// Host-accessible NV12 planes.
@@ -276,7 +281,7 @@ typedef struct {
   int (*render)(void* owner, void* native_window);
 } MiniRtcAndroidMediaCodecFrame;
 
-/// Access only the member named by MiniRtcNativeVideoFrame::type.
+/// Access only the member named by the type field of MiniRtcNativeVideoFrame.
 typedef union {
   MiniRtcCpuNv12Frame cpu_nv12;
   MiniRtcAndroidMediaCodecFrame android_media_codec;
@@ -430,23 +435,23 @@ typedef struct MiniRtcNetTrafficStats {
   MiniRtcInboundStats total_inbound_stats;
   MiniRtcOutboundStats total_outbound_stats;
   bool srtp_active;
-  /// -1 without a valid sample; zero RTT remains valid.
-  double rtt_ms = -1;
+  /// Set to -1 when no RTT sample is available. Zero is a valid RTT.
+  double rtt_ms;
   // Actual local video backends, including software fallback. Empty until
   // available; distinct backends across streams are joined with " / ".
-  char video_encoder[128] = {};
-  char video_decoder[128] = {};
+  char video_encoder[128];
+  char video_decoder[128];
   /// Selected direct ICE endpoints as IPv4:port or [IPv6]:port.
   /// Both are empty for relay paths and before a pair is selected.
-  char local_endpoint[64] = {};
-  char remote_endpoint[64] = {};
+  char local_endpoint[64];
+  char remote_endpoint[64];
   /// Name of the latest captured stream if its hardware HEVC encoder stopped
   /// after repeated timeouts. Otherwise empty.
-  char hevc_timeout_stream[128] = {};
+  char hevc_timeout_stream[128];
   /// Transport from this peer to the selected TURN allocation: UDP, TCP or TLS.
   /// Empty before selection, on direct paths, or when only the remote peer relays.
   /// This is not the relay candidate's peer-side transport or the proxy tunnel.
-  char relay_protocol[8] = {};
+  char relay_protocol[8];
 } MiniRtcNetTrafficStats;
 
 // -----------------------------------------------------------------------------
@@ -454,7 +459,8 @@ typedef struct MiniRtcNetTrafficStats {
 // -----------------------------------------------------------------------------
 
 /// Process-wide logging threshold. Build-time filtering can remove trace/debug.
-enum MiniRtcLogLevel : int32_t {
+typedef int32_t MiniRtcLogLevel;
+enum {
   MiniRtcLogTrace = 0,
   MiniRtcLogDebug,
   MiniRtcLogInfo,
@@ -469,7 +475,7 @@ typedef struct {
   MiniRtcLogLevel level;
   /// Microseconds since the Unix epoch.
   int64_t timestamp_us;
-  /// NUL-terminated source path, or nullptr.
+  /// NUL-terminated source path, or NULL.
   const char* source_file;
   /// Zero when the source location is unavailable.
   int source_line;
@@ -526,7 +532,11 @@ typedef void (*MiniRtcOnSignalStatus)(
 typedef void (*MiniRtcOnSignalMessage)(const char* message, size_t size, void* user_data);
 
 /// Stage supplied to the application signaling adapter.
-enum class MiniRtcSignalExchangeStage { PrepareLogin, IncomingMessage };
+typedef int MiniRtcSignalExchangeStage;
+enum {
+  MiniRtcSignalExchangeStagePrepareLogin = 0,
+  MiniRtcSignalExchangeStageIncomingMessage = 1,
+};
 
 /**
  * Optional application protocol adapter, called on the signaling thread.
@@ -566,7 +576,7 @@ typedef void (*MiniRtcOnNetStatusReport)(const char* peer_id, const size_t peer_
 // -----------------------------------------------------------------------------
 
 /**
- * @brief Peer configuration. Start with MiniRtcParams{} and set required values.
+ * @brief Peer configuration. Zero-initialize the structure and set the required fields.
  *
  * Zero initialization is not an application preset: it disables TURN/SRTP and
  * leaves endpoints unset. All character arrays must be NUL-terminated.
@@ -595,9 +605,8 @@ typedef struct {
   char log_path[256];
   /// Request available hardware video codecs for the negotiated format.
   bool hardware_acceleration;
-  /// Prefer MiniRtcVideoFrame::native_frame instead of copying decoded pixels into
-  /// MiniRtcVideoFrame::data. Decoders that cannot expose a descriptor ignore this
-  /// option and continue to provide CPU data.
+  /// Request a native_frame descriptor for decoded frames. Decoders without
+  /// descriptor support continue to provide CPU pixels in the data field.
   bool native_video_output;
   /// Request AV1 video encoding; false selects H.264.
   bool av1_encoding;
@@ -658,13 +667,13 @@ typedef struct {
   /// Applies per connection to direct and relay paths; browser WebRTC is separate.
   /// INI mode reads [bandwidth] disable_receiver_padding_probing (default false).
   bool disable_receiver_padding_probing;
-  /// Applies to desktop encoding. MiniRtcParams{} selects LowLoad.
+  /// Zero initialization selects MiniRtcDesktopEncodingModeLowLoad.
   /// INI mode reads [video encoding] disable_desktop_realtime_rate_control.
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
 } MiniRtcParams;
 
 /// Parameters updated together by MiniRtcUpdateConnectionParams.
-/// With {} the codec is H.264, hardware acceleration and TURN are off, and
+/// With zero initialization the codec is H.264, hardware acceleration and TURN are off, and
 /// desktop encoding uses LowLoad.
 typedef struct {
   MiniRtcVideoCodec video_codec;
@@ -757,7 +766,7 @@ MINIRTC_API int MiniRtcSetAndroidJavaVm(void* java_vm);
 /**
  * @brief Allocate a peer and capture its configuration; does not connect.
  * @param params Zero-initialized configuration with required fields populated.
- * @return An owned handle, or nullptr if params is null.
+ * @return An owned handle, or NULL if params is NULL.
  *
  * Initializes logging using log_path. Configuration is not validated here;
  * MiniRtcParams strings must remain valid until MiniRtcInit reads them. Release the handle
@@ -789,10 +798,10 @@ typedef struct MiniRtcNetworkProxy {
 } MiniRtcNetworkProxy;
 
 /// Blocking draft check. Opens one verified WSS connection without registering an ID.
-enum MiniRtcProxyCheckResult {
+typedef enum MiniRtcProxyCheckResult {
   MiniRtcProxyWssReady = 0, MiniRtcProxyInvalid = -1, MiniRtcProxyConnectionFailed = -2,
   MiniRtcProxyCertificateFailed = -3, MiniRtcProxyTimeout = -4
-};
+} MiniRtcProxyCheckResult;
 /// A positive result is the HTTP status of a refused CONNECT. SOCKS5 failures
 /// return -1000 minus the protocol status (method, authentication, or CONNECT).
 MINIRTC_API int MiniRtcCheckNetworkProxy(const MiniRtcNetworkProxy* config, const char* host, int port);
@@ -803,7 +812,7 @@ MINIRTC_API int MiniRtcNormalizeNetworkProxy(const char* input, size_t size,
     char* output, size_t capacity);
 
 /// Create a peer whose signaling connections use an HTTP CONNECT proxy.
-/// Empty proxy selects direct signaling. Returns nullptr for invalid proxy text.
+/// Empty proxy selects direct signaling. Returns NULL for invalid proxy text.
 /// The proxy is copied during creation and reused for every signaling retry.
 MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(
     const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec,

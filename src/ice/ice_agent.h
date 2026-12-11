@@ -118,7 +118,7 @@ class IceAgent {
  public:
   bool use_trickle_ice_ = true;
   bool use_reliable_ice_ = false;
-  MiniRtcTurnMode turn_mode_ = MiniRtcTurnMode::MiniRtcTurnDisabled;
+  MiniRtcTurnMode turn_mode_ = MiniRtcTurnDisabled;
   bool enable_srtp_ = true;
 
   IceServerConfiguration ice_config_;

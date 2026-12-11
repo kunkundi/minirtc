@@ -85,7 +85,7 @@ class MiniRtcConnection : public ConnectionInterface {
   std::string local_transmission_id_ = "";
   std::string remote_transmission_id_ = "";
   std::vector<std::string> user_id_list_;
-  MiniRtcSignalStatus signal_status_ = MiniRtcSignalStatus::MiniRtcSignalClosed;
+  MiniRtcSignalStatus signal_status_ = MiniRtcSignalClosed;
   std::mutex signal_status_mutex_;
   std::atomic<bool> leave_{false};
 };

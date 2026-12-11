@@ -20,7 +20,7 @@ A lightweight, cross-platform real-time media library powering [CrossDesk](https
 - **Data:** reliable and unreliable streams. Applications implement serialization and handling for mouse, keyboard, clipboard, file, and other messages.
 - **Browser interoperability:** a libdatachannel path supports [CrossDesk Web Client](https://github.com/kunkundi/crossdesk-web-client). Matching signaling and media negotiation are required; this is not a drop-in client for arbitrary WebRTC services.
 
-The build produces a **C++17 static library** with `extern "C"` function linkage. The public header uses C++ types and syntax and cannot be included directly as a pure C header.
+The build produces a **C++17 static library** with C function linkage. Applications can include `<minirtc.h>` directly in C11 or C++17; link with the C++ runtime and the library’s dependencies.
 
 <a id="platforms"></a>
 
@@ -36,7 +36,7 @@ The build produces a **C++17 static library** with `extern "C"` function linkage
 | Android arm64 | H.264 / AV1: MediaCodec with OpenH264 / SVT-AV1 fallback | H.265: hardware MediaCodec; H.264 / AV1: MediaCodec with OpenH264 / dav1d fallback |
 | HarmonyOS arm64 (development) | H.264: OpenH264; AV1: SVT-AV1 | H.265: hardware OHCodec; H.264 / AV1: native decoding with OpenH264 / dav1d fallback |
 
-For native connections, pass `MiniRtcVideoCodec::H265` to `MiniRtcCreatePeerWithVideoCodec` to prefer HEVC Main (8-bit 4:2:0). To switch future connections to HEVC, call `MiniRtcUpdateConnectionParams` with `video_codec = MiniRtcVideoCodec::H265`, hardware acceleration enabled, and the desired TURN and desktop encoding modes. Each peer needs hardware HEVC encoding for its outgoing video streams and hardware HEVC decoding for its decoded-frame callback. Windows can use a hardware Media Foundation encoder and a D3D11-aware HEVC decoder such as the HEVC Video Extension, or NVENC/NVDEC in CUDA builds. macOS uses VideoToolbox and Linux uses NVENC/NVDEC. H.264 remains the default and the fallback for legacy peers. To use H.264 even when the remote peer prefers HEVC or AV1, pass `MiniRtcVideoCodec::H264Only`.
+For native connections, pass `MiniRtcVideoCodecH265` to `MiniRtcCreatePeerWithVideoCodec` to prefer HEVC Main (8-bit 4:2:0). To switch future connections to HEVC, call `MiniRtcUpdateConnectionParams` with `video_codec = MiniRtcVideoCodecH265`, hardware acceleration enabled, and the desired TURN and desktop encoding modes. Each peer needs hardware HEVC encoding for its outgoing video streams and hardware HEVC decoding for its decoded-frame callback. Windows can use a hardware Media Foundation encoder and a D3D11-aware HEVC decoder such as the HEVC Video Extension, or NVENC/NVDEC in CUDA builds. macOS uses VideoToolbox and Linux uses NVENC/NVDEC. H.264 remains the default and the fallback for legacy peers. To use H.264 even when the remote peer prefers HEVC or AV1, pass `MiniRtcVideoCodecH264Only`.
 
 The SVT-AV1 software encoder uses preset M10 in balanced mode above 60 FPS and M8 at lower targets. Frame-rate priority uses M10 and quality priority uses M8. M10 trades some compression efficiency for throughput. The achieved frame rate depends on scene content and CPU performance.
 
@@ -82,7 +82,7 @@ Xmake resolves dependencies on the first build. The result is `libminirtc.a` or 
 
 ## Integrate into an application
 
-Public functions, types, callbacks and unscoped enum values use the `MiniRtc` prefix. The header groups type/configuration definitions first, followed by lifecycle, signaling, stream, media, data, direct-session and utility functions. Consumers migrate to the new names and rebuild against the matching library.
+Public functions, types, callbacks and enum constants use the `MiniRtc` prefix. The header groups type/configuration definitions first, followed by lifecycle, signaling, stream, media, data, direct-session and utility functions. Consumers migrate to the new names and rebuild against the matching library.
 
 Public functions and data types are declared in `minirtc.h`, the header installed by the SDK. Use `MiniRtcConfigureLogging` for log callbacks and thresholds. Address parsing, join-rejection parsing, and Android JavaVM configuration are also available through this header.
 

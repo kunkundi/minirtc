@@ -8,11 +8,13 @@
 #define _PEER_CONNECTION_H_
 
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -26,11 +28,8 @@
 #include "minirtc_connection.h"
 #include "video_decoder_factory.h"
 #include "video_encoder_factory.h"
-#include "ws_client.h"
-#include "tracked_join.h"
-#include "reconnect_login.h"
+#include "signaling_client.h"
 #include "announcement_sync.h"
-#include "client_diagnostics.h"
 
 namespace minirtc {
 
@@ -58,7 +57,7 @@ typedef struct {
 
   std::string signaling_proxy;
   NetworkProxyPtr network_proxy;
-  const char* signal_server_ip;
+  std::string signal_server_ip;
   int signal_server_port;
   bool hardware_acceleration;
   bool native_video_output;
@@ -98,7 +97,11 @@ class PeerConnection {
   ~PeerConnection();
 
  public:
-  int Init(PeerConnectionParams params);
+  int Init(PeerConnectionParams params, std::function<int(const std::string&)> send = {});
+  int ReceiveSignaling(const std::string& message);
+  int StartIncomingSession(const std::string& remote, const std::string& ice,
+                           std::function<void(MiniRtcSessionEvent)> observe);
+  int UpdateExternalSignalStatus(MiniRtcSignalStatus status);
   int InitDirect(PeerConnectionParams params,
                  const MiniRtcDirectOptions& options);
   int StartDirect(bool offerer);
@@ -125,7 +128,6 @@ class PeerConnection {
 
   int Destroy();
 
-  MiniRtcSignalStatus GetSignalStatus();
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame, const char* stream_id);
   int RequestRemoteVideoKeyFrame(const std::string& remote_id, const char* stream_id);
@@ -162,7 +164,7 @@ class PeerConnection {
 
   void SetDiagnosticDirectory(const char* directory) { diagnostic_directory_ = directory; }
   void SetAnnouncementCacheDirectory(const char* path) {
-    announcements_ = std::make_unique<AnnouncementSync>(std::filesystem::u8path(path));
+    announcements_ = std::make_shared<AnnouncementSync>(std::filesystem::u8path(path));
   }
   int SendSignalMessage(const char* message, size_t size);
 
@@ -171,22 +173,21 @@ class PeerConnection {
 
  private:
   std::string diagnostic_directory_;
-  ClientDiagnostics diagnostics_;
-  int Login();
-  bool FailPendingOffer();
+  void LoggedIn(const nlohmann::json& message);
   int ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::string& message);
-  int SendJoinRequestLocked(const std::string& transmission_id);
-  void SetSignalStatus(MiniRtcSignalStatus signal_status);
+  SessionSignaling* Sessions() const { return signaling_ ? signaling_->Sessions() : external_sessions_.get(); }
 
-  void ProcessSignal(const std::string& signal);
-  bool ApplyTurnCredentials(const nlohmann::json& message);
-  bool BuildConnectionInfo(const nlohmann::json& message,
-                           const std::string& transmission_id,
-                           const std::string& remote_user_id,
-                           ConnectionInfo& info);
+  int DispatchSignal(const std::string& signal, nlohmann::json message);
+  void ProcessSignal(const nlohmann::json& message);
+  SessionSignaling::Callbacks SessionCallbacks();
+  void RemoteLeft(const std::string& remote);
+  bool Negotiate(const SessionNegotiation& setup, std::function<void(MiniRtcSessionEvent)> observe,
+                 const SessionSignaling::Binding& binding = {});
+  bool BuildConnectionInfo(const nlohmann::json& ice, const std::string& transmission_id,
+                           const std::string& remote_user_id, ConnectionInfo& info);
   bool IsTerminalConnectionStatus(MiniRtcConnectionStatus status) const;
   std::shared_ptr<ConnectionInterface> CreateManagedPeerConnection(
-      const std::string& remote_user_id, const ConnectionInfo& info);
+      const std::string& remote_user_id, const ConnectionInfo& info, std::function<void(MiniRtcSessionEvent)> observe);
   void RetirePeerConnection(
       const std::string& remote_user_id,
       const std::shared_ptr<ConnectionInterface>& connection,
@@ -197,11 +198,11 @@ class PeerConnection {
   enum class ConnectionOrigin { Join, Offer, Direct };
   std::shared_ptr<ConnectionInterface> ReplaceOrCreatePeerConnection(
       const std::string& remote_user_id, ConnectionOrigin origin,
-      const ConnectionInfo& info);
+      const ConnectionInfo& info, std::function<void(MiniRtcSessionEvent)> observe = {},
+      const SessionSignaling::Binding& binding = {});
   void QueueTransportCleanup(const std::shared_ptr<ConnectionInterface>& connection);
   void DrainConnectionStatuses(std::unique_lock<std::shared_mutex>& lock);
   void ClearPeerConnections(const char* reason);
-  void ReportSessions(bool replay_routes = false);
 
  private:
   void StartIceWorker();
@@ -214,12 +215,9 @@ class PeerConnection {
   void PushIceWorkMsg(const IceWorkMsg& msg);
 
  private:
-  std::string uri_ = "";
   std::string cfg_signal_server_ip_;
   std::string cfg_signal_server_port_;
-  std::optional<IceServerConfiguration> legacy_turn_config_;
   NetworkProxyPtr network_proxy_;
-  bool per_connection_ice_config_ = false;
   std::string cfg_hardware_acceleration_;
   std::string cfg_native_video_output_;
   std::string cfg_av1_encoding_;
@@ -233,19 +231,19 @@ class PeerConnection {
   int signal_server_port_ = 0;
   bool hardware_acceleration_ = false;
   bool native_video_output_ = false;
-  MiniRtcVideoCodec video_codec_ = MiniRtcVideoCodec::H264;
-  MiniRtcTurnMode turn_mode_ = MiniRtcTurnMode::MiniRtcTurnDisabled;
+  MiniRtcVideoCodec video_codec_ = MiniRtcVideoCodecH264;
+  MiniRtcTurnMode turn_mode_ = MiniRtcTurnDisabled;
   bool enable_srtp_ = true;
-  MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentType::ScreenContent;
-  MiniRtcVideoQuality video_quality_ = MiniRtcVideoQuality::MiniRtcVideoQualityHigh;
+  MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentTypeScreenContent;
+  MiniRtcVideoQuality video_quality_ = MiniRtcVideoQualityHigh;
   int video_frame_rate_ = 60;
   MiniRtcVideoDegradationPreference video_degradation_preference_ =
-      MiniRtcVideoDegradationPreference::MaintainResolution;
+      MiniRtcVideoDegradationPreferenceMaintainResolution;
   bool trickle_ice_ = true;
   bool reliable_ice_ = false;
   bool try_rejoin_with_turn_ = false;
   int reconnect_count_ = 0;
-  MiniRtcTraversalMode mode_ = MiniRtcTraversalMode::MiniRtcTraversalP2P;
+  MiniRtcTraversalMode mode_ = MiniRtcTraversalP2P;
 
   std::vector<int> video_payload_types_ = {rtp::PAYLOAD_TYPE::H264,
                                            rtp::PAYLOAD_TYPE::AV1};
@@ -253,35 +251,14 @@ class PeerConnection {
 
  private:
   std::shared_ptr<SystemClock> clock_ = nullptr;
-  std::shared_ptr<WsClient> ws_transport_ = nullptr;
+  std::shared_ptr<SignalingClient> signaling_;
+  std::shared_ptr<SessionSignaling> external_sessions_;
   std::shared_ptr<SignalSender> signal_sender_;
-  std::function<void(const std::string&)> on_receive_ws_msg_ = nullptr;
-  std::function<void(WsStatus)> on_ws_status_ = nullptr;
-  unsigned int ws_connection_id_ = 0;
-  bool offer_peer_ = false;
   std::string user_id_ = "";
-  std::string user_id_with_pwd_ = "";
-  ReconnectLogin reconnect_login_;
-  std::unique_ptr<AnnouncementSync> announcements_;
+  std::shared_ptr<AnnouncementSync> announcements_;
   std::string remote_user_id_ = "";
   std::string local_transmission_id_ = "";
-  std::string remote_transmission_id_ = "";
   std::vector<std::string> user_id_list_;
-  WsStatus ws_status_ = WsStatus::WsClosed;
-  MiniRtcSignalStatus signal_status_ = MiniRtcSignalStatus::MiniRtcSignalClosed;
-  std::mutex signal_status_mutex_;
-  std::optional<std::string> pending_join_transmission_id_;
-  TrackedJoin tracked_join_;
-  bool signal_status_seen_ = false;
-  bool join_delivery_enabled_ = false;  // signal_status_mutex_
-  uint64_t join_sequence_ = 0;
-  struct JoinAttempt {
-    std::string id;
-    std::chrono::steady_clock::time_point submitted;
-  };
-  std::map<std::string, JoinAttempt> outgoing_joins_;  // signal_status_mutex_
-  std::deque<std::string> received_delivery_ids_;  // signaling callback thread
-  std::atomic<bool> leave_{false};
   std::string sdp_without_cands_ = "";
 
  private:
@@ -302,6 +279,8 @@ class PeerConnection {
   MiniRtcOnNetStatusReport on_net_status_report_ = nullptr;
   void* user_data_ = nullptr;
 
+  // Shared with the sender while media/ICE callbacks drain on teardown.
+  std::shared_ptr<std::atomic<bool>> external_signal_ready_;
   bool inited_ = false;
   bool direct_ = false;
   bool direct_offerer_ = false;
@@ -347,23 +326,11 @@ class PeerConnection {
   std::deque<std::pair<MiniRtcConnectionStatus, std::string>> pending_statuses_;
   bool dispatching_statuses_ = false;
   bool destroying_ = false;
-  // A ticket precedes the join/offer that owns it.
-  std::unordered_map<std::string, nlohmann::json> pending_session_tickets_;
-  std::unordered_map<std::string, nlohmann::json> session_tickets_;
-  std::unordered_set<std::string> connected_peers_;
-  std::unordered_map<std::string, nlohmann::json> session_routes_;
-
-  std::unordered_set<std::string> internal_signal_types_{
-      "session_ticket", "session_resumed",
-      "login",
+  const std::unordered_set<std::string> internal_signal_types_{
       "transmission_id",
-      "user_join_transmission",
-      "user_leave_transmission",
-      "offer",
       "answer",
       "new_candidate",
-      "new_candidate_mid",
-      "turn_credentials"};
+      "new_candidate_mid"};
 };
 }  // namespace minirtc
 

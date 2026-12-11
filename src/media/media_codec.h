@@ -90,14 +90,14 @@ class MediaCodecConfig {
         max_frame_rate(MINIRTC_MAX_FRAME_RATE),
         key_frame_interval(MINIRTC_KEY_FRAME_INTERVAL),
         max_payload_size(MINIRTC_MAX_PAYLOAD_SIZE),
-        video_content_type(MiniRtcVideoContentType::ScreenContent),
+        video_content_type(MiniRtcVideoContentTypeScreenContent),
         video_degradation_preference(
-            MiniRtcVideoDegradationPreference::MaintainResolution) {}
+            MiniRtcVideoDegradationPreferenceMaintainResolution) {}
   ~MediaCodecConfig() {}
 
   bool UseDesktopRealtimeRateControl() const {
     return desktop_realtime_rate_control &&
-           video_content_type == MiniRtcVideoContentType::ScreenContent;
+           video_content_type == MiniRtcVideoContentTypeScreenContent;
   }
 
   bool desktop_realtime_rate_control = true;

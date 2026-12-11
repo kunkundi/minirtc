@@ -21,7 +21,7 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
       info_(info),
       media_stream_ids_(media_stream_ids),
       callbacks_(callbacks) {
-  if (info_.video_codec == MiniRtcVideoCodec::H264Only) {
+  if (info_.video_codec == MiniRtcVideoCodecH264Only) {
     video_payload_types_ = {rtp::H264};
     return;
   }
@@ -35,9 +35,9 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
       (!sends_video ||
        VideoEncoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265))) {
     video_payload_types_.push_back(rtp::H265);
-    if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
+    if (info_.video_codec == MiniRtcVideoCodecH265) preferred_video_pt_ = rtp::H265;
   }
-  if (info_.video_codec == MiniRtcVideoCodec::AV1) preferred_video_pt_ = rtp::AV1;
+  if (info_.video_codec == MiniRtcVideoCodecAV1) preferred_video_pt_ = rtp::AV1;
 }
 
 MiniRtcConnection::~MiniRtcConnection() {}
@@ -47,15 +47,15 @@ int MiniRtcConnection::Init() {
                                  const std::string& user_id) {
     if (info_.direct_policy.enabled() && ice_status == "ready") return;
     if ("connecting" == ice_status) {
-      callbacks_.on_connection_status(MiniRtcConnectionStatus::MiniRtcConnectionConnecting,
+      callbacks_.on_connection_status(MiniRtcConnectionConnecting,
                                       user_id.data(), user_id.size(),
                                       callbacks_.user_data);
     } else if ("gathering" == ice_status) {
-      callbacks_.on_connection_status(MiniRtcConnectionStatus::MiniRtcConnectionGathering,
+      callbacks_.on_connection_status(MiniRtcConnectionGathering,
                                       user_id.data(), user_id.size(),
                                       callbacks_.user_data);
     } else if ("disconnected" == ice_status) {
-      callbacks_.on_connection_status(MiniRtcConnectionStatus::MiniRtcConnectionDisconnected,
+      callbacks_.on_connection_status(MiniRtcConnectionDisconnected,
                                       user_id.data(), user_id.size(),
                                       callbacks_.user_data);
     } else if ("connected" == ice_status) {
@@ -70,13 +70,13 @@ int MiniRtcConnection::Init() {
       is_ice_transport_ready_ = true;
       b_force_i_frame_ = true;
       LOG_INFO("Ice ready");
-      callbacks_.on_connection_status(MiniRtcConnectionStatus::MiniRtcConnectionConnected,
+      callbacks_.on_connection_status(MiniRtcConnectionConnected,
                                       user_id.data(), user_id.size(),
                                       callbacks_.user_data);
     } else if ("closed" == ice_status) {
       is_ice_transport_ready_ = false;
       LOG_INFO("Ice closed");
-      callbacks_.on_connection_status(MiniRtcConnectionStatus::MiniRtcConnectionClosed, user_id.data(),
+      callbacks_.on_connection_status(MiniRtcConnectionClosed, user_id.data(),
                                       user_id.size(), callbacks_.user_data);
     } else if ("proxy_relay_unavailable" == ice_status) {
       is_ice_transport_ready_ = false;
@@ -95,7 +95,7 @@ int MiniRtcConnection::Init() {
       //         "Ice failed, destroy ice agent and rereate it with TURN
       //         enabled");
 
-      //     info_.turn_mode = MiniRtcTurnMode::TurnAutoUdpTcp;
+      //     info_.turn_mode = MiniRtcTurnAutoUdpTcp;
       //     info_.reliable_ice = false;
 
       //     if (offer_peer_) {
@@ -109,7 +109,7 @@ int MiniRtcConnection::Init() {
       //   }
       // } else {
       LOG_INFO("Ice failed");
-      callbacks_.on_connection_status(MiniRtcConnectionStatus::MiniRtcConnectionFailed, user_id.data(),
+      callbacks_.on_connection_status(MiniRtcConnectionFailed, user_id.data(),
                                       user_id.size(), callbacks_.user_data);
       // }
     } else {

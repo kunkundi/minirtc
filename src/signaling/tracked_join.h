@@ -14,24 +14,23 @@
 
 namespace minirtc {
 
-// All transitions are serialized by PeerConnection::signal_status_mutex_.
+// All transitions are serialized by the session signaling mutex.
 struct TrackedJoin {
   using Clock = std::chrono::steady_clock;
-  using Phase = MiniRtcJoinProgress;
 
   uint64_t id = 0;
   std::string target;
   Clock::time_point deadline{};
-  Phase phase = Phase::Unknown;
+  MiniRtcJoinProgress phase = MiniRtcJoinProgressUnknown;
   bool submitted = false;
   Clock::time_point started{};
 
   bool WaitingForOffer() const {
-    return phase == Phase::Submitted || phase == Phase::Received;
+    return phase == MiniRtcJoinProgressSubmitted || phase == MiniRtcJoinProgressReceived;
   }
 
   bool Waiting() const {
-    return phase == Phase::WaitingForLogin || WaitingForOffer();
+    return phase == MiniRtcJoinProgressWaitingForLogin || WaitingForOffer();
   }
 
   int64_t ElapsedMs() const {
@@ -40,14 +39,14 @@ struct TrackedJoin {
 
   bool AcceptsOffer(const std::string& remote, Clock::time_point now = Clock::now()) {
     Poll(now);
-    return !id || (target == remote && (WaitingForOffer() || phase == Phase::Negotiating));
+    return !id || (target == remote && (WaitingForOffer() || phase == MiniRtcJoinProgressNegotiating));
   }
 
-  Phase Poll(Clock::time_point now = Clock::now()) {
+  MiniRtcJoinProgress Poll(Clock::time_point now = Clock::now()) {
     if (now >= deadline) {
-      if (phase == Phase::WaitingForLogin) phase = Phase::LoginTimeout;
-      else if (phase == Phase::Submitted) phase = Phase::ResponseTimeout;
-      else if (phase == Phase::Received) phase = Phase::ReceivedTimeout;
+      if (phase == MiniRtcJoinProgressWaitingForLogin) phase = MiniRtcJoinProgressLoginTimeout;
+      else if (phase == MiniRtcJoinProgressSubmitted) phase = MiniRtcJoinProgressResponseTimeout;
+      else if (phase == MiniRtcJoinProgressReceived) phase = MiniRtcJoinProgressReceivedTimeout;
     }
     return phase;
   }

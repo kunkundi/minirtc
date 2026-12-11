@@ -172,7 +172,7 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       !ConnectionIceConfigFresh(info_)) {
     LOG_WARN("ICE credentials expired before data connection creation");
     callbacks_.on_connection_status(
-        MiniRtcConnectionStatus::MiniRtcConnectionFailed, info_.remote_user_id.data(),
+        MiniRtcConnectionFailed, info_.remote_user_id.data(),
         info_.remote_user_id.size(), callbacks_.user_data);
     return;
   }
@@ -403,7 +403,7 @@ DataChannelConnection::CreateDataChannelConnection(
   const bool forced = MiniRtcIsRelayOnly(info_.turn_mode);
   if (!ConnectionIceConfigFresh(info_) || (forced && relays.empty())) {
     callbacks_.on_connection_status(
-        MiniRtcConnectionStatus::MiniRtcConnectionFailed, remote_user_id.data(), remote_user_id.size(),
+        MiniRtcConnectionFailed, remote_user_id.data(), remote_user_id.size(),
         callbacks_.user_data);
     return nullptr;
   }
@@ -418,7 +418,7 @@ DataChannelConnection::CreateDataChannelConnection(
   auto dc_transport = std::make_shared<DataChannelTransport>(
       clock, peer_connection, info_.user_id, remote_user_id, offer_peer_,
       callbacks_.on_selected_route,
-      info_.video_content_type == MiniRtcVideoContentType::ScreenContent
+      info_.video_content_type == MiniRtcVideoContentTypeScreenContent
           ? kMaxScreenNetworkBitrateBps : kDefaultMaxNetworkBitrateBps);
   peer_connection->onIceStateChange(
       [weak = make_weak_ptr(dc_transport)](::rtc::PeerConnection::IceState state) {
@@ -496,11 +496,11 @@ DataChannelConnection::CreateDataChannelConnection(
         MiniRtcConnectionStatus ice_state;
         switch (state) {
           case ::rtc::PeerConnection::State::New:
-            ice_state = MiniRtcConnectionStatus::MiniRtcConnectionConnecting;
+            ice_state = MiniRtcConnectionConnecting;
             LOG_INFO("PeerConnection state: New");
             break;
           case ::rtc::PeerConnection::State::Connecting:
-            ice_state = MiniRtcConnectionStatus::MiniRtcConnectionConnecting;
+            ice_state = MiniRtcConnectionConnecting;
             dc_ready_ = false;
             LOG_INFO("PeerConnection state: Checking");
             break;
@@ -510,26 +510,26 @@ DataChannelConnection::CreateDataChannelConnection(
             if (!dc_transport_ || !dc_transport_->IsControlChannelOpen() ||
                 dc_ready_.exchange(true))
               return;
-            ice_state = MiniRtcConnectionStatus::MiniRtcConnectionConnected;
+            ice_state = MiniRtcConnectionConnected;
             LOG_INFO("PeerConnection state: Connected");
             break;
           case ::rtc::PeerConnection::State::Disconnected:
-            ice_state = MiniRtcConnectionStatus::MiniRtcConnectionDisconnected;
+            ice_state = MiniRtcConnectionDisconnected;
             dc_ready_ = false;
             LOG_INFO("PeerConnection state: Disconnected");
             break;
           case ::rtc::PeerConnection::State::Failed:
-            ice_state = MiniRtcConnectionStatus::MiniRtcConnectionFailed;
+            ice_state = MiniRtcConnectionFailed;
             dc_ready_ = false;
             LOG_ERROR("PeerConnection state: Failed");
             break;
           case ::rtc::PeerConnection::State::Closed:
-            ice_state = MiniRtcConnectionStatus::MiniRtcConnectionClosed;
+            ice_state = MiniRtcConnectionClosed;
             dc_ready_ = false;
             LOG_INFO("PeerConnection state: Closed");
             break;
           default:
-            ice_state = MiniRtcConnectionStatus::MiniRtcConnectionFailed;
+            ice_state = MiniRtcConnectionFailed;
             LOG_FATAL("PeerConnection state: Unknown");
             break;
         }
@@ -565,11 +565,11 @@ DataChannelConnection::CreateDataChannelConnection(
 
   if (offer_peer_) {
     auto preferred_codec = info_.video_codec;
-    if (preferred_codec == MiniRtcVideoCodec::H265 &&
+    if (preferred_codec == MiniRtcVideoCodecH265 &&
         (!info_.hardware_acceleration || media_stream_ids_.video.empty() ||
          !VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
              VideoCodecType::H265))) {
-      preferred_codec = MiniRtcVideoCodec::H264;
+      preferred_codec = MiniRtcVideoCodecH264;
     }
     for (auto& video_stream_id : media_stream_ids_.video) {
       dc_transport->AddVideoStream(
@@ -602,7 +602,7 @@ DataChannelConnection::CreateDataChannelConnection(
               dc_ready_.exchange(true))
             return;
           callbacks_.on_connection_status(
-              MiniRtcConnectionStatus::MiniRtcConnectionConnected, remote_user_id.data(),
+              MiniRtcConnectionConnected, remote_user_id.data(),
               remote_user_id.size(), callbacks_.user_data);
         });
     dc_transport->AddDataStream("data-stream", control);
@@ -678,9 +678,9 @@ std::shared_ptr<Stream> DataChannelConnection::AddVideo(
     MiniRtcVideoCodec preferred_codec,
     const std::function<void(void)> onOpen) {
   auto video = ::rtc::Description::Video(cname);
-  if (preferred_codec == MiniRtcVideoCodec::AV1)
+  if (preferred_codec == MiniRtcVideoCodecAV1)
     video.addAV1Codec(rtp::AV1, "profile=0;level-idx=14;tier=0");
-  else if (preferred_codec == MiniRtcVideoCodec::H265)
+  else if (preferred_codec == MiniRtcVideoCodecH265)
     video.addH265Codec(rtp::H265,
                        "profile-id=1;tier-flag=0;level-id=153;tx-mode=SRST");
   video.addH264Codec(rtp::H264);

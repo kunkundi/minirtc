@@ -376,7 +376,7 @@ class AmfVideoEncoder final : public MediaCodec {
         !SetProperty(component, properties_.frame_size, AMFConstructSize(width, height)) ||
         !SetProperty(component, properties_.gop, amf_int64(gop)))
       return false;
-    if (config_.video_content_type == MiniRtcVideoContentType::ScreenContent)
+    if (config_.video_content_type == MiniRtcVideoContentTypeScreenContent)
       SetProperty(component, properties_.filler_data, false);
     // The capture GPU converter and libyuv's CPU path produce studio-range BT.601.
     const amf_int64 bt601 = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;

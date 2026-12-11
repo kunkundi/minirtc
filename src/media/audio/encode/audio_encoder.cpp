@@ -32,7 +32,7 @@ int AudioEncoder::Init(const MediaCodecConfig& config) {
   int err;
   // System playback should not get Opus's speech input filtering. Keep the
   // packet duration, bitrate policy, and negotiated FEC the same either way.
-  const int application = content_type_ == MiniRtcAudioContentType::SystemAudio
+  const int application = content_type_ == MiniRtcAudioContentTypeSystemAudio
                               ? OPUS_APPLICATION_AUDIO
                               : OPUS_APPLICATION_VOIP;
   opus_encoder_ = opus_encoder_create(sample_rate_, channel_num_, application,

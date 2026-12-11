@@ -170,7 +170,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     // encodeConfig.rcParams.constQP.qpInterP = 23;
     // encodeConfig.rcParams.constQP.qpInterB = 25;
     const bool desktop = initial_config_.video_content_type ==
-                         MiniRtcVideoContentType::ScreenContent;
+                         MiniRtcVideoContentTypeScreenContent;
     const bool single_pass = initial_config_.UseDesktopRealtimeRateControl();
     if (desktop) {
       encodeConfig.rcParams.multiPass = single_pass ? NV_ENC_MULTI_PASS_DISABLED

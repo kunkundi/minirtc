@@ -134,7 +134,7 @@ void WebVideoLimits::ApplyTo(MediaCodecConfig& config) const {
   config.max_frame_rate =
       FrameRate(config.max_frame_rate, config.init_width, config.init_height,
                 config.video_degradation_preference ==
-                    MiniRtcVideoDegradationPreference::MaintainResolution);
+                    MiniRtcVideoDegradationPreferenceMaintainResolution);
   const auto size = Resolution(config.init_width, config.init_height,
                                config.max_frame_rate, {}, kMaxVideoPixels);
   config.init_width = size.first;

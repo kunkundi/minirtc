@@ -14,7 +14,7 @@
 
 namespace minirtc {
 
-// Owned by one PeerConnection and used only on its signaling thread. The
+// Owned by one registration and used only on its signaling thread. The
 // endpoint is fixed for that instance; no bearer secrets are written to disk.
 class ReconnectLogin {
  public:

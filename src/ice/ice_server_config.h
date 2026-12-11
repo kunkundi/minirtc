@@ -161,9 +161,9 @@ inline bool ParseIceServerConfiguration(const nlohmann::json& ice,
 
 inline bool IceTurnTransportAllowed(const IceServerEndpoint& server,
                                     MiniRtcTurnMode mode) {
-  return server.turn && MiniRtcIsValidTurnMode(mode) && mode != MiniRtcTurnMode::MiniRtcTurnDisabled &&
-         (mode != MiniRtcTurnMode::MiniRtcTurnForceUdp || !server.tcp) &&
-         (mode != MiniRtcTurnMode::MiniRtcTurnForceTcp || server.tcp);
+  return server.turn && MiniRtcIsValidTurnMode(mode) && mode != MiniRtcTurnDisabled &&
+         (mode != MiniRtcTurnForceUdp || !server.tcp) &&
+         (mode != MiniRtcTurnForceTcp || server.tcp);
 }
 
 }  // namespace minirtc

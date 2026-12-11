@@ -68,7 +68,7 @@ void DataChannelTransport::SetVideoConfig(
   media_config_.video_content_type = video_content_type;
   media_config_.desktop_realtime_rate_control = desktop_realtime_rate_control;
   media_config_.video_degradation_preference = video_degradation_preference;
-  media_config_.max_bitrate = video_content_type == MiniRtcVideoContentType::ScreenContent
+  media_config_.max_bitrate = video_content_type == MiniRtcVideoContentTypeScreenContent
       ? kMaxScreenEncoderBitrateBps : kDefaultMaxEncoderBitrateBps;
   media_config_.init_bitrate = media_config_.average_bitrate =
       media_handler_->Budget().video_bps;
@@ -77,7 +77,7 @@ void DataChannelTransport::SetVideoConfig(
   // Quality priority lets large desktop updates drain while capture is paused.
   media_handler_->SetFrameDeadline(
       video_degradation_preference ==
-              MiniRtcVideoDegradationPreference::MaintainResolution
+              MiniRtcVideoDegradationPreferenceMaintainResolution
           ? 1000
           : 250);
   resolution_adapter_ = std::make_unique<ResolutionAdapter>(
@@ -90,7 +90,7 @@ int DataChannelTransport::UpdateVideoSettings(
     MiniRtcVideoDegradationPreference preference) {
   if (quality < MiniRtcVideoQualityLow || quality > MiniRtcVideoQualityHigh ||
       !minirtc::IsLiveVideoFrameRate(frame_rate) ||
-      preference > MiniRtcVideoDegradationPreference::Balanced)
+      preference > MiniRtcVideoDegradationPreferenceBalanced)
     return -1;
   std::future<int> result;
   {
@@ -140,7 +140,7 @@ int DataChannelTransport::UpdateVideoSettings(
           self->media_config_ = config;
           self->video_quality_ = quality;
           self->media_handler_->SetFrameDeadline(
-              preference == MiniRtcVideoDegradationPreference::MaintainResolution
+              preference == MiniRtcVideoDegradationPreferenceMaintainResolution
                   ? 1000
                   : 250);
           for (auto& [stream, codec] : encoders) {
@@ -301,7 +301,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     const auto now_ms = self->clock_->CurrentTimeMs();
     const bool keep_resolution =
         self->media_config_.video_degradation_preference ==
-        MiniRtcVideoDegradationPreference::MaintainResolution;
+        MiniRtcVideoDegradationPreferenceMaintainResolution;
     const int fps_limit = stream->video_limits_.FrameRate(
         std::min(self->media_config_.max_frame_rate, budget.max_fps),
         raw_frame.Width(), raw_frame.Height(), keep_resolution);

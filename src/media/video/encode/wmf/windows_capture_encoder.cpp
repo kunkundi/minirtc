@@ -107,7 +107,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
   }
   std::function<void()> PrepareFrameRateLimitUpdate(int fps) override {
     if (!using_capture_adapter_ || using_amf_ || fps <= 0 || fps > 240 ||
-        config_.video_content_type != MiniRtcVideoContentType::ScreenContent ||
+        config_.video_content_type != MiniRtcVideoContentTypeScreenContent ||
         (codec_ != VideoCodecType::H264 && codec_ != VideoCodecType::H265) ||
         D3D11AdapterVendorId(observed_device_.Get()) != kIntelAdapterVendorId)
       return {};

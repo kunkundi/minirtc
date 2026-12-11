@@ -20,9 +20,9 @@ class ResolutionAdapter {
  public:
   ResolutionAdapter(MiniRtcVideoQuality video_quality, int video_frame_rate,
                     MiniRtcVideoContentType video_content_type =
-                        MiniRtcVideoContentType::ScreenContent,
+                        MiniRtcVideoContentTypeScreenContent,
                     MiniRtcVideoDegradationPreference video_degradation_preference =
-                        MiniRtcVideoDegradationPreference::MaintainResolution,
+                        MiniRtcVideoDegradationPreferenceMaintainResolution,
                     bool hevc = false);
   ~ResolutionAdapter();
 

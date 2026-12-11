@@ -18,6 +18,7 @@
 #include "bitrate_limits.h"
 #include "ice_server_config.h"
 #include "minirtc.h"
+#include "signaling.h"
 
 namespace minirtc {
 
@@ -34,7 +35,6 @@ struct ConnectionInfo {
   DirectIcePolicy direct_policy;
   std::function<void(MiniRtcDirectError)> direct_error;
   std::optional<IceServerConfiguration> ice_config;
-  std::string route_generation;
   std::string transmission_id;
   std::string user_id;
   std::string remote_user_id;
@@ -46,7 +46,7 @@ struct ConnectionInfo {
   MiniRtcTurnMode turn_mode;
   bool enable_srtp;
   MiniRtcVideoContentType video_content_type;
-  MiniRtcVideoCodec video_codec = MiniRtcVideoCodec::H264;
+  MiniRtcVideoCodec video_codec = MiniRtcVideoCodecH264;
   MiniRtcVideoQuality video_quality;
   int video_frame_rate;
   MiniRtcVideoDegradationPreference video_degradation_preference;
@@ -98,6 +98,8 @@ struct IceWorkMsg {
 
 class ConnectionInterface {
  public:
+  // Set once before Init. Invoked only after verifying this transport is current.
+  std::function<void(MiniRtcSessionEvent)> observe_session;
   ConnectionInterface() {}
   virtual ~ConnectionInterface() {}
 

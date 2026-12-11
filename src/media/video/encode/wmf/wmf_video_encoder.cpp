@@ -438,7 +438,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, vendor, ARRAYSIZE(vendor), nullptr));
     const bool is_quick_sync = has_vendor && _wcsicmp(vendor, L"VEN_8086") == 0;
     const bool screen_content =
-        config_.video_content_type == MiniRtcVideoContentType::ScreenContent;
+        config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
     quick_sync_desktop_ = is_quick_sync && screen_content &&
         (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265);
     // Intel AVC can truncate large frames and HEVC can reject them with a
@@ -508,13 +508,13 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     ULONG quality_vs_speed = 0;
     if (applied_tuning && quick_sync_desktop_) {
       switch (config_.video_degradation_preference) {
-        case MiniRtcVideoDegradationPreference::MaintainResolution:
+        case MiniRtcVideoDegradationPreferenceMaintainResolution:
           quality_vs_speed = 100;
           break;
-        case MiniRtcVideoDegradationPreference::Balanced:
+        case MiniRtcVideoDegradationPreferenceBalanced:
           quality_vs_speed = codec_ == VideoCodecType::H265 ? 75 : 50;
           break;
-        case MiniRtcVideoDegradationPreference::MaintainFrameRate:
+        case MiniRtcVideoDegradationPreferenceMaintainFrameRate:
           break;
       }
     }
@@ -528,7 +528,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
 
     const bool limit_references = applied_reference_limit && quick_sync_desktop_ &&
         codec_ == VideoCodecType::H265 &&
-        config_.video_degradation_preference == MiniRtcVideoDegradationPreference::Balanced;
+        config_.video_degradation_preference == MiniRtcVideoDegradationPreferenceBalanced;
     const auto set_reference_limit = [&] {
       *applied_reference_limit =
           SetUint(api_.Get(), CODECAPI_AVEncVideoMaxNumRefFrame, 1) == S_OK;
@@ -562,8 +562,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     quality_fps_limit_ = 0;
     const auto preference = config_.video_degradation_preference;
     if (applied_tuning && quick_sync_desktop_ && cadence_changes_supported_ &&
-        (preference == MiniRtcVideoDegradationPreference::MaintainResolution ||
-         (preference == MiniRtcVideoDegradationPreference::Balanced && codec_ == VideoCodecType::H265))) {
+        (preference == MiniRtcVideoDegradationPreferenceMaintainResolution ||
+         (preference == MiniRtcVideoDegradationPreferenceBalanced && codec_ == VideoCodecType::H265))) {
       quality_fps_limit_ = FrameRateForBitrate(config_.init_bitrate);
       if (quality_fps_limit_ < config_.max_frame_rate) *applied_tuning = true;
     }
@@ -980,7 +980,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     // Keep screen text legible by reserving bits per pixel per picture.
     // Use coarse frame-rate steps and require headroom to step back up.
     const bool balanced = config_.video_degradation_preference ==
-                          MiniRtcVideoDegradationPreference::Balanced;
+                          MiniRtcVideoDegradationPreferenceBalanced;
     // Balanced spatial probes need 30 delivered fps. Leave room for a few
     // captures that miss their deadline or wait behind an IDR.
     const int minimum = std::min(config_.max_frame_rate, balanced ? 36 : 15);
@@ -1005,7 +1005,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     // Intel budgets bits per picture using the negotiated media type. Use
     // coarse steps so small variations in admission don't restart the MFT.
     int candidate = FrameRateCeiling();
-    if (config_.video_degradation_preference == MiniRtcVideoDegradationPreference::Balanced)
+    if (config_.video_degradation_preference == MiniRtcVideoDegradationPreferenceBalanced)
       return candidate;
     while (candidate > 15 && fps * 3 <= candidate * 2)
       candidate = std::max(15, (candidate + 1) / 2);
@@ -1015,7 +1015,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   void ObserveInputFrameRate(int fps) {
     if (!quick_sync_desktop_ || !cadence_changes_supported_ ||
         config_.video_degradation_preference !=
-            MiniRtcVideoDegradationPreference::MaintainResolution) return;
+            MiniRtcVideoDegradationPreferenceMaintainResolution) return;
     int candidate = NominalFrameRateForInput(fps);
     if (fps < 10 || (candidate > streaming_fps_ && fps * 2 < streaming_fps_ * 3 &&
                      fps * 10 < FrameRateCeiling() * 9))
@@ -1044,7 +1044,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (quick_sync_desktop_ && cadence_changes_supported_ &&
         (streaming_fps_ > FrameRateCeiling() ||
          (config_.video_degradation_preference !=
-              MiniRtcVideoDegradationPreference::MaintainResolution &&
+              MiniRtcVideoDegradationPreferenceMaintainResolution &&
           streaming_fps_ != FrameRateCeiling()))) {
       candidate_fps_ = FrameRateCeiling();
       return true;

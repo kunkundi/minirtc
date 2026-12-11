@@ -1,3 +1,4 @@
+#define MINIRTC_TURN_INLINE
 #include "minirtc_inner.h"
 #include "video_frame_rate.h"
 
@@ -17,8 +18,8 @@ using nlohmann::json;
 namespace {
 
 bool IsValidDesktopEncodingMode(MiniRtcDesktopEncodingMode mode) {
-  return mode == MiniRtcDesktopEncodingMode::LowLoad ||
-         mode == MiniRtcDesktopEncodingMode::EncoderDefault;
+  return mode == MiniRtcDesktopEncodingModeLowLoad ||
+         mode == MiniRtcDesktopEncodingModeEncoderDefault;
 }
 
 bool IsValidAudioFrameInput(const MiniRtcAudioFrame* audio_frame) {
@@ -34,12 +35,12 @@ MiniRtcPeerPtr* MiniRtcCreatePeer(const MiniRtcParams* params) {
 MiniRtcPeerPtr* MiniRtcCreatePeerWithLogDirectory(const MiniRtcParams* params,
                                                  const char* log_directory) {
   return MiniRtcCreatePeerWithVideoCodec(params, log_directory,
-      params && params->av1_encoding ? MiniRtcVideoCodec::AV1 : MiniRtcVideoCodec::H264);
+      params && params->av1_encoding ? MiniRtcVideoCodecAV1 : MiniRtcVideoCodecH264);
 }
 
 MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
     const char* log_directory, MiniRtcVideoCodec codec) {
-  if (codec > MiniRtcVideoCodec::H264Only) return nullptr;
+  if (codec > MiniRtcVideoCodecH264Only) return nullptr;
   if (!params) {
     std::cerr << "Params is null" << std::endl;
     return nullptr;
@@ -220,7 +221,7 @@ int MiniRtcStartTrackedJoin(MiniRtcPeerPtr* peer, const char* target,
 
 MiniRtcJoinProgress MiniRtcPollTrackedJoin(MiniRtcPeerPtr* peer, uint64_t attempt_id) {
   return peer && peer->peer_connection ? peer->peer_connection->PollJoin(attempt_id)
-                                       : MiniRtcJoinProgress::Unknown;
+                                       : MiniRtcJoinProgressUnknown;
 }
 
 void MiniRtcCancelTrackedJoin(MiniRtcPeerPtr* peer, uint64_t attempt_id) {
@@ -232,7 +233,7 @@ int MiniRtcUpdateConnectionSettings(MiniRtcPeerPtr* peer_ptr,
                                     bool av1_encoding,
                                     MiniRtcTurnMode turn_mode) {
   return MiniRtcUpdateConnectionSettingsWithCodec(peer_ptr, hardware_acceleration,
-      av1_encoding ? MiniRtcVideoCodec::AV1 : MiniRtcVideoCodec::H264, turn_mode);
+      av1_encoding ? MiniRtcVideoCodecAV1 : MiniRtcVideoCodecH264, turn_mode);
 }
 
 int MiniRtcUpdateConnectionSettingsWithCodec(MiniRtcPeerPtr* peer_ptr,
@@ -249,7 +250,7 @@ int MiniRtcUpdateConnectionParams(MiniRtcPeerPtr* peer, const MiniRtcConnectionP
       !IsValidDesktopEncodingMode(params->desktop_encoding_mode)) return -1;
   return peer->peer_connection->UpdateConnectionSettings(
       params->hardware_acceleration, params->video_codec, params->turn_mode,
-      params->desktop_encoding_mode == MiniRtcDesktopEncodingMode::LowLoad);
+      params->desktop_encoding_mode == MiniRtcDesktopEncodingModeLowLoad);
 }
 
 int MiniRtcLeaveConnection(MiniRtcPeerPtr* peer_ptr,
@@ -285,15 +286,15 @@ int MiniRtcAddVideoStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id) {
 
 int MiniRtcAddAudioStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id) {
   return MiniRtcAddAudioStreamWithContentType(peer_ptr, stream_id,
-                                              MiniRtcAudioContentType::Speech);
+                                              MiniRtcAudioContentTypeSpeech);
 }
 
 int MiniRtcAddAudioStreamWithContentType(MiniRtcPeerPtr* peer_ptr,
                                          const char* stream_id,
                                          MiniRtcAudioContentType content_type) {
   if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
-      (content_type != MiniRtcAudioContentType::Speech &&
-       content_type != MiniRtcAudioContentType::SystemAudio)) {
+      (content_type != MiniRtcAudioContentTypeSpeech &&
+       content_type != MiniRtcAudioContentTypeSystemAudio)) {
     return -1;
   }
   return peer_ptr->peer_connection->AddAudioStream(stream_id, content_type);
@@ -353,7 +354,7 @@ int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
       !remote_id_size || quality < MiniRtcVideoQualityLow ||
       quality > MiniRtcVideoQualityHigh ||
       !minirtc::IsLiveVideoFrameRate(frame_rate) ||
-      preference > MiniRtcVideoDegradationPreference::Balanced)
+      preference > MiniRtcVideoDegradationPreferenceBalanced)
     return -1;
   return peer_ptr->peer_connection->UpdateVideoSettings(
       std::string(remote_id, remote_id_size), quality, frame_rate, preference);
