@@ -30,11 +30,9 @@ int AudioEncoder::Init(const MediaCodecConfig& config) {
     opus_encoder_ = nullptr;
   }
   int err;
-  // System playback should not get Opus's speech input filtering. Keep the
-  // packet duration, bitrate policy, and negotiated FEC the same either way.
-  const int application = content_type_ == MiniRtcAudioContentTypeSystemAudio
-                              ? OPUS_APPLICATION_AUDIO
-                              : OPUS_APPLICATION_VOIP;
+  const bool system_audio = content_type_ == MiniRtcAudioContentTypeSystemAudio;
+  const int application =
+      system_audio ? OPUS_APPLICATION_AUDIO : OPUS_APPLICATION_VOIP;
   opus_encoder_ = opus_encoder_create(sample_rate_, channel_num_, application,
                                       &err);
   if (err != OPUS_OK || opus_encoder_ == nullptr) {
@@ -42,11 +40,13 @@ int AudioEncoder::Init(const MediaCodecConfig& config) {
     return -1;
   }
 
+  // Opus FEC mode 2 lets music use CELT while retaining in-band FEC for
+  // speech. Mode 1 can force mixed playback into SILK/hybrid for redundancy.
+  const int fec_mode = config.audio_fec_enabled ? (system_audio ? 2 : 1) : 0;
   if (opus_encoder_ctl(opus_encoder_, OPUS_SET_LSB_DEPTH(16)) != OPUS_OK ||
       opus_encoder_ctl(opus_encoder_, OPUS_SET_EXPERT_FRAME_DURATION(
                                           OPUS_FRAMESIZE_10_MS)) != OPUS_OK ||
-      opus_encoder_ctl(opus_encoder_,
-                       OPUS_SET_INBAND_FEC(config.audio_fec_enabled ? 1 : 0)) !=
+      opus_encoder_ctl(opus_encoder_, OPUS_SET_INBAND_FEC(fec_mode)) !=
           OPUS_OK ||
       opus_encoder_ctl(opus_encoder_, OPUS_SET_PACKET_LOSS_PERC(
                                           config.audio_fec_enabled ? 10 : 0)) !=
