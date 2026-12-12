@@ -30,15 +30,14 @@ class SessionSignaling;
 class SignalingSession : public std::enable_shared_from_this<SignalingSession> {
  public:
   void Activate();
-  void Disconnect();
-  void Observe(MiniRtcSessionEvent event);
+  bool Observe(MiniRtcSessionEvent event);
 
  private:
   friend class SessionSignaling;
   std::weak_ptr<SessionSignaling> owner_;
   std::string remote_, transmission_, route_generation_, route_;
   nlohmann::json ticket_;
-  uint64_t revision_ = 0;
+  uint64_t revision_ = 0, id_ = 0;
   bool accepting_ = true, activated_ = false, connected_ = false;
 };
 
@@ -54,16 +53,19 @@ class SessionSignaling : public std::enable_shared_from_this<SessionSignaling> {
   using Json = nlohmann::json;
   using Binding = std::shared_ptr<SignalingSession>;
   struct Callbacks {
+    // Registration-only alternative to local negotiation and leave callbacks.
+    std::function<int(const MiniRtcSessionSignal&)> route;
     // Commit the binding inside the owner's generation fence before publishing
-    // the new peer. Return true once an admission can be acknowledged.
-    std::function<bool(const SessionNegotiation&, const Binding&)> negotiate;
+    // the new peer.
+    std::function<void(const SessionNegotiation&, const Binding&)> negotiate;
     std::function<void(const std::string&, const std::string&)> leave;
     std::function<void()> verify_transport;
     std::function<void(const std::string&, MiniRtcConnectionStatus, const Json&)> rejected;
   };
   SessionSignaling(std::shared_ptr<SignalSender> sender, Callbacks callbacks);
   void LoggedIn(const std::string& device, const Json& login);
-  bool Receive(const Json& message);
+  bool Receive(const Json& message, const std::string& wire = {});
+  int ReportSessionEvent(uint64_t id, MiniRtcSessionEvent event);
   MiniRtcSignalStatus SetStatus(MiniRtcSignalStatus status);
   int Join(const std::string& target, uint64_t attempt_id, uint32_t timeout_ms);
   int Leave(const std::string& target);
@@ -80,6 +82,8 @@ class SessionSignaling : public std::enable_shared_from_this<SessionSignaling> {
   friend class SignalingSession;
   void ClearSessionsLocked();
   int DisconnectLocked(const std::string& transmission, const std::string& remote);
+  void Route(const Binding& session, MiniRtcSessionSignalType type, const std::string& data);
+  void Forward(const Json& message, const std::string& wire);
   bool ConsumeDelivery(const Json& message);
   void Reject(const Json& message);
   void StageTicket(const Json& message);

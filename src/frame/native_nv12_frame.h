@@ -14,7 +14,7 @@
 #include <mutex>
 #include <vector>
 
-#include "minirtc.h"
+#include "minirtc_types.h"
 
 namespace minirtc {
 

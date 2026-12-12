@@ -8,7 +8,7 @@
 #include <utility>
 
 #include "log.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "openh264_decoder.h"
 
 // #define SAVE_DECODED_NV12_STREAM

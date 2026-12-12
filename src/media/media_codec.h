@@ -26,7 +26,7 @@
 #include "encoded_frame.h"
 #include "log.h"
 #include "media_codec.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "raw_frame.h"
 #include "received_frame.h"
 #include "resolution_adapter/video_resolution_limit.h"

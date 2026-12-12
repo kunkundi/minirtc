@@ -11,6 +11,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -33,30 +34,12 @@
 
 namespace minirtc {
 
-typedef void (*MiniRtcOnReceiveBuffer)(const char*, size_t, const char*, const size_t,
-                                const char*, const size_t, void*);
-
-typedef void (*MiniRtcOnReceiveVideoFrame)(const MiniRtcVideoFrame* video_frame, const char*,
-                                    const size_t, const char*, const size_t,
-                                    void*);
-
-typedef void (*MiniRtcOnSignalStatus)(MiniRtcSignalStatus, const char*, const size_t, void*);
-
-typedef void (*MiniRtcOnConnectionStatus)(MiniRtcConnectionStatus, const char*, const size_t,
-                                   void*);
-
-typedef void (*MiniRtcOnNetStatusReport)(const char*, const size_t, MiniRtcTraversalMode,
-                                  const MiniRtcNetTrafficStats*, const char*,
-                                  const size_t, void*);
-
-typedef void (*MiniRtcOnSignalMessage)(const char*, size_t, void*);
-
 typedef struct {
   bool use_cfg_file;
-  const char* cfg_path;
+  std::string cfg_path;
 
   std::string signaling_proxy;
-  NetworkProxyPtr network_proxy;
+  std::shared_ptr<const NetworkProxy> network_proxy;
   std::string signal_server_ip;
   int signal_server_port;
   bool hardware_acceleration;
@@ -81,7 +64,7 @@ typedef struct {
   MiniRtcOnConnectionStatus on_connection_status;
   MiniRtcOnNetStatusReport on_net_status_report;
 
-  const char* user_id;
+  std::string user_id;
   void* user_data;
   MiniRtcOnSignalExchange on_signal_exchange;
   MiniRtcOnReceiveEncodedVideo on_receive_encoded_video;
@@ -97,7 +80,9 @@ class PeerConnection {
   ~PeerConnection();
 
  public:
-  int Init(PeerConnectionParams params, std::function<int(const std::string&)> send = {});
+  int Init(PeerConnectionParams params, std::function<int(const std::string&)> send = {},
+           MiniRtcOnSessionSignal route = nullptr);
+  int ReportSessionEvent(uint64_t id, MiniRtcSessionEvent event);
   int ReceiveSignaling(const std::string& message);
   int StartIncomingSession(const std::string& remote, const std::string& ice,
                            std::function<void(MiniRtcSessionEvent)> observe);
@@ -217,7 +202,7 @@ class PeerConnection {
  private:
   std::string cfg_signal_server_ip_;
   std::string cfg_signal_server_port_;
-  NetworkProxyPtr network_proxy_;
+  std::shared_ptr<const NetworkProxy> network_proxy_;
   std::string cfg_hardware_acceleration_;
   std::string cfg_native_video_output_;
   std::string cfg_av1_encoding_;
@@ -281,6 +266,7 @@ class PeerConnection {
 
   // Shared with the sender while media/ICE callbacks drain on teardown.
   std::shared_ptr<std::atomic<bool>> external_signal_ready_;
+  bool registration_only_ = false;
   bool inited_ = false;
   bool direct_ = false;
   bool direct_offerer_ = false;

@@ -10,7 +10,7 @@
 #include <chrono>
 #include <string>
 
-#include "minirtc.h"
+#include "minirtc_types.h"
 
 namespace minirtc {
 

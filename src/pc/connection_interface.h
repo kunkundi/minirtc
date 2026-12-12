@@ -17,7 +17,7 @@
 #include "direct_ice_policy.h"
 #include "bitrate_limits.h"
 #include "ice_server_config.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "signaling.h"
 
 namespace minirtc {

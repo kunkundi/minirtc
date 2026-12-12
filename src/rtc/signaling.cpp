@@ -11,6 +11,24 @@ namespace {
 constexpr size_t kMaxSignalBytes = 1024 * 1024;
 }
 
+int MiniRtcInitRegistration(MiniRtcPeerPtr* peer, MiniRtcOnSessionSignal route) {
+  if (!peer || !peer->peer_connection || !route) return -1;
+  try {
+    return peer->peer_connection->Init(peer->pc_params, {}, route);
+  } catch (...) {
+    return -1;
+  }
+}
+
+int MiniRtcReportSessionEvent(MiniRtcPeerPtr* peer, uint64_t id, MiniRtcSessionEvent event) {
+  if (!peer || !peer->peer_connection) return -1;
+  try {
+    return peer->peer_connection->ReportSessionEvent(id, event);
+  } catch (...) {
+    return -1;
+  }
+}
+
 int MiniRtcInitWithSignaling(MiniRtcPeerPtr* peer, const MiniRtcSignalingTransport* transport) {
   if (!peer || !peer->peer_connection || !transport || transport->struct_size < sizeof(*transport) ||
       !transport->send || !transport->local_id || !*transport->local_id ||

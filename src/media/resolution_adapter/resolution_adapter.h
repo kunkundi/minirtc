@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "raw_frame.h"
 #include "resolution_bitrate_limits.h"
 

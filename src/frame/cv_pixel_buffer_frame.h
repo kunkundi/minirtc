@@ -9,7 +9,7 @@
 
 #include <CoreVideo/CoreVideo.h>
 
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "sdr_color.h"
 
 namespace minirtc {

@@ -11,7 +11,7 @@
 #include <nlohmann/json.hpp>
 #include <string_view>
 
-#include "minirtc.h"
+#include "minirtc_types.h"
 
 namespace minirtc {
 

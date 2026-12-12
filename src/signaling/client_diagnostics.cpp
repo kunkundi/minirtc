@@ -24,7 +24,7 @@
 
 #include "direct_address.h"
 #include "log.h"
-#include "minirtc.h"
+#include "signaling.h"
 #include "signal_server_address.h"
 
 namespace minirtc {

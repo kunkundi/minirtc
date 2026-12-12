@@ -21,7 +21,7 @@
 #include "clock/system_clock.h"
 #include "media_channel.h"
 #include "media_codec.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "rtc/rtc.hpp"
 #include "rtc/websocket.hpp"
 #include "task_queue.h"

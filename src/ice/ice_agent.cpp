@@ -14,6 +14,7 @@
 #include "ice_server_resolver.h"
 #include "ice_utils.h"
 #include "log.h"
+#include "network_proxy.h"
 #include "nice/interfaces.h"
 #include "nice/punch.h"
 

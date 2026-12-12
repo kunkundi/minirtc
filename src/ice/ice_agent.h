@@ -26,7 +26,7 @@
 #include "dtls_handshake_timer.h"
 #include "glib.h"
 #include "ice_server_config.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "nat_traversal.h"
 #include "nice/agent.h"
 #include "punch_config.h"

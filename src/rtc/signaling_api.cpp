@@ -1,4 +1,4 @@
-#include "minirtc.h"
+#include "signaling.h"
 #include "join_failure.h"
 
 MiniRtcJoinFailure MiniRtcParseJoinFailure(const char* message, size_t size) {

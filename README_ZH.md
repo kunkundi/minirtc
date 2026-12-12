@@ -1,6 +1,6 @@
 # MiniRTC
 
-轻量级跨平台实时音视频传输库，为 [CrossDesk](https://github.com/kunkundi/crossdesk) 提供媒体编解码、P2P / TURN 连接、网络自适应和数据传输能力。应用负责采集、播放、渲染及业务协议，MiniRTC 负责传输链路。
+MiniRTC 是轻量级跨平台实时音视频传输引擎，支持相机视频、屏幕共享、语音、系统音频和应用数据。引擎负责媒体编解码、P2P / TURN 连接和网络自适应，应用负责采集、播放、渲染及业务协议。
 
 [English](README.md) · [公开 API](src/api/minirtc.h) · [CrossDesk](https://github.com/kunkundi/crossdesk) · [信令服务端](https://github.com/kunkundi/crossdesk-server)
 
@@ -86,9 +86,9 @@ xmake b minirtc
 
 ## 接入应用
 
-公开函数、类型、回调及全局枚举项统一使用 `MiniRtc` 前缀。头文件先定义类型与配置，再按生命周期、信令、流、媒体、数据、直连和辅助操作组织函数。调用方需迁移到新名称，并使用匹配的库重新构建。
+常规接入只需包含 [`<minirtc.h>`](src/api/minirtc.h)。它引入[公共类型与配置](src/api/minirtc_types.h)和[信令扩展](src/api/signaling.h)，并按功能组织 Peer 生命周期、流注册、媒体收发和直连接口。公开名称统一使用 `MiniRtc` 前缀。
 
-公开函数与数据类型统一声明在 `minirtc.h`，SDK 安装该头文件。日志回调和级别通过 `MiniRtcConfigureLogging` 配置，地址与连接拒绝解析、Android JavaVM 设置也通过该入口提供。
+只使用类型、配置或回调的模块可以单独包含 `<minirtc_types.h>`。创建 Peer 前即可通过 [`MiniRtcEstimateVideoBitrate`](docs/INTEGRATION.md#video-bitrate) 估算相机视频或屏幕共享的载荷码率。
 
 1. 清零 `MiniRtcParams`，填写信令地址、本机身份、编解码选项、TURN 模式、SRTP 和回调。
 2. 创建 Peer 并检查结果，在协商前注册视频、音频和数据流。
@@ -96,7 +96,7 @@ xmake b minirtc
 4. 加入远程会话，等待 `MiniRtcConnectionConnected` 后再发送帧或数据。
 5. 结束时停止应用侧采集和发送、退出会话，再销毁 Peer。
 
-从 [初始化示例与回调约定](docs/INTEGRATION.md#integration) 开始，并以 [公开头文件](src/api/minirtc.h) 为接口依据。当前调用路径要求三个状态 / 报告回调有效；`tests/` 中的旧示例不能作为现行接入教程。
+从 [初始化示例与回调约定](docs/INTEGRATION.md#integration) 开始，并以 [公开头文件](src/api/minirtc.h) 为接口依据。ID 会话的状态和网络报告回调按需设置。注册与媒体分属不同进程时，参见[入站会话分派](docs/INTEGRATION.md#registration)。
 
 <a id="frames"></a>
 

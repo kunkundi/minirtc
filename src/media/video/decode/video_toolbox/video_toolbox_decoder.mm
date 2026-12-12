@@ -16,7 +16,7 @@
 #include "av1_temporal_unit.h"
 #include "dav1d/dav1d_av1_decoder.h"
 #include "h26x_bitstream.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "native_video_frame.h"
 #include "cv_pixel_buffer_frame.h"
 

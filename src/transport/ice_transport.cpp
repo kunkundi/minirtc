@@ -638,8 +638,7 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     ice_transport_controller_->ResetTransportClockOffset();
     ice_transport_controller_->SetRelayPath(relay, host_direct);
   }
-  MiniRtcNetTrafficStats net_traffic_stats{};
-  net_traffic_stats.rtt_ms = -1;
+  auto net_traffic_stats = MiniRtcEmptyNetTrafficStats();
   net_traffic_stats.srtp_active = ice_transport_controller_ &&
                                 ice_transport_controller_->IsSrtpActive();
 

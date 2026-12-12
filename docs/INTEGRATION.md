@@ -87,14 +87,22 @@ xmake install -o build/install minirtc
 
 ## 接入流程
 
-公开头文件使用 C11 声明。C 和 C++ 调用方都使用带类型前缀的常量，例如 `MiniRtcVideoCodecH264`。C 调用方使用 `MiniRtcParams params = {0};` 初始化配置。依赖旧版作用域枚举的 C++ 源码需要改用这些常量。自行构造网络统计时，将 `rtt_ms` 显式设为 `-1` 表示尚无采样，零表示有效的 0 ms。详见[公开头文件](../src/api/minirtc.h)。
+常规接入只需包含 `<minirtc.h>`。手动分发 SDK 时，请将以下三个头文件放在同一目录。每个头文件都能独立用于 C11 和 C++17。
+
+| 头文件 | 适用场景 |
+| --- | --- |
+| [`minirtc.h`](../src/api/minirtc.h) | 创建和管理 Peer、注册流、收发媒体或数据、建立直连。已包含公共类型和信令扩展 |
+| [`minirtc_types.h`](../src/api/minirtc_types.h) | 定义配置、回调、媒体帧和网络统计，使用 TURN 模式与统计初始化辅助函数 |
+| [`signaling.h`](../src/api/signaling.h) | 管理内置信令、跟踪加入请求、接入外部信令或分派入站会话 |
+
+C 和 C++ 共用带类型前缀的常量，例如 `MiniRtcVideoCodecH264`。C 调用方使用 `MiniRtcParams params = {0};` 初始化配置。用 `MiniRtcEmptyNetTrafficStats()` 初始化网络统计。未采样的 `rtt_ms` 为 `-1`，零表示有效的 0 ms。
 
 1. 将 `MiniRtcParams` 清零，然后填写地址、媒体选项和回调。根据需要启用 TURN 和 SRTP。
 2. `MiniRtcCreatePeer(&params)` 创建实例；检查返回值。注册 `MiniRtcAddVideoStream`、`MiniRtcAddAudioStream` 和 `MiniRtcAddDataStream`，在会话协商前固定流名称。
 3. 调用 `MiniRtcInit(peer)` 启动异步信令连接。**返回 0 不表示登录成功**；以 `on_signal_status` 收到 `MiniRtcSignalConnected` 为准。
-4. 发起方使用 `MiniRtcJoinConnection(peer, "远端ID@密码")` 加入 CrossDesk 会话。`user_id` 是本地登录身份，不能用远端目标 ID 替代；具体身份注册与密码规则由信令服务决定。
+4. 发起方调用 `MiniRtcJoinConnection(peer, target_id)` 请求加入会话。`user_id` 是本地登录身份，`target_id` 是远端目标。两者的格式、注册和认证规则由信令服务决定。
 5. `on_connection_status` 收到 `MiniRtcConnectionConnected` 后，根据已注册的流名称发送媒体或数据。API 返回值不代表远端已收到内容。
-6. 退出会话调用 `MiniRtcLeaveConnection`；停止应用侧采集和发送任务，再用 `if (peer) MiniRtcDestroyPeer(&peer);` 销毁实例。销毁后指针置空。
+6. 退出会话调用 `MiniRtcLeaveConnection`；停止应用侧采集和发送任务，再用 `MiniRtcDestroyPeer(&peer);` 销毁实例。销毁后指针置空，重复销毁空指针安全。
 
 ### 初始化配置示例
 
@@ -141,12 +149,30 @@ MiniRtcParams MakeParams(const char* login_identity,
 
 `disable_receiver_padding_probing` 默认为 `false`，保留接收端填充探测。设为 `true` 时，每条原生连接在首个本地视频 RTP 包进入发送队列前不发送填充探测包；收到远端视频、发送音频或应用数据不会解除限制。本地视频开始发送后保留正常探测及静态画面时的 ALR 带宽恢复，视频暂停仍由暂停接口控制。该选项同时适用于直连和中继，不影响浏览器 WebRTC。INI 模式读取 `[bandwidth]` 下的同名布尔键，缺失或非法值为 `false`；创建连接后修改参数不影响已有连接。
 
+<a id="registration"></a>
+
+### 入站会话分派
+
+每个 peer 选择一种初始化方式。常规设备登录使用 `MiniRtcInit`，IP 直连使用 `MiniRtcInitDirectPeer`。只有需要分离注册与媒体时才创建以下两种 peer。
+
+1. 注册端用常规的 `MiniRtcParams` 创建 peer，调用 `MiniRtcInitRegistration(peer, route)`。无需注册流或启动 ICE 线程。库负责登录、投递回执、会话票据和重连上报。
+2. `route(signal, user_data)` 按顺序收到 `MiniRtcSessionSignal`。将所需字段复制到队列后立即返回 `0`。返回非零会中止本次接入。所有指针只在回调内有效。相同远端重新接入时会产生新的 `session_id`，旧编号的上报将被拒绝。
+3. 媒体端注册流，用 `signal->local_id` 和发送回调调用 `MiniRtcInitWithSignaling`。将出站信令按会话送回注册端，通过 `MiniRtcSendSignalMessage` 发出。按下表处理入站事件。
+
+| 事件 | 媒体端操作 |
+| --- | --- |
+| `MiniRtcSessionStart` | 将 `remote_id`、`data` 和 `size` 传给 `MiniRtcStartIncomingSession`，用观察回调的上下文关联 `session_id` |
+| `MiniRtcSessionMessage` | 将原始字节和长度传给 `MiniRtcReceiveSignalingMessage` |
+| `MiniRtcSessionEnd` | 停止该会话并释放其媒体端资源 |
+
+将观察到的事件投递给注册端，调用 `MiniRtcReportSessionEvent(registration, session_id, event)`。正常结束上报 `MiniRtcSessionClosed`，媒体端丢失或创建失败上报 `MiniRtcSessionAborted`。不要在回调内等待另一个进程或同步销毁 peer。
+
 ### 使用已有信令通道（可选 C 接口）
 
-创建 peer 并注册媒体和数据流后，可在 C 或 C++ 中包含 `<signaling.h>`，将已认证的设备 ID 和发送回调绑定到 peer。发送回调接收 JSON 指针、字节数和调用方上下文，入队成功返回 `0`，失败返回 `-1`。描述结构在初始化期间读取，回调和上下文须有效至 peer 销毁完成。
+创建 peer 并注册媒体和数据流后，可在 C 或 C++ 中包含 `<minirtc.h>`，将已认证的设备 ID 和发送回调绑定到 peer。发送回调接收 JSON 指针、字节数和调用方上下文，入队成功返回 `0`，失败返回 `-1`。描述结构在初始化期间读取，回调和上下文须有效至 peer 销毁完成。
 
 ```c
-#include <signaling.h>
+#include <minirtc.h>
 
 int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
                    MiniRtcSignalingSend send, void* context) {
@@ -159,17 +185,29 @@ int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
 
 采用内置信令协议时，信令模块负责处理已授权的接入、交付回执、会话票据和重连重报。通过 `MiniRtcReceiveSignalingMessage(peer, message, size)` 按序投递发给该 peer 的信令。临时断线时调用 `MiniRtcSetSignalingStatus` 并传入 `MiniRtcSignalReconnecting` 以保留已有 RTC 会话。重新认证后传入 `MiniRtcSignalConnected` 恢复信令并重报会话。通道最终关闭时传入 `MiniRtcSignalClosed` 清理会话。
 
+### IP 直连的信令转换
+
+先认证信令通道并注册媒体流，再调用 `MiniRtcInitDirectPeer` 和 `MiniRtcStartDirectSession`。两端使用同一个 `session_id`，只有一端设置 `offerer = true`。
+
+`send_signal` 回调给出本地路由消息。应用应复制消息并入队，核对 `transmission_id`、`user_id` 和 `remote_user_id` 与已认证会话一致，再按下表构造发往对端的 JSON。每条消息都要带上会话的 `session_id`，并省略上述三个路由字段。接收端按顺序调用 `MiniRtcReceiveDirectSignal`，直接转发回调原文会触发 `MiniRtcDirectInvalidSignal`。
+
+| 本地消息 | 对端消息 |
+| --- | --- |
+| `offer` 或 `answer` | 保留 `type` 和 `sdp` |
+| `new_candidate` | `type` 设为 `candidate`，保留 `ufrag`，将 `sdp` 的值写入 `candidate` |
+| `new_candidate` 的 `sdp` 为 `a=end-of-candidates\r\n` | `type` 设为 `candidate`，保留 `ufrag`，设置 `end_of_candidates = true` 并省略 `candidate` |
+
 ### 回调与线程
 
 可选的 `params.on_signal_exchange` 用于应用自定义信令认证协议。`MiniRtcSignalExchangeStagePrepareLogin` 在每次 WebSocket 打开时提供默认登录请求，`MiniRtcSignalExchangeStageIncomingMessage` 在内置处理前提供入站消息（包括登录结果）。返回 `0` 继续默认处理；正数表示写入 `response` 的 JSON 字节数，引擎发送该回复并消费当前消息；返回 `-1` 则报告认证失败，不自动回退。输出不得超过传入的容量，回调内不可同步销毁 Peer。
 
 配置此回调后，应用负责认证状态及重连凭据；MiniRTC 不使用内置重连令牌或密码回退。标准成功登录回复仍交由引擎更新连接状态。引擎不解释应用的密钥、令牌或授权字段，未配置回调的客户端保留原行为。`MiniRtcParams` 增加了字段，接入方需使用 `MiniRtcParams params = {0};` 初始化，并重新编译应用及库。
 
-- **必须提供有效的 `on_signal_status`、`on_connection_status` 和 `on_net_status_report`。** 当前实现有直接调用这些回调的路径；不使用时也应提供同签名空函数。
+- `on_signal_status`、`on_connection_status` 和 `on_net_status_report` 在 ID 会话中按需设置。建议监听前两项以区分登录完成与媒体连接建立。IP 直连要求提供 `on_connection_status`。
 - 视频使用 `on_receive_video_frame`，音频使用 `on_receive_audio_buffer`，应用数据使用 `on_receive_data_buffer`。旧字段 `on_receive_video_buffer` 不接入当前视频帧分发路径。
 - `on_signal_message` 接收未被库内部信令处理器消费的消息；它不是全部原始信令的监听器。
 - `on_net_status_report` 收到的 `rtt_ms` 为 `-1` 时表示尚无样本。C 程序自行构造统计值时，可用 `MiniRtcNetTrafficStats stats = { .rtt_ms = -1 };` 表示同一初始状态。
-- 回调可来自内部工作线程。将 UI 操作投递到应用线程，及时复制或保留需要的数据，并避免在回调内同步销毁 Peer。`user_data` 在 Peer 完全销毁前必须有效；`user_id` 指向的字符串至少保持到 `MiniRtcInit` 完成读取。
+- 回调可来自内部工作线程。将 UI 操作投递到应用线程，及时复制或保留需要的数据，并避免在回调内同步销毁 Peer。创建时库会复制 `user_id` 和配置字符串。回调与 `user_data` 必须保持有效，直至销毁完成。
 - 标识和缓冲区按回调给出的长度读取，不依赖额外的 `\0` 终止符。网络报告的指针也是回调期间借用的。
 
 <a id="frames"></a>
@@ -185,13 +223,35 @@ int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
 | 普通数据 | `MiniRtcAddDataStream(..., false)` 配合 `MiniRtcSendDataFrame` |
 | 可靠数据 | `MiniRtcAddDataStream(..., true)` 配合 `MiniRtcSendReliableDataFrame` |
 
+可靠数据发送返回 `MiniRtcSendWouldBlock` 表示本次没有接收任何字节。保留原块，稍后按原顺序重试。广播只有在所有接收端均暂满时才返回此值，其他失败可能已有部分接收端成功，不要整批重发。
+
 所有发送接口都有相应的 `*ToPeer` 形式用于指定远端。`MiniRtcRequestVideoKeyFrame` / `MiniRtcRequestAllVideoKeyFrames` 用于请求本地发送编码器产生关键帧，不是通用的远端解码恢复命令。
 
 启用原生输出后，`frame.data` 可以为空，即使 `size` 仍为逻辑 NV12 大小。接收端应先检查 `native_frame`；需要连续 CPU 数据时先检查 `copy_to_nv12` 是否存在，再调用并检查返回值，不能直接解引用 CUDA 地址。Android MediaCodec 输出没有 `copy_to_nv12`，应使用 `payload.android_media_codec.render(owner, ANativeWindow*)`，该操作只消费一次输出缓冲区；此类型不能作为编码输入，编解码器重置后保留的令牌会失效。
 
 **跨回调保留原生帧：** 描述符指针只在当前调用 / 回调中有效。先复制描述符并调用 `retain(owner)`，最后调用 `release(owner)`；仅保存指针或复制 `MiniRtcVideoFrame` 不会延长所有者生命周期。CPU 缓冲区也应在异步使用前复制。输入描述符须正确设置 `struct_size`、尺寸、载荷、所有者与回调，具体校验见 [native_video_frame.h](../src/frame/native_video_frame.h)。
 
-`video_frame_rate` 当前支持 30 / 60，其他值归一化为 60；降级策略可选 `MaintainFrameRate`、`MaintainResolution`、`Balanced`。应用仍负责按合适的频率提交采集帧。
+`video_frame_rate` 初始配置支持 30、60、120 和 144 fps，其他值归一化为 60。会话中的 `MiniRtcUpdateVideoSettings` 还支持 15 fps。降级策略可选 `MaintainFrameRate`、`MaintainResolution`、`Balanced`。应用仍负责按合适的频率提交采集帧。
+
+<a id="video-bitrate"></a>
+
+### 估算视频码率
+
+调用 `MiniRtcEstimateVideoBitrate` 无需创建 Peer。传入正的宽、高和帧率。引擎按画质预设限制像素数，宽高同时传 0 时直接使用该预设的像素上限。
+
+```c
+#include <minirtc.h>
+
+MiniRtcVideoBitrateEstimate EstimateScreenVideo(void) {
+  return MiniRtcEstimateVideoBitrate(
+      MiniRtcVideoContentTypeScreenContent, MiniRtcVideoQualityHigh,
+      1920, 1080, 60);
+}
+```
+
+结果单位为 bit/s。`recommended_bps` 是建议视频载荷码率，`maximum_bps` 是该内容的码率上限。屏幕共享按帧率缩放，最高按 144 fps 估算。相机视频使用 `MiniRtcVideoContentTypeRealtimeVideo`，按分辨率估算，`maximum_bps` 为 0 表示由传输层分配带宽。两个字段同时为 0 表示参数无效。
+
+从旧版 `screen_bitrate.h` 迁移时，改为包含 `<minirtc.h>` 并链接新版 MiniRTC。查询仅返回视频载荷估值，不测量带宽。应用调用 `MiniRtcUpdateVideoBitrateLimit` 设置每个远端的总视频预算时，需自行考虑多路视频、协议和重传冗余开销。
 
 <a id="network"></a>
 
@@ -235,7 +295,7 @@ int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
 | 现象 | 检查方向 |
 | --- | --- |
 | `MiniRtcInit` 返回成功但未登录 | 等待信令状态回调，检查 WSS 地址、服务可达性及证书 |
-| 登录时崩溃 | 检查三个必需回调是否有效，以及上下文生命周期 |
+| 登录时崩溃 | 检查回调签名以及上下文是否存活至销毁完成 |
 | 可登录但无法建立会话 | 检查双方服务、远端 ID / 密码、TURN 凭据、UDP / TCP 与中继端口 |
 | 启用原生输出后黑屏 | 不要只读取 `data`；检查帧类型、stride、所有者生命周期及渲染路径 |
 | 音频帧被拒绝 | 确认是 48 kHz 单声道 16-bit PCM，且每次提交恰好 10 ms |

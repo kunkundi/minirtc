@@ -5,6 +5,7 @@
 #include <limits>
 
 #include "log.h"
+#include "minirtc_types.h"
 
 namespace {
 // RtpPacketizerGeneric emits at most MAX_NALU_LEN payload bytes per RTP
@@ -79,7 +80,8 @@ int DataChannelSend::SendReliableData(const char* data, size_t size) {
 
   if (bulk_) {
     const size_t segments = (size + kcp_->mss - 1) / kcp_->mss;
-    if (ikcp_waitsnd(kcp_) + segments > 2 * kBulkWindowSegments) return -1;
+    if (segments > 2 * kBulkWindowSegments) return -1;
+    if (ikcp_waitsnd(kcp_) + segments > 2 * kBulkWindowSegments) return MiniRtcSendWouldBlock;
   }
   int ret = ikcp_send(kcp_, data, static_cast<int>(size));
   if (ret < 0) {

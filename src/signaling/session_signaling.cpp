@@ -1,6 +1,8 @@
 #include "session_signaling.h"
 
 #include <algorithm>
+#include <atomic>
+#include <exception>
 #include "ice_server_config.h"
 #include "log.h"
 #include "join_failure.h"
@@ -107,6 +109,7 @@ bool SessionSignaling::FailPendingOffer() {
 MiniRtcSignalStatus SessionSignaling::SetStatus(MiniRtcSignalStatus status) {
   std::lock_guard lock(mutex_);
   const auto previous = status_;
+  if (status_seen_ && status == previous) return previous;
   status_ = status;
   status_seen_ = true;
   if (status == MiniRtcSignalConnected) {
@@ -228,38 +231,18 @@ int SessionSignaling::Join(const std::string& transmission_id, uint64_t attempt_
 }
 
 int SessionSignaling::Leave(const std::string& transmission_id) {
-  bool cancelled_pending_join = false;
-  MiniRtcSignalStatus signal_status;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    signal_status = status_;
-    if (tracked_join_.Waiting()) tracked_join_.phase = MiniRtcJoinProgressCancelled;
-    outgoing_.erase(transmission_id.substr(0, transmission_id.find('@')));
-    if (pending_join_ || (tracked_join_.id && !tracked_join_.submitted)) {
-      LOG_INFO("Leave before join submission");
-      pending_join_.reset();
-      cancelled_pending_join = true;
-    } else if (MiniRtcSignalConnected == status_) {
-      Json message = {{"type", "user_leave_transmission"},
-                      {"user_id", device_},
-                      {"transmission_id", transmission_id}};
-      if (sender_ && sender_->Send(message.dump()) == 0)
-        LOG_INFO("Leave transmission notification queued");
-    }
+  std::lock_guard lock(mutex_);
+  if (tracked_join_.Waiting()) tracked_join_.phase = MiniRtcJoinProgressCancelled;
+  outgoing_.erase(transmission_id.substr(0, transmission_id.find('@')));
+  if (pending_join_ || (tracked_join_.id && !tracked_join_.submitted)) {
+    pending_join_.reset();
+    return 0;
   }
-
-  if (!cancelled_pending_join && MiniRtcSignalConnected != signal_status) {
-    if (signal_status == MiniRtcSignalConnecting ||
-        signal_status == MiniRtcSignalReconnecting ||
-        signal_status == MiniRtcSignalServerRestarting) {
-      LOG_WARN("Signal not ready for leave yet, status=[{}]", SignalStatusToString(signal_status));
-    } else {
-      LOG_ERROR("Signal not connected, status=[{}]", SignalStatusToString(signal_status));
-    }
-    return -1;
-  }
-
-  return 0;
+  if (status_ != MiniRtcSignalConnected || !sender_) return -1;
+  const Json message{{"type", "user_leave_transmission"},
+                     {"user_id", device_},
+                     {"transmission_id", transmission_id}};
+  return sender_->Send(message.dump()) == 0 ? 0 : -1;
 }
 
 void SessionSignaling::LoggedIn(const std::string& device, const Json& login) {
@@ -270,9 +253,20 @@ void SessionSignaling::LoggedIn(const std::string& device, const Json& login) {
     device_ = device;
   }
   pending_.clear();
-  join_delivery_enabled_ = login.value("join_delivery_version", 0) == 1;
-  require_ice_ = login.value("ice_config_version", 0) == 1;
-  legacy_ice_ = require_ice_ ? Json{} : LegacyIce(login);
+  // Login flags and legacy ICE are server-provided; read them defensively so a
+  // type-mismatched field cannot throw out of the login callback.
+  const auto int_flag = [&](const char* key) {
+    const auto it = login.find(key);
+    return it != login.end() && it->is_number_integer() ? it->get<int>() : 0;
+  };
+  join_delivery_enabled_ = int_flag("join_delivery_version") == 1;
+  require_ice_ = int_flag("ice_config_version") == 1;
+  try {
+    legacy_ice_ = require_ice_ ? Json{} : LegacyIce(login);
+  } catch (const std::exception& error) {
+    LOG_WARN("Ignored malformed login ICE payload: {}", error.what());
+    legacy_ice_ = {};
+  }
 }
 
 void SessionSignaling::AssignDevice(const std::string& device) {
@@ -295,7 +289,7 @@ void SessionSignaling::ClearSessionsLocked() {
   departures_.clear();
 }
 
-bool SessionSignaling::Receive(const Json& message) {
+bool SessionSignaling::Receive(const Json& message, const std::string& wire) try {
   if (!message.is_object() || !message.contains("type") || !message["type"].is_string()) return false;
   const auto& type = message["type"].get_ref<const std::string&>();
   if (type == "join_delivery") return ConsumeDelivery(message);
@@ -309,9 +303,12 @@ bool SessionSignaling::Receive(const Json& message) {
       Admit(message, false);
     else if (status == "failed")
       Reject(message);
-  } else if (type == "offer")
-    Admit(message, true);
-  else if (type == "turn_credentials") {
+  } else if (type == "offer") {
+    if (!callbacks_.route) Admit(message, true);
+  } else if (callbacks_.route &&
+             (type == "answer" || type == "new_candidate" || type == "new_candidate_mid")) {
+    Forward(message, wire);
+  } else if (type == "turn_credentials") {
     std::lock_guard lock(mutex_);
     if (!require_ice_ && message.value("status", "") == "success") {
       auto ice = LegacyIce(message);
@@ -320,6 +317,43 @@ bool SessionSignaling::Receive(const Json& message) {
   } else if (type != "session_resumed")
     return false;
   return true;
+} catch (const std::exception& error) {
+  // Consume malformed internal messages instead of forwarding them as app data.
+  LOG_WARN("Ignored malformed session signal: {}", error.what());
+  return true;
+}
+
+void SessionSignaling::Route(const Binding& session, MiniRtcSessionSignalType type,
+                             const std::string& data) {
+  const MiniRtcSessionSignal signal{type, session->id_, session->transmission_.c_str(),
+                                    session->remote_.c_str(), data.empty() ? nullptr : data.data(),
+                                    data.size()};
+  try {
+    if (callbacks_.route(signal) == 0) return;
+  } catch (...) {
+    LOG_WARN("Session routing callback failed");
+  }
+  session->Observe(MiniRtcSessionAborted);
+}
+
+void SessionSignaling::Forward(const Json& message, const std::string& wire) {
+  std::unique_lock lock(mutex_);
+  const auto it = active_.find(message.value("remote_user_id", ""));
+  if (it == active_.end() || message.value("transmission_id", "") != it->second->transmission_) return;
+  const auto session = it->second;
+  lock.unlock();
+  Route(session, MiniRtcSessionMessage, wire);
+}
+
+int SessionSignaling::ReportSessionEvent(uint64_t id, MiniRtcSessionEvent event) {
+  if (!id || event < MiniRtcSessionConnected || event > MiniRtcSessionAborted) return -1;
+  std::unique_lock lock(mutex_);
+  const auto it = std::find_if(active_.begin(), active_.end(),
+                               [id](const auto& entry) { return entry.second->id_ == id; });
+  if (it == active_.end()) return -1;
+  const auto session = it->second;
+  lock.unlock();
+  return session->Observe(event) ? 0 : -1;
 }
 
 bool SessionSignaling::ConsumeDelivery(const Json& message) {
@@ -381,6 +415,14 @@ void SessionSignaling::End(const Json& message) {
   if (tracked_join_.WaitingForOffer() && tracked_join_.target == remote &&
       message.value("request_id", Json{}) == std::to_string(tracked_join_.id))
     tracked_join_.phase = MiniRtcJoinProgressRemoteLeft;
+  if (callbacks_.route) {
+    const auto it = active_.find(remote);
+    if (it == active_.end() || it->second->transmission_ != tx) return;
+    const auto session = it->second;
+    lock.unlock();
+    Route(session, MiniRtcSessionEnd, {});
+    return;
+  }
   lock.unlock();
   if (callbacks_.leave) callbacks_.leave(remote, tx);
 }
@@ -394,24 +436,22 @@ void SessionSignaling::Admit(const Json& message, bool offer) {
       (!offer && tx != device_))
     return;
   const auto delivery = !offer ? message.value("delivery_id", "") : "";
-  const auto receipt = [&] {
-    sender_->Send(Json{
-        {"type", "join_receipt"},
-        {"transmission_id", tx},
-        {"user_id", remote},
-        {"delivery_id",
-         delivery}}.dump());
-  };
   if (!delivery.empty()) {
+    // A receipt acknowledges delivery, independently of media setup. A retry
+    // after a lost receipt must never start a second negotiation.
+    sender_->Send(Json{{"type", "join_receipt"}, {"transmission_id", tx},
+                       {"user_id", remote}, {"delivery_id", delivery}}.dump());
     const auto old = std::find_if(deliveries_.begin(), deliveries_.end(), [&](const Delivery& d) {
       return d.remote == remote && d.id == delivery;
     });
+    const auto pending = pending_.find(remote);
     if (old != deliveries_.end()) {
-      const auto pending = pending_.find(remote);
-      if (pending != pending_.end() && pending->second["token"] == old->token) pending_.erase(pending);
-      receipt();
+      if (pending != pending_.end() && pending->second.at("token") == old->token) pending_.erase(pending);
       return;
     }
+    deliveries_.push_back({remote, delivery, pending == pending_.end()
+        ? "" : pending->second.at("token").get<std::string>()});
+    if (deliveries_.size() > 256) deliveries_.pop_front();
   }
   SessionNegotiation setup{remote, tx, {}, {}};
   if (offer) {
@@ -447,26 +487,31 @@ void SessionSignaling::Admit(const Json& message, bool offer) {
     auto current = active_.find(remote);
     if (current != active_.end()) session->ticket_ = current->second->ticket_;
   }
+  if (callbacks_.route) {
+    if (!setup.ice.is_object()) return;
+    const auto ice = setup.ice.dump();
+    // The registration commits the grant now. Its owner can select the media
+    // endpoint asynchronously without retaining a signaling callback or lock.
+    static std::atomic<uint64_t> next_id{0};
+    session->id_ = ++next_id;
+    session->accepting_ = false;
+    departures_.erase(remote);
+    active_[remote] = session;
+    lock.unlock();
+    Route(session, MiniRtcSessionStart, ice);
+    return;
+  }
   lock.unlock();
-  bool accepted = false;
   try {
-    accepted = callbacks_.negotiate && callbacks_.negotiate(setup, session);
+    if (callbacks_.negotiate) callbacks_.negotiate(setup, session);
   } catch (...) {
     LOG_WARN("Session admission callback failed");
   }
   lock.lock();
   session->accepting_ = false;
-  if (session->revision_ != revision_) return;
-  if (!accepted || !session->activated_) {
-    if (!session->activated_ && !session->ticket_.is_null())
-      pending_.try_emplace(remote, session->ticket_);
-  } else if (!delivery.empty()) {
-    deliveries_.push_back(
-        {remote, delivery,
-         session->ticket_.is_null() ? "" : session->ticket_.at("token").get<std::string>()});
-    if (deliveries_.size() > 256) deliveries_.pop_front();
-    receipt();
-  }
+  if (session->revision_ == revision_ && !session->activated_ && !session->ticket_.is_null() &&
+      delivery.empty())
+    pending_.try_emplace(remote, std::move(session->ticket_));
 }
 
 void SignalingSession::Activate() {
@@ -479,22 +524,14 @@ void SignalingSession::Activate() {
   }
 }
 
-void SignalingSession::Disconnect() {
-  if (auto owner = owner_.lock()) {
-    std::lock_guard lock(owner->mutex_);
-    const auto it = owner->active_.find(remote_);
-    if (it != owner->active_.end() && it->second.get() == this)
-      owner->DisconnectLocked(transmission_, remote_);
-  }
-}
-
-void SignalingSession::Observe(MiniRtcSessionEvent event) {
+bool SignalingSession::Observe(MiniRtcSessionEvent event) {
   const auto owner = owner_.lock();
-  if (!owner) return;
+  if (!owner) return false;
   std::lock_guard lock(owner->mutex_);
   const auto it = owner->active_.find(remote_);
-  if (it == owner->active_.end() || it->second.get() != this) return;
-  if (event == MiniRtcSessionClosed) {
+  if (it == owner->active_.end() || it->second.get() != this) return false;
+  if (event == MiniRtcSessionClosed || event == MiniRtcSessionAborted) {
+    if (event == MiniRtcSessionAborted) owner->DisconnectLocked(transmission_, remote_);
     owner->Report(*this, false, false);
     owner->active_.erase(it);
   } else if (event == MiniRtcSessionConnected) {
@@ -509,6 +546,7 @@ void SignalingSession::Observe(MiniRtcSessionEvent event) {
       owner->ReportRoute(*this);
     }
   }
+  return true;
 }
 
 void SessionSignaling::Report(const SignalingSession& session, bool alive, bool with_route) {

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <exception>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -17,17 +18,10 @@ int64_t NowSeconds() {
 }
 }  // namespace
 
-bool SignalingClient::Options::SetNetworkProxy(const std::string& url, const std::string& user,
-                                               const std::string& password) {
-  network_proxy = MakeNetworkProxy(url.c_str(), user.c_str(), password.c_str());
-  return bool(network_proxy);
-}
-
 SignalingClient::~SignalingClient() { Close(); }
 
 int SignalingClient::Start(Options options, Callbacks callbacks) {
   if (socket_ || !callbacks.status || !callbacks.incoming || !callbacks.logged_in) return -1;
-  if (!options.log_directory.empty()) InitLogger(options.log_directory);
   const auto address = ParseSignalServerAddress(options.server);
   if (!address) return -1;
   const int port = address->port.value_or(options.port);
@@ -111,7 +105,7 @@ void SignalingClient::Status(MiniRtcSignalStatus status, bool closed) {
   authenticated_ = status == MiniRtcSignalConnected;
   if (closed || status == MiniRtcSignalFailed) ClearSessions();
   sessions_->SetStatus(status);
-  callbacks_.status(status, device_, closed);
+  callbacks_.status(status, closed);
 }
 
 int SignalingClient::Exchange(MiniRtcOnSignalExchange callback, void* context,
@@ -162,6 +156,17 @@ void SignalingClient::Login() {
 }
 
 void SignalingClient::Receive(const std::string& wire) {
+  // Runs on the transport worker. A malformed or partial message must never
+  // throw out of this callback (it would unwind the WebSocket receive loop and
+  // drop the device's registration). Contain all parsing/dispatch failures.
+  try {
+    ReceiveImpl(wire);
+  } catch (const std::exception& error) {
+    LOG_WARN("Ignored malformed signaling message: {}", error.what());
+  }
+}
+
+void SignalingClient::ReceiveImpl(const std::string& wire) {
   auto message = Json::parse(wire, nullptr, false);
   if (message.is_discarded()) return;
   const int exchange = Exchange(callbacks_.exchange, callbacks_.context,
@@ -181,9 +186,14 @@ void SignalingClient::Receive(const std::string& wire) {
   if (type == "login") {
     if (!login_pending_) return;
     if (message.value("status", "") == "success") {
-      const auto identity = message.at("user_id").get<std::string>();
+      const auto user = message.find("user_id");
+      if (user == message.end() || !user->is_string()) return Status(MiniRtcSignalFailed);
+      const auto& identity = user->get_ref<const std::string&>();
       const auto at = identity.find('@');
-      device_ = identity.substr(0, at);
+      const auto id = identity.substr(0, at);
+      if (id.empty() || id.size() > 128 || identity.find('\0') != std::string::npos)
+        return Status(MiniRtcSignalFailed);
+      device_ = id;
       if (at != std::string::npos || options_.identity.substr(0, options_.identity.find('@')) != device_)
         options_.identity = identity;
       if (message.contains("heartbeat_seconds") && message["heartbeat_seconds"].is_number_integer())
@@ -218,7 +228,7 @@ void SignalingClient::Receive(const std::string& wire) {
       return;
     }
   }
-  if (authenticated_ && sessions_->Receive(message)) return;
+  if (authenticated_ && sessions_->Receive(message, wire)) return;
   callbacks_.incoming(wire, std::move(message));
 }
 

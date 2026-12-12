@@ -7,6 +7,7 @@
 #include "ice_server_resolver.h"
 #include "ice_utils.h"
 #include "log.h"
+#include "network_proxy.h"
 #include "nlohmann/json.hpp"
 #include "web_input_router.h"
 

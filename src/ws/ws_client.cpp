@@ -15,7 +15,7 @@
 #include <utility>
 
 #include "log.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 
 namespace minirtc {
 

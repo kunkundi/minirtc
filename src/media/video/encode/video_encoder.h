@@ -11,7 +11,7 @@
 #include "clock/system_clock.h"
 #include "encoded_frame.h"
 #include "media_codec.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "raw_frame.h"
 
 namespace minirtc {

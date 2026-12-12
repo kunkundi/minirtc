@@ -1,6 +1,6 @@
 # MiniRTC
 
-A lightweight, cross-platform real-time media library powering [CrossDesk](https://github.com/kunkundi/crossdesk), with codecs, P2P / TURN connectivity, network adaptation, and data transport. Applications provide capture, playback, rendering, and business protocols; MiniRTC handles the transport pipeline.
+MiniRTC is a lightweight, cross-platform real-time media engine for camera video, screen sharing, speech, system audio and application data. It handles codecs, P2P / TURN connectivity and network adaptation. Applications provide capture, playback, rendering and application protocols.
 
 [中文](README_ZH.md) · [Public API](src/api/minirtc.h) · [CrossDesk](https://github.com/kunkundi/crossdesk) · [Signaling server](https://github.com/kunkundi/crossdesk-server)
 
@@ -82,9 +82,9 @@ Xmake resolves dependencies on the first build. The result is `libminirtc.a` or 
 
 ## Integrate into an application
 
-Public functions, types, callbacks and enum constants use the `MiniRtc` prefix. The header groups type/configuration definitions first, followed by lifecycle, signaling, stream, media, data, direct-session and utility functions. Consumers migrate to the new names and rebuild against the matching library.
+For ordinary integration, include [`<minirtc.h>`](src/api/minirtc.h). It includes the [shared types and configuration](src/api/minirtc_types.h) and [signaling extensions](src/api/signaling.h), and groups peer lifecycle, stream registration, media and direct session functions by task. Public names use the `MiniRtc` prefix.
 
-Public functions and data types are declared in `minirtc.h`, the header installed by the SDK. Use `MiniRtcConfigureLogging` for log callbacks and thresholds. Address parsing, join-rejection parsing, and Android JavaVM configuration are also available through this header.
+Modules that only need types, configuration or callbacks can include `<minirtc_types.h>` directly. Use [`MiniRtcEstimateVideoBitrate`](docs/INTEGRATION_EN.md#video-bitrate) to estimate camera or screen sharing payload rates before creating a peer.
 
 1. Zero-initialize `MiniRtcParams`, then set the signaling endpoint, identity, codec options, TURN mode, SRTP, and callbacks.
 2. Create a peer, check the result, and register video, audio, and data streams before session negotiation.
@@ -92,7 +92,7 @@ Public functions and data types are declared in `minirtc.h`, the header installe
 4. Join the remote session and wait for `MiniRtcConnectionConnected` before sending frames or data.
 5. Stop application capture and sending, leave the session, and destroy the peer when finished.
 
-Start with the [configuration example and callback rules](docs/INTEGRATION_EN.md#integration), then consult the [public header](src/api/minirtc.h). The three status/report callbacks are required by current call paths. Old samples under `tests/` are not a current integration tutorial.
+Start with the [configuration example and callback rules](docs/INTEGRATION_EN.md#integration), then consult the [public header](src/api/minirtc.h). ID sessions can omit the status and network callbacks. For separate registration and media processes, see [incoming session routing](docs/INTEGRATION_EN.md#registration).
 
 <a id="frames"></a>
 

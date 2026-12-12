@@ -8,7 +8,7 @@
 #define _DECODED_FRAME_H_
 
 #include "video_frame.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 
 namespace minirtc {
 

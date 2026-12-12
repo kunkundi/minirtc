@@ -138,14 +138,11 @@ PeerConnection::PeerConnection() {}
 
 PeerConnection::~PeerConnection() { user_data_ = nullptr; }
 
-int PeerConnection::Init(PeerConnectionParams params, std::function<int(const std::string&)> send) {
-  if (inited_) {
-    if (send) return -1;
-    LOG_INFO("Peer already inited");
-    return 0;
-  }
-
-  const std::string identity = params.user_id ? params.user_id : "";
+int PeerConnection::Init(PeerConnectionParams params, std::function<int(const std::string&)> send,
+                         MiniRtcOnSessionSignal route) {
+  if (inited_) return send || route || registration_only_ || direct_ || external_sessions_ ? -1 : 0;
+  registration_only_ = route != nullptr;
+  const auto& identity = params.user_id;
   user_id_ = identity.substr(0, identity.find('@'));
 
   StartingBitrates starting_bitrates;
@@ -314,26 +311,38 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
   options.diagnostic_directory = diagnostic_directory_;
   options.announcements = announcements_;
   SignalingClient::Callbacks callbacks;
-  callbacks.sessions = SessionCallbacks();
+  if (route) {
+    callbacks.sessions.route = [route, context = user_data_](const MiniRtcSessionSignal& signal) {
+      return route(&signal, context);
+    };
+  } else {
+    callbacks.sessions = SessionCallbacks();
+  }
   callbacks.context = user_data_;
   callbacks.exchange = on_signal_exchange_;
-  callbacks.incoming = [this](const std::string& wire, json message) { DispatchSignal(wire, std::move(message)); };
+  callbacks.incoming = [this](const std::string& wire, json message) {
+    if (!registration_only_)
+      DispatchSignal(wire, std::move(message));
+    else if (signaling_->Authenticated() && on_signal_message_)
+      on_signal_message_(wire.data(), wire.size(), user_data_);
+  };
   callbacks.logged_in = [this](const json& message) { LoggedIn(message); };
   callbacks.notification = [this](const std::string& wire) {
     if (on_signal_message_) on_signal_message_(wire.data(), wire.size(), user_data_);
   };
-  callbacks.status = [this](MiniRtcSignalStatus status, const std::string&, bool transport_closed) {
+  callbacks.status = [this](MiniRtcSignalStatus status, bool transport_closed) {
     if (transport_closed) ClearPeerConnections("signaling transport closed");
-    on_signal_status_(status, user_id_.data(), user_id_.size(), user_data_);
+    if (on_signal_status_) on_signal_status_(status, user_id_.data(), user_id_.size(), user_data_);
   };
   signaling_ = std::make_shared<SignalingClient>();
   signal_sender_ = signaling_;
-  if (signaling_->Start(std::move(options), std::move(callbacks)) != 0 && !signaling_->Started()) {
+  if (signaling_->Start(std::move(options), std::move(callbacks)) != 0) {
+    signaling_->Close();
     signal_sender_.reset();
     signaling_.reset();
     return -1;
   }
-  StartIceWorker();
+  if (!registration_only_) StartIceWorker();
 
   LOG_INFO("Peer initialization finished");
 
@@ -357,17 +366,14 @@ int PeerConnection::UpdateConnectionSettings(bool hardware_acceleration,
 
 int PeerConnection::ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::string& message) {
   const int result = SignalingClient::Exchange(on_signal_exchange_, user_data_, stage, message, *signal_sender_);
-  if (result == -1) {
-    external_signal_ready_->store(false);
-    external_sessions_->SetStatus(MiniRtcSignalFailed);
-    if (on_signal_status_) on_signal_status_(MiniRtcSignalFailed, user_id_.data(), user_id_.size(), user_data_);
-  }
+  if (result == -1) UpdateExternalSignalStatus(MiniRtcSignalFailed);
   return result;
 }
 
 int PeerConnection::Join(const std::string& target, uint64_t attempt_id, uint32_t timeout_ms) {
   auto* sessions = Sessions();
-  return sessions && (!attempt_id || inited_) ? sessions->Join(target, attempt_id, timeout_ms) : -1;
+  return !registration_only_ && sessions && (!attempt_id || inited_)
+             ? sessions->Join(target, attempt_id, timeout_ms) : -1;
 }
 
 MiniRtcJoinProgress PeerConnection::PollJoin(uint64_t id) {
@@ -702,25 +708,28 @@ int PeerConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
 int PeerConnection::SendDataFrame(const char* data, size_t size,
                                   const char* stream_id) {
   std::shared_lock lock(peer_connection_map_mutex_);
-  for (auto& peer_connection : peer_connection_map_) {
-    if (peer_connection.second) {
-      peer_connection.second->SendDataFrame(data, size, stream_id);
-    }
+  if (peer_connection_map_.empty()) return -1;
+  int result = 0;
+  for (const auto& [id, connection] : peer_connection_map_) {
+    const int sent = connection->SendDataFrame(data, size, stream_id);
+    if (!result) result = sent;
   }
-
-  return 0;
+  return result;
 }
 
 int PeerConnection::SendReliableDataFrame(const char* data, size_t size,
                                           const char* stream_id) {
   std::shared_lock lock(peer_connection_map_mutex_);
-  for (auto& peer_connection : peer_connection_map_) {
-    if (peer_connection.second) {
-      peer_connection.second->SendReliableDataFrame(data, size, stream_id);
-    }
+  if (peer_connection_map_.empty()) return -1;
+  size_t blocked = 0;
+  int result = 0;
+  for (const auto& [id, connection] : peer_connection_map_) {
+    const int sent = connection->SendReliableDataFrame(data, size, stream_id);
+    if (sent == MiniRtcSendWouldBlock) ++blocked;
+    else if (!result) result = sent;
   }
-
-  return 0;
+  if (blocked == peer_connection_map_.size()) return MiniRtcSendWouldBlock;
+  return blocked && !result ? -1 : result;
 }
 
 int PeerConnection::SendVideoFrameToPeer(const MiniRtcVideoFrame* video_frame,
@@ -765,14 +774,8 @@ int PeerConnection::SendDataFrameToPeer(const char* data, size_t size,
   std::shared_lock lock(peer_connection_map_mutex_);
   auto it = peer_connection_map_.find(
       std::string(remote_peer_id, remote_peer_id_size));
-  if (it != peer_connection_map_.end() && it->second) {
-    it->second->SendDataFrame(data, size, stream_id);
-  } else {
-    LOG_WARN("SendDataFrame failed, remote peer not found");
-    return -1;
-  }
-
-  return 0;
+  if (it == peer_connection_map_.end() || !it->second) return -1;
+  return it->second->SendDataFrame(data, size, stream_id);
 }
 
 int PeerConnection::SendReliableDataFrameToPeer(const char* data, size_t size,
@@ -782,14 +785,8 @@ int PeerConnection::SendReliableDataFrameToPeer(const char* data, size_t size,
   std::shared_lock lock(peer_connection_map_mutex_);
   auto it = peer_connection_map_.find(
       std::string(remote_peer_id, remote_peer_id_size));
-  if (it != peer_connection_map_.end() && it->second) {
-    return it->second->SendReliableDataFrame(data, size, stream_id);
-  } else {
-    LOG_WARN("SendReliableDataFrame failed, remote peer not found");
-    return -1;
-  }
-
-  return 0;
+  if (it == peer_connection_map_.end() || !it->second) return -1;
+  return it->second->SendReliableDataFrame(data, size, stream_id);
 }
 
 int PeerConnection::SendSignalMessage(const char* message, size_t size) {
@@ -797,7 +794,10 @@ int PeerConnection::SendSignalMessage(const char* message, size_t size) {
     LOG_ERROR("Invalid signal message");
     return -1;
   }
-  if (signaling_) return signaling_->SendApplication(message, size);
+  if (signaling_) {
+    if (registration_only_ && !signaling_->Authenticated()) return -1;
+    return signaling_->SendApplication(message, size);
+  }
   if (direct_ || !signal_sender_ || !external_signal_ready_ || !external_signal_ready_->load()) return -1;
   if (announcements_ && size <= 8192) {
     const auto request = json::parse(message, message + size, nullptr, false);
@@ -882,13 +882,21 @@ int PeerConnection::ReceiveSignaling(const std::string& msg) {
   return DispatchSignal(msg, std::move(j));
 }
 
+int PeerConnection::ReportSessionEvent(uint64_t id, MiniRtcSessionEvent event) {
+  auto* sessions = Sessions();
+  return registration_only_ && sessions ? sessions->ReportSessionEvent(id, event) : -1;
+}
+
 int PeerConnection::UpdateExternalSignalStatus(MiniRtcSignalStatus status) {
-  if (!external_signal_ready_ || (status != MiniRtcSignalConnected &&
-      status != MiniRtcSignalReconnecting && status != MiniRtcSignalClosed)) return -1;
+  if (!external_signal_ready_ || status < MiniRtcSignalConnecting ||
+      status > MiniRtcSignalServerRestarting) return -1;
   external_signal_ready_->store(status == MiniRtcSignalConnected);
   const auto previous = external_sessions_->SetStatus(status);
-  if (status == MiniRtcSignalClosed) ClearPeerConnections("signaling transport closed");
-  if (previous != status && on_signal_status_)
+  if (previous == status) return 0;
+  if (status == MiniRtcSignalClosed || status == MiniRtcSignalFailed ||
+      status == MiniRtcSignalTlsCertError || status == MiniRtcSignalServerClosed)
+    ClearPeerConnections("signaling transport closed");
+  if (on_signal_status_)
     on_signal_status_(status, user_id_.data(), user_id_.size(), user_data_);
   return 0;
 }
@@ -896,8 +904,8 @@ int PeerConnection::UpdateExternalSignalStatus(MiniRtcSignalStatus status) {
 void PeerConnection::LoggedIn(const json& message) {
   const auto identity = message.at("user_id").get<std::string>();
   user_id_ = identity.substr(0, identity.find('@'));
-  MiniRtcNetTrafficStats stats{};
-  stats.rtt_ms = -1;
+  if (!on_net_status_report_) return;
+  const auto stats = MiniRtcEmptyNetTrafficStats();
   on_net_status_report_(identity.data(), identity.size(), MiniRtcTraversalUnknown, &stats,
                         user_id_.data(), user_id_.size(), user_data_);
 }
@@ -935,7 +943,7 @@ SessionSignaling::Callbacks PeerConnection::SessionCallbacks() {
   SessionSignaling::Callbacks callbacks;
   callbacks.negotiate = [this](const SessionNegotiation& setup,
                                const SessionSignaling::Binding& binding) {
-    return Negotiate(
+    Negotiate(
         setup, [binding](MiniRtcSessionEvent event) { binding->Observe(event); }, binding);
   };
   callbacks.leave = [this](const std::string& remote, const std::string&) { RemoteLeft(remote); };
@@ -1000,35 +1008,30 @@ void PeerConnection::ProcessSignal(const json& j) {
   const auto& type = j.at("type").get_ref<const std::string&>();
   switch (HASH_STRING_PIECE(type.c_str())) {
     case "transmission_id"_H: {
-      if (j["status"].get<std::string>() == "success") {
-        local_transmission_id_ = j["transmission_id"].get<std::string>();
+      if (j.at("status").get<std::string>() == "success") {
+        local_transmission_id_ = j.at("transmission_id").get<std::string>();
         user_id_ = local_transmission_id_;
         Sessions()->AssignDevice(user_id_);
         LOG_INFO("Create transmission successful");
-      } else if (j["status"].get<std::string>() == "fail") {
+      } else if (j.at("status").get<std::string>() == "fail") {
         LOG_WARN("Create transmission failed");
       }
       break;
     }
     case "answer"_H: {
-      std::string transmission_id = j["transmission_id"].get<std::string>();
-      std::string remote_user_id = j["remote_user_id"].get<std::string>();
-      remote_user_id_ = remote_user_id;
-
-      if (j.contains("sdp")) {
-        std::string remote_sdp = j["sdp"].get<std::string>();
-        LOG_INFO("Received remote answer");
-
-        IceWorkMsg msg;
-        msg.type = IceWorkMsg::Type::Answer;
-        msg.transmission_id = transmission_id;
-        msg.remote_user_id = remote_user_id;
-        msg.remote_sdp = remote_sdp;
-        PushIceWorkMsg(msg);
-      } else {
-        LOG_ERROR("Invalid answer msg");
+      if (!j.contains("transmission_id") || !j["transmission_id"].is_string() ||
+          !j.contains("remote_user_id") || !j["remote_user_id"].is_string() ||
+          !j.contains("sdp") || !j["sdp"].is_string() || j["sdp"].get_ref<const std::string&>().empty()) {
+        LOG_WARN("Reject answer with missing or invalid required fields");
+        break;
       }
-
+      IceWorkMsg msg;
+      msg.type = IceWorkMsg::Type::Answer;
+      msg.transmission_id = j["transmission_id"].get<std::string>();
+      msg.remote_user_id = j["remote_user_id"].get<std::string>();
+      msg.remote_sdp = j["sdp"].get<std::string>();
+      remote_user_id_ = msg.remote_user_id;
+      PushIceWorkMsg(msg);
       break;
     }
     case "new_candidate"_H: {
@@ -1042,9 +1045,9 @@ void PeerConnection::ProcessSignal(const json& j) {
         LOG_WARN("Reject candidate with invalid ICE username fragment");
         break;
       }
-      std::string transmission_id = j["transmission_id"].get<std::string>();
+      std::string transmission_id = j.at("transmission_id").get<std::string>();
       std::string new_candidate = j["sdp"].get<std::string>();
-      std::string remote_user_id = j["remote_user_id"].get<std::string>();
+      std::string remote_user_id = j.at("remote_user_id").get<std::string>();
       const auto candidate =
           ParseIceCandidateSignal(new_candidate, j.value("ufrag", ""));
       if (!candidate) {
@@ -1074,8 +1077,8 @@ void PeerConnection::ProcessSignal(const json& j) {
         LOG_WARN("Reject candidate with invalid ICE username fragment");
         break;
       }
-      std::string transmission_id = j["transmission_id"].get<std::string>();
-      std::string remote_user_id = j["remote_user_id"].get<std::string>();
+      std::string transmission_id = j.at("transmission_id").get<std::string>();
+      std::string remote_user_id = j.at("remote_user_id").get<std::string>();
       std::string candidate = j["candidate"].get<std::string>();
       std::string mid = j["mid"].get<std::string>();
       const auto parsed_candidate =
