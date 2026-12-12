@@ -434,9 +434,22 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
 
   NetworkControlUpdate update;
 
-  DelayBasedBwe::Result result;
-  result = delay_based_bwe_->IncomingPacketFeedbackVector(
-      report, acknowledged_bitrate, probe_bitrate, alr_start_time.has_value());
+  // A sparse desktop can acknowledge only a tiny fraction of the path's
+  // capacity. Require fresh, clean LAN feedback before treating such a sample
+  // as inconclusive. The pacer still leaves low-latency mode on overuse.
+  const bool confirm_alr_backoff =
+      host_direct_path_ && alr_start_time && acknowledged_bitrate &&
+      *acknowledged_bitrate < bandwidth_estimation_->target_rate() * 0.5 &&
+      min_wire_rtt <= LanLowLatencyPolicy::kExitMaxRtt &&
+      feedbacks.size() == report.packet_feedbacks.size() &&
+      !loss_tracker_.recent().lost && !bandwidth_estimation_->fraction_loss() &&
+      bandwidth_estimation_->loss_based_state() != LossBasedState::kDecreasing &&
+      !bandwidth_estimation_->IsRttAboveLimit() &&
+      encoding_rate_ratio_ >= LanLowLatencyPolicy::kMinEncodingRateRatio &&
+      (!current_data_window_ || outstanding_data_ <= *current_data_window_);
+  const auto result = delay_based_bwe_->IncomingPacketFeedbackVector(
+      report, acknowledged_bitrate, probe_bitrate, alr_start_time.has_value(),
+      confirm_alr_backoff);
 
   if (result.updated) {
     if (result.probe) {

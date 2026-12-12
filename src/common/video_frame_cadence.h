@@ -17,16 +17,25 @@ namespace minirtc {
 class VideoFrameCadence {
  public:
   bool Accept(int64_t now_us, int frame_rate) {
-    if (now_us + 1000 < next_frame_us_) return false;
     const int64_t interval_us = 1000000 / frame_rate;
+    // On recovery from 5 fps the old deadline can still be 200 ms away.
+    // Rebase on the last admitted frame so switching rates cannot cause a burst.
+    const int64_t due_us = interval_us < last_interval_us_
+                               ? last_frame_us_ + interval_us
+                               : next_frame_us_;
+    if (now_us + 1000 < due_us) return false;
+    last_frame_us_ = now_us;
+    last_interval_us_ = interval_us;
     next_frame_us_ =
-        next_frame_us_ == 0
+        due_us == 0
             ? now_us + interval_us
-            : std::max(next_frame_us_ + interval_us, now_us + interval_us / 2);
+            : std::max(due_us + interval_us, now_us + interval_us / 2);
     return true;
   }
 
  private:
+  int64_t last_frame_us_ = 0;
+  int64_t last_interval_us_ = 0;
   int64_t next_frame_us_ = 0;
 };
 

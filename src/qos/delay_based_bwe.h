@@ -64,7 +64,8 @@ class DelayBasedBwe {
   Result IncomingPacketFeedbackVector(const TransportPacketsFeedback& msg,
                                       std::optional<DataRate> acked_bitrate,
                                       std::optional<DataRate> probe_bitrate,
-                                      bool in_alr);
+                                      bool in_alr,
+                                      bool confirm_alr_backoff = false);
   void OnRttUpdate(TimeDelta avg_rtt);
   bool LatestEstimate(std::vector<uint32_t>* ssrcs, DataRate* bitrate) const;
   void SetStartBitrate(DataRate start_bitrate);
@@ -81,7 +82,7 @@ class DelayBasedBwe {
                               Timestamp at_time);
   Result MaybeUpdateEstimate(std::optional<DataRate> acked_bitrate,
                              std::optional<DataRate> probe_bitrate,
-                             bool recovered_from_overuse, bool in_alr,
+                             bool recovered_from_overuse, bool confirm_alr_backoff,
                              Timestamp at_time);
   // Updates the current remote rate estimate and returns true if a valid
   // estimate exists.
@@ -104,6 +105,7 @@ class DelayBasedBwe {
   DelayIncreaseDetectorInterface* active_delay_detector_;
 
   Timestamp last_seen_packet_;
+  Timestamp overuse_started_ = Timestamp::MinusInfinity();
   bool uma_recorded_;
   AimdRateControl rate_control_;
   DataRate prev_bitrate_;
