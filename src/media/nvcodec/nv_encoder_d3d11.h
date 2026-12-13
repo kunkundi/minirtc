@@ -24,6 +24,8 @@ class NvEncoderD3D11 final : public NvEncoder {
  public:
   static std::unique_ptr<NvEncoderD3D11> Create(uint32_t width,
                                                 uint32_t height);
+  // Close the NVENC session while its D3D11 device is still alive.
+  ~NvEncoderD3D11() override { DestroyEncoder(); }
   bool Prepare(const RawFrame& frame);
   void Finish();
   bool Fits(uint32_t width, uint32_t height) const {

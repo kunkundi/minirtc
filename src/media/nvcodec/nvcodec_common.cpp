@@ -1,5 +1,9 @@
 #include "nvcodec_common.h"
 
+#ifdef _WIN32
+#include "nv_encoder_d3d11.h"
+#endif
+
 namespace minirtc {
 
 void ShowHelpAndExit(const char *szBadOption) {
@@ -112,30 +116,7 @@ void ParseCommandLine(int argc, char *argv[], char *szInputFileName,
 }
 
 bool CheckIsCudaEncodeSupported() {
-  static std::optional<bool> is_hardware_acceleration_supported;
-  static std::mutex mtx_encoder;
-
-  std::lock_guard<std::mutex> lock(mtx_encoder);
-  if (is_hardware_acceleration_supported.has_value()) {
-    return is_hardware_acceleration_supported.value();
-  }
-
-  if (LoadNvEncodeApi() != 0 || !CudaInitializer::Init()) {
-    LOG_WARN(
-        "NVIDIA encoding unavailable; trying the next encoder backend");
-    is_hardware_acceleration_supported = false;
-    return false;
-  }
-
-  NV_ENCODE_API_FUNCTION_LIST functionList = {NV_ENCODE_API_FUNCTION_LIST_VER};
-  NVENCSTATUS nvEncStatus = NvEncodeAPICreateInstance_ld(&functionList);
-  if (nvEncStatus != NV_ENC_SUCCESS) {
-    is_hardware_acceleration_supported = false;
-    return false;
-  }
-
-  is_hardware_acceleration_supported = true;
-  return true;
+  return CheckIsCudaEncodeSupported(VideoCodecType::H264);
 }
 
 GUID NvEncoderGuid(VideoCodecType codec) {
@@ -156,35 +137,62 @@ cudaVideoCodec CudaDecoderCodec(VideoCodecType codec) {
   return cudaVideoCodec_NumCodecs;
 }
 
-bool CheckIsCudaEncodeSupported(VideoCodecType codec) {
-  if (codec == VideoCodecType::H264) return CheckIsCudaEncodeSupported();
-  const auto probe = [](GUID guid) {
-    if (!CheckIsCudaEncodeSupported()) return false;
-    CUdevice device;
-    CUcontext context;
-    if (cuDeviceGet_ld(&device, 0) != CUDA_SUCCESS ||
-        cuCtxCreate_ld(&context, 0, device) != CUDA_SUCCESS)
-      return false;
-    bool available = false;
-    try {
-      NvEncoderCuda encoder(context, 1920, 1080, NV_ENC_BUFFER_FORMAT_NV12, 0);
-      available = encoder.SupportsCodec(guid, NV_ENC_BUFFER_FORMAT_NV12) &&
-                  encoder.GetCapabilityValue(guid,
-                                             NV_ENC_CAPS_WIDTH_MAX) >= 1920 &&
-                  encoder.GetCapabilityValue(guid,
-                                             NV_ENC_CAPS_HEIGHT_MAX) >= 1080;
-    } catch (const std::exception& error) {
-      LOG_WARN("NVENC codec capability query failed: {}", error.what());
-    }
-    cuCtxDestroy_ld(context);
-    return available;
+static bool ProbeNvenc(VideoCodecType codec) {
+  if (LoadNvEncodeApi() != 0) return false;
+
+  constexpr int width = 1920, height = 1080;
+  const GUID guid = NvEncoderGuid(codec);
+  const auto supports = [=](NvEncoder& encoder) {
+    return encoder.SupportsCodec(guid, NV_ENC_BUFFER_FORMAT_NV12) &&
+           encoder.GetCapabilityValue(guid, NV_ENC_CAPS_WIDTH_MAX) >= width &&
+           encoder.GetCapabilityValue(guid, NV_ENC_CAPS_HEIGHT_MAX) >= height;
   };
+
+#ifdef _WIN32
+  // Match NvidiaVideoEncoder::Init. A working D3D11 session needs no
+  // temporary CUDA context during negotiation.
+  try {
+    auto encoder = NvEncoderD3D11::Create(width, height);
+    if (encoder && supports(*encoder)) return true;
+  } catch (const std::exception& error) {
+    LOG_WARN("D3D11 NVENC capability query failed: {}", error.what());
+  }
+#endif
+
+  if (!CudaInitializer::Init()) return false;
+  // Keep the lightweight H.264 CUDA check without opening a context.
+  if (codec == VideoCodecType::H264) {
+    NV_ENCODE_API_FUNCTION_LIST api = {NV_ENCODE_API_FUNCTION_LIST_VER};
+    return NvEncodeAPICreateInstance_ld(&api) == NV_ENC_SUCCESS;
+  }
+
+  CUdevice device;
+  CUcontext context;
+  if (cuDeviceGet_ld(&device, 0) != CUDA_SUCCESS ||
+      cuCtxCreate_ld(&context, 0, device) != CUDA_SUCCESS)
+    return false;
+  bool available = false;
+  try {
+    NvEncoderCuda encoder(context, width, height, NV_ENC_BUFFER_FORMAT_NV12, 0);
+    available = supports(encoder);
+  } catch (const std::exception& error) {
+    LOG_WARN("CUDA NVENC capability query failed: {}", error.what());
+  }
+  cuCtxDestroy_ld(context);
+  return available;
+}
+
+bool CheckIsCudaEncodeSupported(VideoCodecType codec) {
+  if (codec == VideoCodecType::H264) {
+    static const bool h264 = ProbeNvenc(VideoCodecType::H264);
+    return h264;
+  }
   if (codec == VideoCodecType::AV1) {
-    static const bool av1 = probe(NV_ENC_CODEC_AV1_GUID);
+    static const bool av1 = ProbeNvenc(VideoCodecType::AV1);
     return av1;
   }
   if (codec == VideoCodecType::H265) {
-    static const bool hevc = probe(NV_ENC_CODEC_HEVC_GUID);
+    static const bool hevc = ProbeNvenc(VideoCodecType::H265);
     return hevc;
   }
   return false;

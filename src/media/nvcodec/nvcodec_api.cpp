@@ -270,7 +270,9 @@ int LoadNvDecodeApi() {
 }
 
 int LoadNvEncodeApi() {
+#ifndef _WIN32
   if (LoadCudaDriver() != 0) return -1;
+#endif
   std::lock_guard<std::mutex> lock(nvcodec_dll_mutex);
   if (nvencode_api_loaded) return 0;
 
