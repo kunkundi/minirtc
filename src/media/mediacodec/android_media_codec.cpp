@@ -17,6 +17,7 @@
 
 namespace minirtc {
 namespace {
+constexpr int64_t kOutputTimeoutUs = 2'000'000;
 using Format = std::unique_ptr<AMediaFormat, decltype(&AMediaFormat_delete)>;
 Format NewFormat() { return {AMediaFormat_new(), AMediaFormat_delete}; }
 int Field(AMediaFormat* f, const char* key, int fallback) {
@@ -69,6 +70,7 @@ struct AndroidCodecState {
   AMediaCodec* codec = nullptr;
   bool started = false, failed = false;
   bool encoder = false, surface_output = false;
+  bool surface_rejected = false;
   VideoCodecType type = VideoCodecType::H264;
   std::string name;
   std::unique_ptr<AndroidSurface> placeholder;
@@ -77,6 +79,9 @@ struct AndroidCodecState {
   int crop_left = 0, crop_top = 0, crop_right = 0, crop_bottom = 0;
   std::vector<uint8_t> csd;
   std::map<int64_t, Pending> pending;
+  bool MayReorderPictures() const {
+    return !encoder && type == VideoCodecType::H265;
+  }
   void Stop() {
     std::lock_guard<std::mutex> lock(mutex);
     if (codec) {
@@ -130,6 +135,7 @@ struct SurfaceBuffer {
     if (window != state->output_window) {
       auto* target = window ? window : state->placeholder->window;
       if (AMediaCodec_setOutputSurface(state->codec, target) != AMEDIA_OK) {
+        state->surface_rejected = window != nullptr;
         state->failed = true;
         return -1;
       }
@@ -142,6 +148,7 @@ struct SurfaceBuffer {
     consumed = true;
     if (AMediaCodec_releaseOutputBuffer(state->codec, index, true) !=
         AMEDIA_OK) {
+      state->surface_rejected = true;
       state->failed = true;
       return -1;
     }
@@ -214,11 +221,13 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
   if (index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) return [] {};
   if (index < 0) {
     if (index != AMEDIACODEC_INFO_TRY_AGAIN_LATER) s.failed = true;
-    // Bound outstanding metadata and detect a wedged vendor component.
+    // An HEVC decoder may need more input before releasing the oldest PTS.
+    // The transport still resets a full, stalled decoder at a fresh keyframe.
     if (!s.pending.empty() &&
         (s.pending.size() > 120 ||
-         clock->CurrentTimeUs() - s.pending.begin()->second.submitted >
-             2000000))
+         (!s.MayReorderPictures() &&
+          clock->CurrentTimeUs() - s.pending.begin()->second.submitted >
+              kOutputTimeoutUs)))
       s.failed = true;
     return {};
   }
@@ -377,7 +386,15 @@ AndroidMediaCodec::~AndroidMediaCodec() {
   StopCodec();
 }
 void AndroidMediaCodec::StopCodec() {
-  if (state_) state_->Stop();
+  if (!state_) return;
+  state_->Stop();
+  // Stop invalidates all retained tokens under the codec lock. Remember a
+  // rejected display Surface across keyframe recovery for this decoder only.
+  if (type_ == VideoCodecType::H265 && state_->surface_rejected) {
+    prefer_buffer_output_ = true;
+    LOG_WARN("MediaCodec [{}] rejected display Surface, trying HEVC buffer output",
+             state_->name);
+  }
   state_.reset();
 }
 void AndroidMediaCodec::Stop() {
@@ -412,22 +429,30 @@ bool AndroidMediaCodec::Configure(int w, int h) {
   width_ = w;
   height_ = h;
   if (!AndroidMediaCodec::IsValidSize(w, h)) return false;
-  for (const auto& info : FindAndroidCodecs(type_, encoder_, w, h)) {
-    if (!encoder_ && !native_output_ && !info.color) continue;
-    if (encoder_ && config_.UseDesktopRealtimeRateControl() &&
-        ConfigureCandidate(info, w, h, true)) return true;
-    // A vendor codec can reject CBR for a particular profile or size. Retry
-    // that same codec with its original format before moving to the next one.
-    if (ConfigureCandidate(info, w, h, false)) return true;
-  }
-  return false;
+  const auto codecs = FindAndroidCodecs(type_, encoder_, w, h);
+  auto try_output = [&](bool surface) {
+    for (const auto& info : codecs) {
+      if (!encoder_ && !surface && !info.color) continue;
+      if (encoder_ && config_.UseDesktopRealtimeRateControl() &&
+          ConfigureCandidate(info, w, h, true, false)) return true;
+      // A vendor codec can reject CBR for a particular profile or size.
+      if (ConfigureCandidate(info, w, h, false, surface)) return true;
+    }
+    return false;
+  };
+  const bool native = !encoder_ && native_output_;
+  const bool surface_first = native && !prefer_buffer_output_;
+  if (try_output(surface_first)) return true;
+  // HEVC has no software decoder. The same hardware component may still
+  // expose usable I420/NV12 buffers when its Surface path is unavailable.
+  return native && type_ == VideoCodecType::H265 && try_output(!surface_first);
 }
 
 bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, int h,
-                                           bool request_cbr) {
+                                           bool request_cbr, bool surface_output) {
   auto s = std::make_shared<AndroidCodecState>();
   s->encoder = encoder_;
-  s->surface_output = !encoder_ && native_output_;
+  s->surface_output = surface_output;
   s->type = type_;
   s->name = info.name;
   s->width = w;
@@ -505,7 +530,7 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
   state_ = std::move(s);
   LOG_INFO(
       "Using MediaCodec [{}] {}x{}{}", info.name, w, h,
-      native_output_ && !encoder_ ? " Surface output" : " ByteBuffer output");
+      surface_output ? " Surface output" : " ByteBuffer output");
   return true;
 }
 
@@ -536,6 +561,12 @@ void AndroidMediaCodec::DrainLoop() {
     if (state_) {
       std::lock_guard<std::mutex> codec_lock(state_->mutex);
       pending = !state_->failed && !state_->pending.empty();
+      // Stop polling an idle reorder queue without losing its references.
+      // The next successful input wakes this thread immediately.
+      if (pending && state_->MayReorderPictures() &&
+          clock_->CurrentTimeUs() - state_->pending.rbegin()->second.submitted >
+              kOutputTimeoutUs)
+        pending = false;
     }
     auto changed = [&] { return stopping_ || sequence != input_sequence_; };
     if (pending)
@@ -621,6 +652,12 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
     if (action == H265DecoderConfig::Action::NoPicture) return Result::Ok;
     if (action == H265DecoderConfig::Action::RequestKeyFrame) return Result::NeedKeyFrame;
     reconfigure = action == H265DecoderConfig::Action::Configure;
+    // A Surface error can arrive asynchronously just before the recovery IDR.
+    // Reuse that IDR instead of dropping it to request yet another one.
+    if (state_ && hevc_config_.random_access) {
+      std::lock_guard<std::mutex> codec_lock(state_->mutex);
+      reconfigure = reconfigure || state_->failed;
+    }
     // MediaCodec receives VPS/SPS/PPS through csd-0 at configure time.
     picture_offset = hevc_config_.picture_offset;
     w = hevc_config_.width;

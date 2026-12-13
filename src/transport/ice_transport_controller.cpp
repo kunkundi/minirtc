@@ -43,7 +43,7 @@ constexpr int64_t kQueueDelayWindowMs = 1000;
 // Completed frames allowed to wait for the decoder before the receiver holds
 // new ones back. Two keeps the added delay to roughly two decode intervals
 // while still absorbing normal arrival jitter.
-constexpr int kMaxDecodeBacklog = 2;
+constexpr int kMaxQueuedDecodes = 2;
 constexpr int64_t kVideoCodecRetryIntervalMs = 1000;
 // Limit regular keyframe bytes independently of the pacer's queue draining.
 constexpr int64_t kDesktopKeyFrameBudgetMs = 180;
@@ -663,6 +663,17 @@ uint32_t IceTransportController::AddDataSendChannel(
   return context->transceiver ? context->transceiver->GetSsrc() : 0;
 }
 
+int IceTransportController::MaxPendingDecodes() const {
+#if defined(__ANDROID__)
+  // A reservation lives until the output callback is released. HEVC MediaCodec
+  // can retain several pictures before returning the first one. Leave room
+  // for those pictures without increasing the compressed frame task queue.
+  if (video_codec_hardware_ && video_codec_type_ == VideoCodecType::H265)
+    return 8;
+#endif
+  return kMaxQueuedDecodes;
+}
+
 uint32_t IceTransportController::AddVideoReceiveChannel(
     const std::string& channel_name, uint32_t ssrc, uint32_t rtx_ssrc) {
   std::unique_lock lock(stream_receivers_mutex_);
@@ -705,11 +716,12 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
       auto self = weak_self.lock();
       if (!self || !self->task_queue_decode_) return false;
       const int queued = self->task_queue_decode_->PendingTasks();
-      if (queued >= kMaxDecodeBacklog) return false;
-      if (backlog->pending < kMaxDecodeBacklog) return true;
+      if (queued >= kMaxQueuedDecodes) return false;
+      const int limit = self->MaxPendingDecodes();
+      if (backlog->pending < limit) return true;
       // A decoder which lost its output callbacks needs a fresh IDR to
       // reset. Allow one recovery task after the normal output timeout.
-      return keyframe && queued == 0 && backlog->pending == kMaxDecodeBacklog &&
+      return keyframe && queued == 0 && backlog->pending == limit &&
              self->clock_->CurrentTimeMs() - backlog->last_submission_ms >=
                  video_recovery::kDecodeOutputTimeoutMs;
     });
@@ -3033,8 +3045,9 @@ void IceTransportController::OnReceiveCompleteFrame(
     }
     stream_context->decode_inputs_without_output.fetch_add(
         1, std::memory_order_relaxed);
-    if (reservation->previously_pending >= kMaxDecodeBacklog &&
-        reservation->backlog->pending > kMaxDecodeBacklog) {
+    const int limit = self->MaxPendingDecodes();
+    if (reservation->previously_pending >= limit &&
+        reservation->backlog->pending > limit) {
       codec->RecoverAtKeyFrame();
     }
     int num_frame_returned = codec->Decode(

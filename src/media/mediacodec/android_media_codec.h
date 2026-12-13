@@ -49,12 +49,14 @@ class AndroidMediaCodec final {
 
  private:
   bool Configure(int width, int height);
-  bool ConfigureCandidate(const AndroidCodecInfo& info, int width, int height, bool request_cbr);
+  bool ConfigureCandidate(const AndroidCodecInfo& info, int width, int height,
+                          bool request_cbr, bool surface_output);
   void DrainLoop();
   void StopCodec();
   std::shared_ptr<SystemClock> clock_;
   VideoCodecType type_;
   const bool encoder_, native_output_;
+  bool prefer_buffer_output_ = false;
   MediaCodecConfig config_;
   mutable std::mutex mutex_;
   std::condition_variable wake_;

@@ -242,6 +242,7 @@ class IceTransportController
     std::shared_ptr<DecodeBacklog> backlog;
     const int previously_pending;
   };
+  int MaxPendingDecodes() const;
   void OnReceiveCompleteFrame(std::unique_ptr<ReceivedFrame> received_frame,
                               const std::string& channel_name,
                               std::shared_ptr<DecodeReservation> reservation);
