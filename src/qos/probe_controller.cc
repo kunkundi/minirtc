@@ -512,7 +512,8 @@ bool ProbeController::TimeForAlrProbe(Timestamp at_time) const {
   return false;
 }
 
-std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time) {
+std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
+                                                        bool direct_recovery) {
   if (!network_available_ || (require_video_ && !video_started_) ||
       video_paused_)
     return {};
@@ -577,11 +578,22 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time) {
   }
   auto recovery = RecoverProbing(at_time);
   if (!recovery.empty()) return recovery;
-  if (TimeForAlrProbe(at_time)) {
+  // After a large cut even a few desktop frames can fill the reduced
+  // budget. ALR probes then stop and additive recovery can take minutes.
+  // Test one step at the ordinary ALR interval on clean routed video only.
+  // As with ALR, only a measured result can raise the estimate.
+  const bool retry_direct =
+      direct_recovery && !relay_path_ && video_started_ &&
+      !alr_start_time_ && estimated_bitrate_ < start_bitrate_ &&
+      (max_total_allocated_bitrate_.IsZero() ||
+       estimated_bitrate_ < max_total_allocated_bitrate_) &&
+      at_time - time_last_probing_initiated_ >= config_.alr_probing_interval &&
+      bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited;
+  if (TimeForAlrProbe(at_time) || retry_direct) {
     return InitiateProbing(
         at_time,
         std::vector<DataRate>{estimated_bitrate_ * config_.alr_probe_scale},
-        true);
+        /*probe_further=*/!retry_direct);
   }
   // A normal-state transition can arrive just before the cooldown expires.
   // Keep that one recovery opportunity within GCC's original five-second

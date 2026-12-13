@@ -11,6 +11,9 @@
 namespace minirtc {
 namespace {
 constexpr int64_t kLossUpdateInterval = 1000;
+constexpr TimeDelta kDirectFeedbackTimeout = TimeDelta::Seconds(1);
+constexpr TimeDelta kDirectRttHeadroom = TimeDelta::Millis(15);
+constexpr TimeDelta kDirectMaxRtt = TimeDelta::Millis(100);
 
 // Pacing-rate relative to our target send rate.
 // Multiplicative factor that is applied to the target bitrate to calculate
@@ -85,8 +88,7 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   }
   relay_path_ = relay_path;
   host_direct_path_ = normalized_host_direct;
-  last_lan_feedback_time_ = Timestamp::MinusInfinity();
-  last_lan_wire_rtt_ = TimeDelta::PlusInfinity();
+  ResetDirectFeedback();
   lan_low_latency_policy_.Reset();
   probe_controller_->SetRelayPath(relay_path);
   const DataRate start =
@@ -152,7 +154,10 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
 NetworkControlUpdate CongestionControl::OnNetworkAvailability(
     NetworkAvailability msg) {
   NetworkControlUpdate update;
-  if (!msg.network_available) pending_relay_probe_.reset();
+  if (!msg.network_available) {
+    pending_relay_probe_.reset();
+    ResetDirectFeedback();
+  }
   update.probe_cluster_configs = probe_controller_->OnNetworkAvailability(msg);
   return update;
 }
@@ -179,7 +184,15 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
 
   // Publish the current estimate before evaluating periodic ALR probes.
   MaybeTriggerOnNetworkChanged(&update, msg.at_time);
-  auto probes = probe_controller_->Process(msg.at_time);
+  const bool direct_recovery =
+      clean_direct_since_.IsFinite() &&
+      msg.at_time - clean_direct_since_ >= TimeDelta::Seconds(1) &&
+      msg.at_time >= last_feedback_time_ &&
+      msg.at_time - last_feedback_time_ < kDirectFeedbackTimeout &&
+      msg.at_time - last_video_send_ < kDirectFeedbackTimeout &&
+      !loss_tracker_.recent().lost && !last_estimated_fraction_loss_ &&
+      encoding_rate_ratio_ >= LanLowLatencyPolicy::kMinEncodingRateRatio;
+  auto probes = probe_controller_->Process(msg.at_time, direct_recovery);
   update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
                                       probes.begin(), probes.end());
 
@@ -249,7 +262,10 @@ void CongestionControl::OnSentPacket(size_t bytes_sent, Timestamp at_time,
     probe_bitrate_estimator_->OnProbePacketSent(
         probe_cluster_id, DataSize::Bytes(bytes_sent), at_time);
   }
-  if (is_video) probe_controller_->OnVideoPacketSent();
+  if (is_video) {
+    last_video_send_ = at_time;
+    probe_controller_->OnVideoPacketSent();
+  }
   alr_detector_->OnBytesSent(bytes_sent, at_time.ms());
   acknowledged_bitrate_estimator_->SetAlr(
       alr_detector_->GetApplicationLimitedRegionStartTime().has_value());
@@ -275,7 +291,16 @@ void CongestionControl::OnProbeAborted(int cluster_id, Timestamp at_time,
 
 void CongestionControl::OnVideoSendPaused(bool paused, Timestamp /*at_time*/) {
   probe_controller_->OnVideoSendPaused(paused);
-  if (paused) pending_relay_probe_.reset();
+  if (paused) {
+    pending_relay_probe_.reset();
+    ResetDirectFeedback();
+  }
+}
+
+void CongestionControl::ResetDirectFeedback() {
+  last_feedback_time_ = Timestamp::MinusInfinity();
+  last_wire_rtt_ = direct_min_rtt_ = TimeDelta::PlusInfinity();
+  clean_direct_since_ = last_video_send_ = Timestamp::MinusInfinity();
 }
 
 void CongestionControl::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
@@ -339,8 +364,13 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
         min_wire_rtt, LanLowLatencyPolicy::ComputeWireRtt(
                           feedback_rtt, feedback.arrival_time_offset));
   }
-  last_lan_wire_rtt_ = min_wire_rtt;
-  last_lan_feedback_time_ = report.feedback_time;
+  if (report.feedback_time < last_feedback_time_ ||
+      report.feedback_time - last_feedback_time_ >= kDirectFeedbackTimeout) {
+    direct_min_rtt_ = TimeDelta::PlusInfinity();
+    clean_direct_since_ = Timestamp::MinusInfinity();
+  }
+  last_wire_rtt_ = min_wire_rtt;
+  last_feedback_time_ = report.feedback_time;
 
   if (max_feedback_rtt.IsFinite()) {
     feedback_max_rtts_.push_back(max_feedback_rtt.ms());
@@ -434,22 +464,38 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
 
   NetworkControlUpdate update;
 
-  // A sparse desktop can acknowledge only a tiny fraction of the path's
-  // capacity. Require fresh, clean LAN feedback before treating such a sample
-  // as inconclusive. The pacer still leaves low-latency mode on overuse.
-  const bool confirm_alr_backoff =
-      host_direct_path_ && alr_start_time && acknowledged_bitrate &&
-      *acknowledged_bitrate < bandwidth_estimation_->target_rate() * 0.5 &&
-      min_wire_rtt <= LanLowLatencyPolicy::kExitMaxRtt &&
+  // A small delay step on a sparse desktop can make AIMD mistake the idle
+  // send rate for path capacity. On routed P2P require a recent RTT baseline
+  // and little queue growth. This does not enable LAN pacing on public paths.
+  const bool routed_video =
+      !relay_path_ && !host_direct_path_ && report.feedback_time >= last_video_send_ &&
+      report.feedback_time - last_video_send_ < kDirectFeedbackTimeout;
+  const bool low_delay = host_direct_path_
+      ? min_wire_rtt <= LanLowLatencyPolicy::kExitMaxRtt
+      : routed_video && direct_min_rtt_.IsFinite() &&
+            min_wire_rtt <= kDirectMaxRtt &&
+            min_wire_rtt <= direct_min_rtt_ + kDirectRttHeadroom;
+  if (routed_video) direct_min_rtt_ = std::min(direct_min_rtt_, min_wire_rtt);
+  const bool clean_feedback = low_delay &&
       feedbacks.size() == report.packet_feedbacks.size() &&
       !loss_tracker_.recent().lost && !bandwidth_estimation_->fraction_loss() &&
       bandwidth_estimation_->loss_based_state() != LossBasedState::kDecreasing &&
       !bandwidth_estimation_->IsRttAboveLimit() &&
       encoding_rate_ratio_ >= LanLowLatencyPolicy::kMinEncodingRateRatio &&
       (!current_data_window_ || outstanding_data_ <= *current_data_window_);
+  const bool confirm_alr_backoff = clean_feedback && alr_start_time &&
+      acknowledged_bitrate &&
+      *acknowledged_bitrate < bandwidth_estimation_->target_rate() * 0.5;
   const auto result = delay_based_bwe_->IncomingPacketFeedbackVector(
       report, acknowledged_bitrate, probe_bitrate, alr_start_time.has_value(),
       confirm_alr_backoff);
+
+  if (!routed_video || !clean_feedback ||
+      result.delay_detector_state != BandwidthUsage::kBwNormal) {
+    clean_direct_since_ = Timestamp::MinusInfinity();
+  } else if (!clean_direct_since_.IsFinite()) {
+    clean_direct_since_ = report.feedback_time;
+  }
 
   if (result.updated) {
     if (result.probe) {
@@ -549,10 +595,10 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   const bool cause_changed = last_probe_limited_cause_ != limited_cause;
 
   const bool fresh_lan_feedback =
-      last_lan_feedback_time_.IsFinite() && at_time >= last_lan_feedback_time_ &&
-      at_time - last_lan_feedback_time_ <= LanLowLatencyPolicy::kMaxFeedbackAge;
+      last_feedback_time_.IsFinite() && at_time >= last_feedback_time_ &&
+      at_time - last_feedback_time_ <= LanLowLatencyPolicy::kMaxFeedbackAge;
   const TimeDelta lan_wire_rtt =
-      fresh_lan_feedback ? last_lan_wire_rtt_ : TimeDelta::PlusInfinity();
+      fresh_lan_feedback ? last_wire_rtt_ : TimeDelta::PlusInfinity();
   LanLowLatencyPolicy::Input lan_input;
   lan_input.at_time = at_time;
   lan_input.relay_path = relay_path_;

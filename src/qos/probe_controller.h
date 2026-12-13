@@ -114,7 +114,8 @@ class ProbeController {
   // `enable_periodic_alr_probing_`, `network_available_` and the path profile.
   void Reset(Timestamp at_time);
 
-  [[nodiscard]] std::vector<ProbeClusterConfig> Process(Timestamp at_time);
+  [[nodiscard]] std::vector<ProbeClusterConfig> Process(
+      Timestamp at_time, bool direct_recovery = false);
 
  private:
   enum class State {

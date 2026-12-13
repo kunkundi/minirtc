@@ -127,6 +127,32 @@ class EncoderBitrateAdjuster {
       if (now_ms - sample.time_ms < 1000) bytes += sample.bytes;
     return static_cast<int>(std::min<int64_t>(bytes * 8, 1000000000));
   }
+  // A few changing digits on a 4K screen can cost much less than a moving
+  // picture. Only extrapolate from recent deltas in the same prediction chain.
+  int DeltaFrameRateForBudget(int64_t now_ms, int media_bps) const {
+    if (media_bps <= 0 || samples_.empty() ||
+        now_ms - samples_.back().time_ms > 500 ||
+        (!rate_drops_.empty() && now_ms - rate_drops_.back().time_ms < 1000))
+      return 0;
+    // Reserve 20% of one second's allocation for size variation. Charge
+    // refreshes once at their actual size, never as a recurring delta.
+    size_t available_bytes = media_bps / 10;
+    size_t largest = 0;
+    int count = 0;
+    for (auto it = samples_.rbegin(); it != samples_.rend(); ++it) {
+      if (now_ms - it->time_ms >= 1000) break;
+      if (it->keyframe) {
+        if (count < 3 || it->bytes >= available_bytes) return 0;
+        available_bytes -= it->bytes;
+        continue;
+      }
+      largest = std::max(largest, it->bytes);
+      ++count;
+    }
+    // A single large change can withdraw the allowance on the next update.
+    if (count < 3 || !largest) return 0;
+    return static_cast<int>(available_bytes / largest);
+  }
   size_t MaxFrameBytes(int64_t now_ms,
                       std::optional<bool> keyframe = std::nullopt) const {
     size_t bytes = 0;

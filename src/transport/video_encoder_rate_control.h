@@ -106,6 +106,9 @@ class VideoEncoderRateControl {
 
   int target_bitrate_bps() const { return target_bitrate_bps_; }
   int encoder_target_bps() const { return encoder_target_bps_; }
+  int DeltaFrameRateForBudget(int64_t now_ms, int media_bps) const {
+    return bitrate_adjuster_.DeltaFrameRateForBudget(now_ms, media_bps);
+  }
   double encoder_utilization() const { return encoder_utilization_; }
   double encoder_network_utilization(int64_t now_ms) {
     return bitrate_adjuster_.NetworkUtilization(now_ms);

@@ -15,6 +15,7 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "api/clock/clock.h"
@@ -257,6 +258,7 @@ class IceTransportController
     std::optional<int> target_width;
     std::optional<int> target_height;
     VideoResolutionLimits encoder_limits;  // published by the encode queue
+    std::pair<int, int> encoder_floor{};  // learned after a rejected downscale
     int source_width = 0;   // capture fitted to viewport and encoder limits
     int source_height = 0;  // aspect-ratio anchor for further adaptation
     std::optional<int64_t> last_active_time;
@@ -264,6 +266,7 @@ class IceTransportController
     std::optional<int> desired_target_bitrate;
     std::optional<int> applied_target_bitrate;
     bool bitrate_update_queued = false;
+    int64_t bitrate_retry_after_ms = 0;
     VideoEncoderRateControl video_rate_control;
     VideoSendDiagnostics video_send_diagnostics;
     EncoderInputCadence encoder_input_cadence;
@@ -433,6 +436,21 @@ class IceTransportController
     std::atomic<bool> first_decoded_frame_seen{false};
     std::atomic<int> decode_inputs_without_output{0};
     int64_t last_decode_stall_request_ms = 0;
+
+    void ApplyEncoderFloor(int& width, int& height) const {
+      if (width < encoder_floor.first || height < encoder_floor.second) {
+        width = encoder_floor.first;
+        height = encoder_floor.second;
+      }
+    }
+
+    std::pair<int, int> FittedTarget(int max_pixels) const {
+      auto size = FitVideoResolution(source_width, source_height,
+                                     target_width.value_or(source_width),
+                                     target_height.value_or(source_height), {}, max_pixels);
+      ApplyEncoderFloor(size.first, size.second);
+      return size;
+    }
 
     void FinishStartupKeyframe() {
       startup_keyframe_pending = false;

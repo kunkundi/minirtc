@@ -65,6 +65,7 @@ class CongestionControl {
       TargetRateConstraints new_constraints);
   PacerConfig GetPacingRates(Timestamp at_time) const;
   void UpdatePacketLoss(Timestamp at_time);
+  void ResetDirectFeedback();
 
  private:
   const RelayQosConfig relay_config_;
@@ -105,8 +106,11 @@ class CongestionControl {
 
   uint8_t last_estimated_fraction_loss_ = 0;
   TimeDelta last_estimated_round_trip_time_ = TimeDelta::PlusInfinity();
-  Timestamp last_lan_feedback_time_ = Timestamp::MinusInfinity();
-  TimeDelta last_lan_wire_rtt_ = TimeDelta::PlusInfinity();
+  Timestamp last_feedback_time_ = Timestamp::MinusInfinity();
+  TimeDelta last_wire_rtt_ = TimeDelta::PlusInfinity();
+  TimeDelta direct_min_rtt_ = TimeDelta::PlusInfinity();
+  Timestamp clean_direct_since_ = Timestamp::MinusInfinity();
+  Timestamp last_video_send_ = Timestamp::MinusInfinity();
 
   bool previously_in_alr_ = false;
   bool last_reported_in_alr_ = false;

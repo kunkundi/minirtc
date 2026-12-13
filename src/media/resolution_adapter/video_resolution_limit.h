@@ -44,6 +44,19 @@ inline std::pair<int, int> FitVideoResolution(int source_width, int source_heigh
   return {std::max(2, int(source_width * scale) & ~1),
           std::max(2, int(source_height * scale) & ~1)};
 }
+
+// Prefer a delivered picture at the low end of the ladder. Before the first
+// IDR, use the bounded source instead. Never promote a failed upgrade or
+// jump back to a high-resolution picture on a constrained path.
+inline std::pair<int, int> HevcDownscaleRetry(std::pair<int, int> rejected,
+                                              std::pair<int, int> previous,
+                                              VideoResolutionLimits limits) {
+  const auto retry = FitVideoResolution(previous.first, previous.second,
+                                         0, 0, limits, 640 * 360);
+  if (retry.first <= rejected.first || retry.second <= rejected.second) return {};
+  return retry;
+}
+
 enum class EncoderSizeSupport { Supported, Unsupported, Unavailable };
 
 // Some encoders only reveal their limits by negotiating a concrete format.
