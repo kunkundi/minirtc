@@ -20,6 +20,16 @@ using nlohmann::json;
 
 namespace {
 
+// Capture callbacks may still be in flight when ICE retires a peer.
+void WarnMissingPeer(std::atomic<std::chrono::steady_clock::time_point>& next,
+                     const char* operation) {
+  const auto now = std::chrono::steady_clock::now();
+  auto deadline = next.load(std::memory_order_relaxed);
+  if (now >= deadline && next.compare_exchange_strong(
+          deadline, now + std::chrono::seconds(5), std::memory_order_relaxed))
+    LOG_WARN("{} failed, remote peer not found", operation);
+}
+
 const char* ConnectionStatusToString(MiniRtcConnectionStatus status) {
   switch (status) {
     case MiniRtcConnectionConnecting:
@@ -742,7 +752,8 @@ int PeerConnection::SendVideoFrameToPeer(const MiniRtcVideoFrame* video_frame,
   if (it != peer_connection_map_.end() && it->second) {
     it->second->SendVideoFrame(video_frame, stream_id);
   } else {
-    LOG_WARN("SendVideoFrame failed, remote peer not found");
+    lock.unlock();
+    WarnMissingPeer(next_missing_video_warning_, "SendVideoFrame");
     return -1;
   }
 
@@ -760,7 +771,8 @@ int PeerConnection::SendAudioFrameToPeer(const MiniRtcAudioFrame* audio_frame,
     const int result = it->second->SendAudioFrame(audio_frame, stream_id);
     if (external_signal_ready_) return result;
   } else {
-    LOG_WARN("SendAudioFrame failed, remote peer not found");
+    lock.unlock();
+    WarnMissingPeer(next_missing_audio_warning_, "SendAudioFrame");
     return -1;
   }
 

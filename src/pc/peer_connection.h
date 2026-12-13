@@ -7,6 +7,8 @@
 #ifndef _PEER_CONNECTION_H_
 #define _PEER_CONNECTION_H_
 
+#include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <iostream>
@@ -308,6 +310,8 @@ class PeerConnection {
   std::unordered_map<std::string, std::shared_ptr<ConnectionInterface>>
       peer_connection_map_;
   std::shared_mutex peer_connection_map_mutex_;
+  std::atomic<std::chrono::steady_clock::time_point> next_missing_video_warning_{};
+  std::atomic<std::chrono::steady_clock::time_point> next_missing_audio_warning_{};
   // Ordered with map updates, delivered without holding the map lock.
   std::deque<std::pair<MiniRtcConnectionStatus, std::string>> pending_statuses_;
   bool dispatching_statuses_ = false;
