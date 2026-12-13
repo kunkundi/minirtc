@@ -1,0 +1,398 @@
+--- a/agent/component.c
++++ b/agent/component.c
+@@ -527,6 +527,11 @@
+   cmp->selected_pair.priority = 0;
+   cmp->relay_upgrade_deadline = 0;
+   cmp->relay_upgrade_next_retry = 0;
++  cmp->direct_recheck_until = 0;
++  cmp->direct_recheck_next = 0;
++  cmp->direct_recheck_remaining = 0;
++  cmp->direct_recheck_count = 0;
++  cmp->direct_check_valid = FALSE;
+   cmp->ready_wait_started = 0;
+   cmp->ready_status_last_log = 0;
+   cmp->ready_status = 0;
+--- a/agent/component.h
++++ b/agent/component.h
+@@ -176,6 +176,11 @@
+   GSList *punch_endpoints; /* owned registry, sockets owned by sources */
+   gint64 relay_upgrade_deadline; /* zero until first relay selection */
+   gint64 relay_upgrade_next_retry;
++  gint64 direct_recheck_until;
++  gint64 direct_recheck_next;
++  guint direct_recheck_remaining;
++  guint direct_recheck_count;
++  gboolean direct_check_valid;
+   gint64 ready_wait_started;
+   gint64 ready_status_last_log;
+   guint ready_status; /* zero until the first readiness evaluation */
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -57,6 +57,8 @@
+ #include "agent-priv.h"
+ #include "conncheck.h"
+ #include "punch-priv.h"
++#include "punch.h"
++#include "interfaces.h"
+ #include "discovery.h"
+ #include "socket-priv.h"
+ #include "stun/stun5389.h"
+@@ -83,6 +85,7 @@
+ static gboolean priv_conn_keepalive_tick_agent_locked (NiceAgent *agent,
+     gpointer pointer);
+ static void priv_schedule_next (NiceAgent *agent);
++static gboolean priv_take_recheck (NiceAgent *, NiceComponent *, CandidateCheckPair *);
+
+ static gint64 priv_timer_remainder (gint64 timer, gint64 now)
+ {
+@@ -673,7 +676,8 @@
+              * a pair with a higher priority than this in-progress pair,
+              * ICE spec, sect 8.1.2 "Updating States", item 2.2
+              */
+-            if (!p->retransmit || index > 0)
++            if (!p->retransmit || index > 0 ||
++                !priv_take_recheck (agent, component, p))
+               goto timer_return_timeout;
+
+             /* case: not ready, so schedule a new timeout */
+@@ -814,6 +818,116 @@
+       pair->remote->type != NICE_CANDIDATE_TYPE_RELAYED;
+ }
+
++/* A recheck never extends relay_upgrade_deadline. In particular it cannot
++ * authorize punch sockets, a repeated checklist sweep, or a new allocation. */
++static gboolean
++priv_can_recheck (NiceAgent *agent, NiceComponent *component)
++{
++  return agent->relay_upgrade_timeout && agent->use_ice_udp &&
++      !agent->force_relay && !agent->reliable && agent->support_renomination &&
++      agent->nomination_mode == NICE_NOMINATION_MODE_REGULAR &&
++      component->state == NICE_COMPONENT_STATE_READY &&
++      component->have_local_consent && component->selected_pair.remote_consent.have &&
++      priv_selected_pair_is_relay (component);
++}
++
++static gboolean
++priv_take_recheck (NiceAgent *agent, NiceComponent *component, CandidateCheckPair *p)
++{
++  gint64 left;
++  if (!p->direct_recheck)
++    return TRUE;
++
++  left = component->direct_recheck_until - g_get_monotonic_time ();
++  if (left <= 0 || !priv_can_recheck (agent, component) ||
++      !component->direct_recheck_remaining)
++    return FALSE;
++  /* Reserve the last two seconds and four packets for nomination. */
++  if (!p->use_candidate_on_next_check &&
++      (left <= 2 * G_USEC_PER_SEC || component->direct_recheck_remaining <= 4))
++    return FALSE;
++  component->direct_recheck_remaining--;
++  return TRUE;
++}
++
++static void
++priv_retry_direct_pair (NiceAgent *agent, CandidateCheckPair *p)
++{
++  p->valid = FALSE;
++  p->nominated = FALSE;
++  p->use_candidate_on_next_check = FALSE;
++  p->mark_nominated_on_response_arrival = FALSE;
++  if (p->discovered_pair) {
++    /* Keep the alias attached but ineligible. A new candidate can prune
++     * FAILED entries while the parent is waiting for a fresh response. */
++    SET_PAIR_STATE (agent, p->discovered_pair, NICE_CHECK_DISCOVERED);
++    p->discovered_pair->valid = FALSE;
++    p->discovered_pair->nominated = FALSE;
++  }
++  SET_PAIR_STATE (agent, p, NICE_CHECK_WAITING);
++}
++
++guint
++nice_agent_recheck_direct (NiceAgent *agent, guint sid, guint cid,
++    gboolean require_progress)
++{
++  NiceStream *stream;
++  NiceComponent *component;
++  GSList *i;
++  guint count = 0, pass;
++  gint64 now = g_get_monotonic_time ();
++
++  g_return_val_if_fail (g_main_context_is_owner (agent->main_context), 0);
++  agent_lock (agent);
++  if (!agent_find_component (agent, sid, cid, &stream, &component) ||
++      agent->compatibility != NICE_COMPATIBILITY_RFC5245 ||
++      !priv_can_recheck (agent, component) ||
++      !component->relay_upgrade_deadline || now < component->relay_upgrade_deadline ||
++      component->direct_recheck_count >= 2 ||
++      component->direct_recheck_until || now < component->direct_recheck_next ||
++      (require_progress && !component->direct_check_valid))
++    goto done;
++
++  /* Prefer previously responsive pairs and reflexive addresses over
++   * unrelated private host addresses. Never revive a guessed port. */
++  for (pass = 0; pass < 3 && count < 2; pass++) {
++    for (i = stream->conncheck_list; i && count < 2; i = i->next) {
++      CandidateCheckPair *p = i->data;
++      NiceCandidateImpl *local = (NiceCandidateImpl *) p->local;
++      guint rank;
++      if (!priv_is_direct_upgrade (component, p) || p->succeeded_pair ||
++          (p->state != NICE_CHECK_FAILED && p->state != NICE_CHECK_SUCCEEDED) ||
++          p->nominated || p->stun_transactions ||
++          g_slist_find (agent->triggered_check_queue, p) ||
++          local->punch_internal || p->local->type != NICE_CANDIDATE_TYPE_HOST ||
++          p->local->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
++          p->remote->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
++          g_str_has_prefix (p->remote->foundation, "px-") ||
++          !p->sockptr || p->sockptr != local->sockptr ||
++          p->sockptr->type != NICE_SOCKET_TYPE_UDP_BSD)
++        continue;
++
++      rank = (p->upgrade_events || p->discovered_pair) ? 0 :
++          (p->remote->type == NICE_CANDIDATE_TYPE_HOST ? 2 : 1);
++      if (rank != pass || !nice_interfaces_get_if_index_by_addr (&p->local->addr))
++        continue;
++      priv_retry_direct_pair (agent, p);
++      p->direct_recheck = TRUE;
++      count++;
++    }
++  }
++  if (count) {
++    component->direct_recheck_count++;
++    component->direct_recheck_until = now + 6 * G_USEC_PER_SEC;
++    component->direct_recheck_next = now + 30 * G_USEC_PER_SEC;
++    component->direct_recheck_remaining = 12;
++    priv_schedule_next (agent);
++  }
++done:
++  agent_unlock_and_emit (agent);
++  return count;
++}
++
+ static void priv_append_ready_candidate (GString *, const gchar *, const NiceCandidate *);
+
+ typedef enum {
+@@ -834,7 +948,8 @@
+   GString *text;
+
+   if ((pair->upgrade_events & bit) ||
+-      !priv_relay_upgrade_active (agent, component) ||
++      !(priv_relay_upgrade_active (agent, component) ||
++        component->direct_recheck_until > g_get_monotonic_time ()) ||
+       !priv_is_direct_upgrade (component, pair))
+     return;
+   pair->upgrade_events |= bit;
+@@ -861,12 +976,35 @@
+     guint direct = 0, valid_direct = 0, failed_direct = 0;
+     gboolean nominate_pending = FALSE;
+     gboolean retry;
+-    if (!priv_relay_upgrade_active (agent, component)) {
++    gboolean initial = priv_relay_upgrade_active (agent, component);
++    gboolean late = component->direct_recheck_until > now &&
++        priv_can_recheck (agent, component);
++    if (!initial && component->punch_endpoints)
+       nice_punch_stop_unlocked (agent, component, 0, TRUE);
++    if (!initial && !late) {
++      if (component->direct_recheck_until) {
++        for (j = stream->conncheck_list; j; j = j->next) {
++          CandidateCheckPair *p = j->data;
++          if (p->component_id != component->id || !p->direct_recheck)
++            continue;
++          p->direct_recheck = FALSE;
++          priv_remove_pair_from_triggered_check_queue (agent, p);
++          if (!p->nominated && (p->state == NICE_CHECK_IN_PROGRESS ||
++                  p->state == NICE_CHECK_WAITING))
++            candidate_check_pair_fail (stream, agent, p);
++        }
++        gchar *status = g_strdup_printf ("relay-upgrade event=recheck-complete"
++            " slot=%u requests=%u direct=%d", component->direct_recheck_count,
++            12 - component->direct_recheck_remaining, !priv_selected_pair_is_relay (component));
++        agent_signal_ice_check_status (agent, stream->id, component->id, status);
++        g_free (status);
++        component->direct_recheck_until = 0;
++        component->direct_recheck_remaining = 0;
++      }
+       continue;
+     }
+     keep_timer_going = TRUE;
+-    retry = now >= component->relay_upgrade_next_retry;
++    retry = initial && now >= component->relay_upgrade_next_retry;
+     if (retry)
+       component->relay_upgrade_next_retry = now + 3 * G_USEC_PER_SEC;
+
+@@ -892,7 +1030,8 @@
+           !p->nominated && (p->state == NICE_CHECK_SUCCEEDED ||
+                            p->state == NICE_CHECK_DISCOVERED)) {
+         check = p->succeeded_pair ? p->succeeded_pair : p;
+-        if (check->state == NICE_CHECK_SUCCEEDED &&
++        if ((!late || check->direct_recheck) &&
++            check->state == NICE_CHECK_SUCCEEDED &&
+             !check->use_candidate_on_next_check) {
+           check->use_candidate_on_next_check = TRUE;
+           priv_add_pair_to_triggered_check_queue (agent, check);
+@@ -906,15 +1045,7 @@
+        * socket, so only keep their initial attempt, without reusing it. */
+       if (retry && p->state == NICE_CHECK_FAILED && !p->succeeded_pair &&
+           p->local->transport == NICE_CANDIDATE_TRANSPORT_UDP) {
+-        p->valid = FALSE;
+-        p->nominated = FALSE;
+-        p->use_candidate_on_next_check = FALSE;
+-        p->mark_nominated_on_response_arrival = FALSE;
+-        if (p->discovered_pair) {
+-          p->discovered_pair->valid = FALSE;
+-          p->discovered_pair->nominated = FALSE;
+-        }
+-        SET_PAIR_STATE (agent, p, NICE_CHECK_WAITING);
++        priv_retry_direct_pair (agent, p);
+         nice_debug ("Agent %p : relay upgrade: retry direct pair %p", agent, p);
+       }
+     }
+@@ -1194,6 +1325,14 @@
+             stopping_criterion = TRUE;
+             nice_debug ("Agent %p : stopping criterion: "
+                 "valid host-host pair", agent);
++          } else if (first_nomination && agent->relay_upgrade_timeout &&
++              !agent->force_relay && !agent->reliable &&
++              stream->n_components == 1 &&
++              this_component_pair->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++              priv_is_direct_upgrade (component, this_component_pair)) {
++            /* A validated direct UDP path, including srflx/prflx, can be
++             * nominated without waiting for a second pair or TURN timeout. */
++            stopping_criterion = TRUE;
+           } else if (first_nomination &&
+               p_valid >= NICE_MIN_NUMBER_OF_VALID_PAIRS) {
+             stopping_criterion = TRUE;
+@@ -2708,8 +2847,9 @@
+
+   pair = priv_add_new_check_pair (agent, stream_id, component,
+       (NiceCandidateImpl *) local, (NiceCandidateImpl *) remote, initial_state);
+-  if (pair && !(component->punch_endpoints && component->state == NICE_COMPONENT_STATE_READY &&
+-      priv_relay_upgrade_active (agent, component))) {
++  if (pair && !(component->state == NICE_COMPONENT_STATE_READY &&
++      ((component->punch_endpoints && priv_relay_upgrade_active (agent, component)) ||
++       (priv_can_recheck (agent, component) && priv_is_direct_upgrade (component, pair))))) {
+     if (component->state == NICE_COMPONENT_STATE_CONNECTED ||
+         component->state == NICE_COMPONENT_STATE_READY) {
+       agent_signal_component_state_change (agent,
+@@ -3284,7 +3424,8 @@
+     }
+   }
+   /* send the conncheck */
+-  if (agent_socket_send (pair->sockptr, &pair->remote->addr,
++  if (!priv_take_recheck (agent, component, pair) ||
++      agent_socket_send (pair->sockptr, &pair->remote->addr,
+       buffer_len, (gchar *)stun->buffer) < 0) {
+     if (cand_use)
+       priv_report_upgrade_pair (agent, component, pair, UPGRADE_NOMINATION_SEND_FAILED);
+@@ -3337,7 +3478,7 @@
+
+     /* Keep higher-priority direct checks during the negotiated background
+      * window. They do not delay READY for the working relay. */
+-    if (priv_relay_upgrade_active (agent, component) &&
++    if ((priv_relay_upgrade_active (agent, component) || p->direct_recheck) &&
+         priv_is_direct_upgrade (component, p)) {
+       i = next;
+       continue;
+@@ -3474,7 +3615,8 @@
+                  * than the nominated pair requires to pursue the
+                  * conncheck
+                  */
+-                else if (component->state == NICE_COMPONENT_STATE_READY)
++                else if (component->state == NICE_COMPONENT_STATE_READY &&
++                    !(priv_can_recheck (agent, component) && priv_is_direct_upgrade (component, p)))
+                   agent_signal_component_state_change (agent, stream->id,
+                       component->id, NICE_COMPONENT_STATE_CONNECTED);
+             }
+@@ -3502,10 +3644,29 @@
+
+   if (i) {
+     nice_debug ("Agent %p : Adding a triggered check to conn.check list (local=%p).", agent, local);
++    /* An authenticated triggered check can reveal a changed mapping.
++     * Follow it only on an admitted socket and peer IP. Share the same
++     * deadline and packet budget, including the subsequent nomination. */
++    gboolean recheck = FALSE;
++    if (component->direct_recheck_until > g_get_monotonic_time () &&
++        remote_cand->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE &&
++        priv_can_recheck (agent, component)) {
++      for (i = stream->conncheck_list; i; i = i->next) {
++        CandidateCheckPair *prior = i->data;
++        if (prior->direct_recheck && prior->sockptr == local_socket &&
++            prior->component_id == component->id &&
++            nice_address_equal_no_port (&prior->remote->addr, &remote_cand->addr)) {
++          recheck = TRUE;
++          break;
++        }
++      }
++    }
+     p = priv_conn_check_add_for_candidate_pair_matched (agent, stream->id,
+         component, local, remote_cand, NICE_CHECK_WAITING);
+-    if (p)
++    if (p) {
++      p->direct_recheck = recheck && priv_is_direct_upgrade (component, p);
+       priv_add_pair_to_triggered_check_queue (agent, p);
++    }
+     return TRUE;
+   }
+   else {
+@@ -3776,14 +3937,10 @@
+   }
+
+   if (new_pair) {
+-    /* note: when new_pair is distinct from p, it means new_pair is a
+-     * previously discovered peer-reflexive candidate pair, so we don't
+-     * set the valid flag on p in this case, because the valid flag is
+-     * already set on the discovered pair.
+-     */
+-    if (new_pair == p)
+-      p->valid = TRUE;
+-    else
++    /* A retry clears validity on the discovered child. The new response
++     * validates only the matching address on this socket. */
++    new_pair->valid = TRUE;
++    if (new_pair != p)
+       /* this new_pair distinct from p may also be in state failed (if
+        * the related succeeded pair p was in state failed previously, but
+        * retriggered a successful check a bit later), so we force its
+@@ -4007,6 +4164,10 @@
+ 	  }
+ 	}
+
++        if (ok_pair->valid && agent->relay_upgrade_timeout &&
++            ok_pair->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++            priv_is_direct_upgrade (component, ok_pair))
++          component->direct_check_valid = TRUE;
+         if (ok_pair->valid)
+           priv_report_upgrade_pair (agent, component, ok_pair, UPGRADE_CHECK_VALID);
+ 	if (ok_pair->nominated == TRUE) {
+--- a/agent/conncheck.h
++++ b/agent/conncheck.h
+@@ -97,6 +97,7 @@
+   NiceCheckState state;
+   gboolean nominated;
+   gboolean valid;
++  gboolean direct_recheck; /* existing pair admitted to the current short retry */
+   guint upgrade_events; /* diagnostics already reported for this pair */
+   gboolean use_candidate_on_next_check;
+   gboolean mark_nominated_on_response_arrival;
+--- a/agent/punch.h
++++ b/agent/punch.h
+@@ -21,6 +21,9 @@
+  * checks before closing. Selected sockets survive both operations. */
+ void nice_agent_punch_stop (NiceAgent *, guint, guint, guint64 generation,
+     gboolean finish);
++/* Only for peers that negotiated late direct checks and completed DTLS.
++ * Returns the number of original UDP pairs scheduled on the owning context. */
++guint nice_agent_recheck_direct (NiceAgent *, guint, guint, gboolean require_progress);
+ /* punch-packet signal: stream, component, generation, handle,
+  * NiceCandidate (addr=raw source, base_addr=actual bound address), GBytes.
+  * Emitted outside the agent lock. Caller must reject stale scope and verify
+--- a/nice/libnice.sym
++++ b/nice/libnice.sym
+@@ -176,6 +176,7 @@
+ stun_usage_turn_process
+ stun_usage_turn_refresh_process
+ nice_agent_punch_get_deadline
++nice_agent_recheck_direct
+ nice_agent_punch_send
+ nice_agent_punch_promote
+ nice_agent_punch_stop

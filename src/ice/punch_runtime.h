@@ -71,6 +71,7 @@ class PunchRuntime {
   uint64_t epoch_;
   const uint64_t log_id_;
   uint32_t control_tx_ = 0, control_rx_ = 0, control_tx_errors_ = 0;
+  uint32_t control_tx_bytes_ = 0;
   uint32_t probes_tx_ = 0, probes_rx_ = 0, acks_tx_ = 0, acks_matched_ = 0;
   uint32_t direct_rx_ = 0, send_errors_ = 0, promotion_failures_ = 0;
   const PunchConfig local_config_;

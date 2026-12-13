@@ -22,6 +22,7 @@ class PunchProcessBudget {
   uint64_t Acquire();
   void Release(uint64_t round);
   bool Take(uint64_t round, bool ack, int64_t now_ms);
+  bool ReserveDirectCheck(uint64_t session, int64_t now_ms);
   static PunchProcessBudget& Shared();
 
  private:
@@ -30,6 +31,8 @@ class PunchProcessBudget {
     bool ack;
   };
   std::mutex mutex_;
+  uint64_t recheck_session_ = 0;
+  int64_t recheck_until_ms_ = 0;
   uint64_t next_ = 0;
   std::set<uint64_t> active_;
   std::deque<Waiter> waiting_;

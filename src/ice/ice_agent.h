@@ -213,6 +213,12 @@ class IceAgent {
   std::atomic<bool> punch_remote_supported_{false};
   std::atomic<bool> punch_retry_supported_{false};
   std::atomic<bool> punch_stable_pair_supported_{false};
+  std::atomic<bool> late_check_supported_{false};
+  GSource* late_check_source_ = nullptr;
+  unsigned late_check_slot_ = 0;
+  void ScheduleLateCheck();
+  void CancelLateCheck();
+  static gboolean LateCheckStatic(gpointer data);
   std::atomic<bool> punch_negotiated_once_{false};
   std::map<std::string, PunchMappingSnapshot> punch_snapshots_;
   uint64_t punch_epoch_ = 1, punch_snapshot_id_ = 0;

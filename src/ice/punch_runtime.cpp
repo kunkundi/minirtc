@@ -57,7 +57,10 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
     const int sent =
         nice_agent_send(agent_, stream_, 1, static_cast<guint>(b.size()),
                         reinterpret_cast<const gchar*>(b.data()));
-    if (sent != static_cast<int>(b.size())) ++control_tx_errors_;
+    if (sent != static_cast<int>(b.size()))
+      ++control_tx_errors_;
+    else
+      control_tx_bytes_ += static_cast<uint32_t>(b.size());
   };
   hooks.remote_hello = [this](const Json& hello, int64_t now) {
     LOG_DEBUG("ICE punch session={:016x} event=peer-hello", log_id_);
@@ -347,10 +350,11 @@ void PunchRuntime::Stop(const std::string& reason, bool notify,
       "ICE punch session={:016x} event=stop reason={} attempt={} sockets={} "
       "control_tx_attempts={} control_tx_errors={} control_rx={} direct_rx={} "
       "probes_tx={} probes_rx={} acks_tx={} acks_matched={} "
-      "direct_tx_errors={} promoted={} promotion_failures={}",
+      "direct_tx_errors={} promoted={} promotion_failures={} control_tx_bytes={}",
       log_id_, reason, attempt_, endpoints_.size(), control_tx_,
       control_tx_errors_, control_rx_, direct_rx_, probes_tx_, probes_rx_,
-      acks_tx_, acks_matched_, send_errors_, promoted_, promotion_failures_);
+      acks_tx_, acks_matched_, send_errors_, promoted_, promotion_failures_,
+      control_tx_bytes_);
   nice_agent_punch_stop(agent_, stream_, 1, epoch_, prune_checks);
   if (lease_) lease_->Reset();
   acks_.clear();
@@ -383,14 +387,12 @@ bool PunchRuntime::Tick(int64_t now) {
   if (stopped_) return false;
   if (!budget_) return true;
   if (now >= deadlines_.finish) {
-    if (stable_pair_) {
-      // End discovery on both peers without cancelling an in-flight nomination.
-      // libnice releases unselected promoted sockets at the ICE upgrade deadline.
+    if (stable_pair_ || !StartRetry(now)) {
+      // Normal exhaustion is local to discovery. The other side may have
+      // promoted a socket even if our last ACK was lost. Do not cancel its
+      // nomination. libnice retains only promoted sockets until the original
+      // upgrade deadline. Explicit failures in StartRetry already called Stop.
       Stop("round-complete", /*notify=*/false, /*prune_checks=*/false);
-      return false;
-    }
-    if (!StartRetry(now)) {
-      Stop("timeout");
       return false;
     }
   }

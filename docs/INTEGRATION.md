@@ -276,7 +276,9 @@ MiniRtcVideoBitrateEstimate EstimateScreenVideo(void) {
 - 与当前 CrossDesk Server 配合时，登录和协商消息会携带临时 TURN 凭据。库收到时校验 `host`、`port`、`username`、`password`、`expires_at`，更新后续连接配置；无需把 `COTURN_AUTH_SECRET` 写入应用。
 - 示例参数将静态 TURN 地址与用户名 / 密码留空，使用服务端下发值。需要中继时，服务端必须正确配置 Coturn、公布可达地址并签发有效凭据；`MiniRtcTurnAutoUdpTcp` 本身不会部署中继服务。
 - 桌面 libnice 构建启用 UPnP，可在非强制中继模式尝试网关映射。iOS、Android 和 HarmonyOS 配方禁用 UPnP；实际映射能力还取决于网关。
-- 匹配的 libnice 补丁允许受支持的原生对端在使用中继后继续尝试升级到 P2P；强制中继模式不执行这种升级。不要将其理解为所有对端都能无条件切回直连。
+- 双方支持中继转直连时，首次选中中继后的 30 秒内仍会尝试直连。普通 UDP 直连候选对一旦通过验证，控制端即可发起首次提名，无需等待第二条路径。强制中继模式不执行升级。
+- 双方在 SDP 中协商 `a=x-minirtc-late-check:1` 并完成 DTLS 身份验证后，仍走中继的会话可在首次选中中继后 60～65 秒复查已有的直连 UDP 候选对。仅当本端曾收到有效的直连响应时，才可在 180～185 秒再次复查。进程繁忙时跳过。每端每轮最多选择 2 对，在 6 秒内最多主动发送 12 次检查请求（含重传和提名）。复查复用原有套接字，无需额外信令往返或新建 TURN 分配。
+- 旧版对端和代理连接不启用上述延后复查。启动进程前设置 `MINIRTC_ICE_LATE_CHECKS=0` 可关闭延后复查，保留首轮升级。
 - Windows、Linux 和 macOS 使用设备 ID 建连时，优先发布和检查系统能够识别为有线以太网的直连候选。Wi-Fi 和介质类型未知的候选仍参与连通性检查，有线路径不可达时可通过其他可达候选建连。
 - 默认忽略若干虚拟接口前缀，包括 Docker、TUN / TAP、WireGuard、Tailscale、ZeroTier。Windows 同时匹配网卡显示名称和驱动描述，并跳过 Fake-IP 隧道常用的 `198.18.0.0/15` 地址。需要通过 VPN 或该网段收集候选时，以 `--MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES=true` 重新配置并构建。列表与补丁见 [libnice 配方](../thirdparty/libnice/xmake.lua)。
 

@@ -3,6 +3,17 @@
 #include <algorithm>
 
 namespace minirtc {
+bool PunchProcessBudget::ReserveDirectCheck(uint64_t session, int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // First connections have priority. Both ends of a local session share the
+  // same generation and may participate in the same six-second window.
+  if (!active_.empty()) return false;
+  if (now_ms < recheck_until_ms_) return session == recheck_session_;
+  recheck_session_ = session;
+  recheck_until_ms_ = now_ms + 6000;
+  return true;
+}
+
 uint64_t PunchProcessBudget::Acquire() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (active_.size() >= 2 || next_ == UINT64_MAX) return 0;

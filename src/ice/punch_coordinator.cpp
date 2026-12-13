@@ -175,19 +175,17 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
         Stop("conflict");
         return;
       }
-      // A duplicate HELLO can solicit the cached PREPARE; the responder never
-      // echoes duplicate HELLOs, avoiding a response loop.
-      if (offer_ && !prepare_.empty() && state_ == State::Preparing) {
-        Emit(hello_);
-        Emit(prepare_);
-      }
+      // PREPARE already retransmits together with our HELLO on a bounded
+      // timer. An echo must not cause another pair of packets over TURN.
       return;
     }
     remote_hello_ = value;
     remote_hello_payload_ = packet->payload;
     if (hooks_.remote_hello) hooks_.remote_hello(value, now);
     if (!offer_) {
-      Emit(hello_);
+      // Both endpoints send HELLO on entry. Avoid reflecting a simultaneous
+      // first packet over TURN. A late peer may have missed all our sends.
+      if (pending_.empty() || retries_ || now >= retry_at_) Emit(hello_);
       return;
     }
     auto proposal = hooks_.plan(local_hello_, remote_hello_);

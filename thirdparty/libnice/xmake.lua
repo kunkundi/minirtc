@@ -28,6 +28,9 @@ package("libnice")
         "6493c258143c6a34e34aa78d046959d10c83c2da5db509768ec883feeebf9daf")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "proxy_turn_0.1.24.patch"),
         "cb1baa00bcd7088f72dd50cb04c07df6d1fd45a38d6c5060b0c321ffbd21c6d5")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "direct_recheck_0.1.24.patch"),
+        "65a6350fff3733df8b981067874e2927277c730891248c13040066f1014a05f2")
+    add_configs("direct_recheck_revision", {description = "Bounded direct ICE rechecks", default = "65a6350fff37", type = "string", readonly = true})
     add_configs("proxy_turn_tls_v2", {description = "Preserve TURN authority through TCP proxies", default = true, type = "boolean", readonly = true})
     add_configs("turn_channel_bind", {description = "Bound TURN channel renewal and authentication retries", default = true, type = "boolean", readonly = true})
     add_configs("relay_protocol", {description = "Report the selected local TURN transport", default = true, type = "boolean", readonly = true})
