@@ -78,10 +78,18 @@ int DataChannelSend::SendReliableData(const char* data, size_t size) {
       size > static_cast<size_t>(std::numeric_limits<int>::max()))
     return -1;
 
+  const uint32_t now = GetCurrentTimeMs();
   if (bulk_) {
     const size_t segments = (size + kcp_->mss - 1) / kcp_->mss;
     if (segments > 2 * kBulkWindowSegments) return -1;
-    if (ikcp_waitsnd(kcp_) + segments > 2 * kBulkWindowSegments) return MiniRtcSendWouldBlock;
+    const auto pending = ikcp_waitsnd(kcp_);
+    if (pending + segments > 2 * kBulkWindowSegments) return MiniRtcSendWouldBlock;
+    // After an idle second, probe again before reusing a fast path's rate.
+    if (!pending && now - kcp_->current >= 1000) {
+      bulk_rate_ = kInitialBulkBytesPerSecond;
+      baseline_rtt_ = 0;
+      bulk_startup_ = true;
+    }
   }
   int ret = ikcp_send(kcp_, data, static_cast<int>(size));
   if (ret < 0) {
@@ -89,7 +97,6 @@ int DataChannelSend::SendReliableData(const char* data, size_t size) {
     return ret;
   }
 
-  const uint32_t now = GetCurrentTimeMs();
   if (!bulk_) {
     ikcp_update(kcp_, now);
     if (kcp_->nsnd_que) ikcp_flush(kcp_);
@@ -199,35 +206,54 @@ int DataChannelSend::OnReceiveRtpPacket(const char* data, size_t size) {
 }
 
 void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
-  if (!delivered || !kcp_->nsnd_que || kcp_->rx_srtt <= 0) {
-    if (!kcp_->nsnd_que) delivered_bytes_ = 0;
+  // snd_queue can empty long before snd_buf drains. Keep sampling those
+  // ACKs, but never count an idle gap as delivery time.
+  if (!ikcp_waitsnd(kcp_)) {
+    sample_start_.reset();
+    delivered_bytes_ = 0;
     return;
   }
-  if (!delivered_bytes_) sample_start_ = now;
-  delivered_bytes_ += uint64_t(delivered) * kcp_->mss;
   const int32_t rtt = kcp_->rx_srtt;
-  if (!baseline_rtt_ && rtt < 30) {
-    // Probe at most KCP's initial peer window per RTT. The packet pacer
-    // spreads this over the RTT and delivery samples then drive the rate.
-    bulk_rate_ = std::max<unsigned>(bulk_rate_, 128 * kcp_->mtu * 1000 / rtt);
-  }
-  const uint32_t elapsed = now - sample_start_;
-  if (!baseline_rtt_ || rtt < baseline_rtt_) baseline_rtt_ = rtt;
-  const bool short_path = rtt < 30;
-  const int sample_ms = short_path ? std::max(4, rtt) : std::clamp(rtt, 50, 500);
-  if (elapsed < static_cast<unsigned>(sample_ms)) return;
+  if (!delivered || rtt <= 0) return;
 
-  // Probe above the delivered rate while RTT is stable; yield when queuing
-  // delay grows. Age the baseline so the rate can recover after a route change.
-  const auto delay_margin = std::max(short_path ? 5 : 20, baseline_rtt_ / 4);
-  const bool queued = rtt > baseline_rtt_ + delay_margin;
-  const unsigned gain = queued ? 900 : (short_path ? 2000 : 1250);
-  const auto target = std::clamp<uint64_t>(
-      delivered_bytes_ * gain / elapsed, 64 * 1024,
-      (short_path ? 512ULL : 128ULL) * 1024 * 1024);
-  bulk_rate_ = short_path ? target : (3 * bulk_rate_ + target) / 4;
-  if (queued) baseline_rtt_ += std::max(1, (rtt - baseline_rtt_) / 64);
+  // Use the minimum over the previous and current five-second windows.
+  // A route change can age out without raising the baseline on every ACK.
+  if (!baseline_rtt_ || now - rtt_window_start_ >= 5000) {
+    baseline_rtt_ = baseline_rtt_ ? recent_min_rtt_ : rtt;
+    recent_min_rtt_ = rtt;
+    rtt_window_start_ = now;
+  }
+  recent_min_rtt_ = std::min(recent_min_rtt_, rtt);
+  baseline_rtt_ = std::min(baseline_rtt_, rtt);
+  // Keep KCP's 30 ms low-latency RTO floor as headroom above the path RTT
+  // so a video burst need not trigger a burst of file retransmissions.
+  kcp_->rx_minrto = baseline_rtt_ + 30;
+
+  // The first ACK establishes the left edge of the delivery interval.
+  if (!sample_start_) {
+    sample_start_ = now;
+    return;
+  }
+  delivered_bytes_ += uint64_t(delivered) * kcp_->mss;
+  const uint32_t elapsed = now - *sample_start_;
+  const int sample_ms = std::clamp(rtt, bulk_startup_ ? 4 : 40, 250);
+  if (elapsed < static_cast<uint32_t>(sample_ms)) return;
+
+  const uint64_t rate = delivered_bytes_ * 1000 / elapsed;
+  sample_start_ = now;
   delivered_bytes_ = 0;
+  const int margin = std::clamp(baseline_rtt_ / 4, 10, 20);
+  if (rtt > baseline_rtt_ + margin) {
+    // Leave room for interactive traffic and use smaller probes after a cut.
+    bulk_startup_ = false;
+    bulk_rate_ = std::clamp<uint64_t>(rate * 85 / 100, 64 * 1024, bulk_rate_);
+  } else if (kcp_->nsnd_que) {
+    // Grow only on demonstrated delivery. A short RTT alone says nothing
+    // about capacity, particularly on a bandwidth-limited local link.
+    const unsigned gain = bulk_startup_ ? (rtt < 10 ? 150 : 130) : 106;
+    const auto target = std::min<uint64_t>(bulk_rate_, rate) * gain / 100;
+    bulk_rate_ = std::clamp<uint64_t>(target, bulk_rate_, 512ULL * 1024 * 1024);
+  }
 }
 
 void DataChannelSend::FlushBulkLocked(uint32_t now) {

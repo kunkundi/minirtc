@@ -16,7 +16,7 @@ inline bool IsBulkDataChannel(std::string_view name) {
 }
 
 inline constexpr unsigned kBulkWindowSegments = 4096;
-inline constexpr unsigned kInitialBulkBytesPerSecond = 2 * 1024 * 1024;
+inline constexpr unsigned kInitialBulkBytesPerSecond = 256 * 1024;
 
 }  // namespace minirtc
 

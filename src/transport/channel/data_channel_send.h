@@ -8,6 +8,7 @@
 #define _DATA_CHANNEL_SEND_H_
 
 #include <mutex>
+#include <optional>
 
 #include "bulk_data_channel.h"
 #include "ice_agent.h"
@@ -54,9 +55,12 @@ class DataChannelSend : public MediaChannel,
   bool use_reliable_ = false;
   const bool bulk_;
   unsigned bulk_rate_ = kInitialBulkBytesPerSecond;
-  uint32_t sample_start_ = 0;
+  std::optional<uint32_t> sample_start_;
   uint64_t delivered_bytes_ = 0;
   int32_t baseline_rtt_ = 0;
+  int32_t recent_min_rtt_ = 0;
+  uint32_t rtt_window_start_ = 0;
+  bool bulk_startup_ = true;
   void UpdateBulkRateLocked(uint32_t now, unsigned delivered);
   void FlushBulkLocked(uint32_t now);
   std::shared_ptr<PacedSender> paced_sender_ = nullptr;

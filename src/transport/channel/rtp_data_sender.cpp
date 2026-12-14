@@ -47,7 +47,11 @@ bool RtpDataSender::Enqueue(std::vector<std::unique_ptr<RtpPacket>>& packets) {
 size_t RtpDataSender::BulkAllowance(unsigned bytes_per_second, unsigned mtu) {
   std::lock_guard lock(queue_mutex_);
   bytes_per_second_ = bytes_per_second;
-  const size_t target = 4 + bytes_per_second / (500 * mtu);
+  // KCP starts its RTT clock on admission. Even four queued packets can
+  // look like tens of milliseconds of network delay at low rates.
+  const auto now = std::chrono::steady_clock::now();
+  if (next_batch_ > now + std::chrono::milliseconds(2)) return 0;
+  const size_t target = 1 + bytes_per_second / (500 * mtu);
   return target - std::min(target, pending_.size());
 }
 
@@ -72,9 +76,9 @@ void RtpDataSender::SendBatch() {
   {
     std::lock_guard lock(queue_mutex_);
     // Amortize timer wakeups on a fast path while keeping a train below a
-    // quarter millisecond of traffic (or four packets at startup).
+    // quarter millisecond of traffic, down to a single packet.
     const size_t limit = pace_bulk_
-        ? std::clamp<size_t>(bytes_per_second_ / (4000 * MAX_NALU_LEN), 4, batch.size())
+        ? std::clamp<size_t>(bytes_per_second_ / (4000 * MAX_NALU_LEN), 1, batch.size())
         : 16;
     size_t bytes = 0;
     while (count < limit && !pending_.empty()) {
