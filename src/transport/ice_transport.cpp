@@ -357,7 +357,8 @@ int IceTransport::InitIceTransmission(
   using_network_proxy_ = static_cast<bool>(ice_config.proxy);
   ice_agent_ = std::make_unique<IceAgent>(
       offer_peer_, use_trickle_ice_, use_reliable_ice_, turn_mode_,
-      enable_srtp_, ice_config, direct_policy_);
+      enable_srtp_, ice_config, direct_policy_,
+      IcePathCache::Peers{user_id_, remote_user_id_});
 
   ice_io_statistics_ = std::make_unique<IOStatistics>(
       [this](const IOStatistics::NetTrafficStats& net_traffic_stats) {

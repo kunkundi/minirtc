@@ -25,6 +25,7 @@
 #include "direct_ice_policy.h"
 #include "dtls_handshake_timer.h"
 #include "glib.h"
+#include "ice_path_cache.h"
 #include "ice_server_config.h"
 #include "minirtc_types.h"
 #include "nat_traversal.h"
@@ -81,7 +82,8 @@ class IceAgent {
   IceAgent(bool offer_peer, bool use_trickle_ice, bool use_reliable_ice,
            MiniRtcTurnMode turn_mode, bool enable_srtp,
            const IceServerConfiguration& ice_config,
-           const DirectIcePolicy& direct_policy = {});
+           const DirectIcePolicy& direct_policy = {},
+           IcePathCache::Peers peers = {});
   ~IceAgent();
 
   int CreateIceAgent(nice_cb_state_changed_t on_state_changed,
@@ -171,6 +173,12 @@ class IceAgent {
   FILE* file_out_ = nullptr;
 
  private:
+  const IcePathCache::Peers peers_;
+  uint64_t network_epoch_ = 0;
+  std::atomic<int64_t> gather_start_ms_{0};
+  int64_t direct_ready_ms_ = -1;
+  void ApplyPathHint();
+  void RememberDirectPath();
   void DispatchIceCallback(std::function<void()> callback);
   static void OnIceCheckStatusStatic(NiceAgent*, guint stream_id,
                                      guint component_id, const gchar* status,

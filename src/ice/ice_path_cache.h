@@ -1,0 +1,108 @@
+/*
+ * @Author: DI JUNKUN
+ * @Date: 2026-12-14
+ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ */
+
+#ifndef _ICE_PATH_CACHE_H_
+#define _ICE_PATH_CACHE_H_
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "nice/punch.h"
+
+namespace minirtc {
+
+// One authenticated UDP path per local/remote identity. No sockets, ICE
+// credentials or SDP survive the session. A hint can never select a pair.
+class IcePathCache {
+ public:
+  using Peers = std::pair<std::string, std::string>;
+  struct Entry {
+    NiceDirectPath path;
+    unsigned interface_index;
+    int64_t connected_ms;
+    int64_t last_used_ms;
+  };
+
+  static IcePathCache& Shared() {
+    static IcePathCache cache;
+    return cache;
+  }
+
+  // Reuse the address list already collected by ICE. A connection closing
+  // on a previous network must not repopulate the new network's cache.
+  uint64_t ObserveNetwork(std::vector<std::string> addresses) {
+    std::sort(addresses.begin(), addresses.end());
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (addresses != addresses_) {
+      addresses_ = std::move(addresses);
+      entries_.clear();
+      ++epoch_;
+    }
+    return addresses_.empty() ? 0 : epoch_;
+  }
+
+  static NicePathPreference Preference(int64_t age_ms) {
+    if (age_ms < 0 || age_ms > kLifetimeMs) return NICE_PATH_NONE;
+    if (age_ms <= 30000) return NICE_PATH_RECENT;
+    if (age_ms <= 5 * 60 * 1000) return NICE_PATH_REUSE;
+    return NICE_PATH_RANK;
+  }
+
+  std::optional<Entry> Lookup(const Peers& peers, uint64_t epoch, int64_t now) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!epoch || epoch != epoch_) return std::nullopt;
+    Prune(now);
+    auto it = entries_.find(peers);
+    if (it == entries_.end() || now < it->second.last_used_ms)
+      return std::nullopt;
+    return it->second;
+  }
+
+  void Store(const Peers& peers, uint64_t epoch, const Entry& entry) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!epoch || epoch != epoch_ || !entry.interface_index ||
+        peers.first.empty() || peers.second.empty())
+      return;
+    Prune(entry.last_used_ms);
+    entries_[peers] = entry;
+    if (entries_.size() > kCapacity) {
+      entries_.erase(std::min_element(
+          entries_.begin(), entries_.end(), [](const auto& a, const auto& b) {
+            return a.second.last_used_ms < b.second.last_used_ms;
+          }));
+    }
+  }
+
+ private:
+  static constexpr int64_t kLifetimeMs = 30 * 60 * 1000;
+  static constexpr size_t kCapacity = 128;
+
+  void Prune(int64_t now) {
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      // Concurrent sessions can acquire the lock in a different order
+      // from their timestamps. Never evict a newer session on that basis.
+      if (now - it->second.last_used_ms > kLifetimeMs)
+        it = entries_.erase(it);
+      else
+        ++it;
+    }
+  }
+
+  std::mutex mutex_;
+  uint64_t epoch_ = 0;
+  std::vector<std::string> addresses_;
+  std::map<Peers, Entry> entries_;
+};
+
+}  // namespace minirtc
+
+#endif
