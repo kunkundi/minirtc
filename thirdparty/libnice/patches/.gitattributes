@@ -1,2 +1,2 @@
 # Unified diff context must retain upstream whitespace for exact application.
-*.patch -whitespace
+*.patch text eol=lf -whitespace

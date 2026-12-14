@@ -2,7 +2,7 @@
 +++ b/agent/agent.c
 @@ -4087,6 +4087,19 @@
          current_port = start_port;
-
+ 
          host_candidate = NULL;
 +        /* One exclusive bind on the previous interface only. On conflict
 +         * fall straight through to the unchanged ephemeral port allocator. */
@@ -22,7 +22,7 @@
            nice_address_set_port (addr, current_port);
 @@ -4294,6 +4307,85 @@
    }
-
+ 
    agent_unlock_and_emit (agent);
 +}
 +
@@ -104,7 +104,7 @@
 +  agent_unlock_and_emit (agent);
 +  return used;
  }
-
+ 
  NICEAPI_EXPORT void
 --- a/agent/component.c
 +++ b/agent/component.c
@@ -141,7 +141,7 @@
 @@ -738,6 +738,64 @@
    return FALSE;
  }
-
+ 
 +/* Give one ordinary check to a matching, currently advertised path.
 + * Do not create candidates, unfreeze pairs, change nomination priorities
 + * or jump ahead of triggered checks. A miss never delays the normal list. */
@@ -205,7 +205,7 @@
  {
 @@ -760,6 +818,7 @@
    }
-
+ 
    if (pair) {
 +    pair = priv_prefer_reconnect_path (agent, stream, pair);
      stun_sent = priv_conn_check_initiate (agent, pair);
@@ -218,7 +218,7 @@
 +  READY_STATUS_DIRECT_BACKGROUND,
    READY_STATUS_COMPLETE
  } ReadyStatus;
-
+ 
 @@ -2467,7 +2527,7 @@
      ReadyStatus status)
  {
@@ -253,7 +253,7 @@
 +        local->c.type != NICE_CANDIDATE_TYPE_RELAYED &&
 +        remote->c.type != NICE_CANDIDATE_TYPE_RELAYED &&
 +        remote->c.transport == NICE_CANDIDATE_TRANSPORT_UDP;
-
+ 
      priv_report_ready_status (agent, stream, component, valid, nominated,
          pending, pending == 0 ? READY_STATUS_COMPLETE :
 -        relay_ready ? READY_STATUS_RELAY_BACKGROUND : READY_STATUS_WAIT_CHECKS);

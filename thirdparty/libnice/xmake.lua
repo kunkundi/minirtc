@@ -29,14 +29,14 @@ package("libnice")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "proxy_turn_0.1.24.patch"),
         "cb1baa00bcd7088f72dd50cb04c07df6d1fd45a38d6c5060b0c321ffbd21c6d5")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "direct_recheck_0.1.24.patch"),
-        "65a6350fff3733df8b981067874e2927277c730891248c13040066f1014a05f2")
+        "ca0dac76c65e24eae942b5d4084a86704e66caec6e19bbbd78e5608ee815e643")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "reconnect_path_0.1.24.patch"),
-        "360f6984a40d4426c7e3ab2c6a4641e0ef5123c268a682bc54ca106e2c88f2c2")
+        "b10d6ccb0213a5a908b1d2bf8ba07fbee1ffc37cdc30586c29324d0a0f9355d3")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "ice_startup_0.1.24.patch"),
         "d9f505276e2e9c396b9f20809e23630ccfbb22df3d0a7a3186e6446529452975")
     add_configs("ice_startup_revision", {description = "Staged TURN gathering and early ICE checks", default = "d9f505276e2e", type = "string", readonly = true})
-    add_configs("reconnect_path_revision", {description = "Direct ICE path hints", default = "360f6984a40d", type = "string", readonly = true})
-    add_configs("direct_recheck_revision", {description = "Bounded direct ICE rechecks", default = "65a6350fff37", type = "string", readonly = true})
+    add_configs("reconnect_path_revision", {description = "Direct ICE path hints", default = "b10d6ccb0213", type = "string", readonly = true})
+    add_configs("direct_recheck_revision", {description = "Bounded direct ICE rechecks", default = "ca0dac76c65e", type = "string", readonly = true})
     add_configs("proxy_turn_tls_v2", {description = "Preserve TURN authority through TCP proxies", default = true, type = "boolean", readonly = true})
     add_configs("turn_channel_bind", {description = "Bound TURN channel renewal and authentication retries", default = true, type = "boolean", readonly = true})
     add_configs("relay_protocol", {description = "Report the selected local TURN transport", default = true, type = "boolean", readonly = true})

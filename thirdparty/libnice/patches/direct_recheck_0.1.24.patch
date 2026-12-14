@@ -42,7 +42,7 @@
      gpointer pointer);
  static void priv_schedule_next (NiceAgent *agent);
 +static gboolean priv_take_recheck (NiceAgent *, NiceComponent *, CandidateCheckPair *);
-
+ 
  static gint64 priv_timer_remainder (gint64 timer, gint64 now)
  {
 @@ -673,7 +676,8 @@
@@ -53,12 +53,12 @@
 +            if (!p->retransmit || index > 0 ||
 +                !priv_take_recheck (agent, component, p))
                goto timer_return_timeout;
-
+ 
              /* case: not ready, so schedule a new timeout */
 @@ -814,6 +818,116 @@
        pair->remote->type != NICE_CANDIDATE_TYPE_RELAYED;
  }
-
+ 
 +/* A recheck never extends relay_upgrade_deadline. In particular it cannot
 + * authorize punch sockets, a repeated checklist sweep, or a new allocation. */
 +static gboolean
@@ -170,11 +170,11 @@
 +}
 +
  static void priv_append_ready_candidate (GString *, const gchar *, const NiceCandidate *);
-
+ 
  typedef enum {
 @@ -834,7 +948,8 @@
    GString *text;
-
+ 
    if ((pair->upgrade_events & bit) ||
 -      !priv_relay_upgrade_active (agent, component) ||
 +      !(priv_relay_upgrade_active (agent, component) ||
@@ -219,7 +219,7 @@
 +    retry = initial && now >= component->relay_upgrade_next_retry;
      if (retry)
        component->relay_upgrade_next_retry = now + 3 * G_USEC_PER_SEC;
-
+ 
 @@ -892,7 +1030,8 @@
            !p->nominated && (p->state == NICE_CHECK_SUCCEEDED ||
                             p->state == NICE_CHECK_DISCOVERED)) {
@@ -263,7 +263,7 @@
                p_valid >= NICE_MIN_NUMBER_OF_VALID_PAIRS) {
              stopping_criterion = TRUE;
 @@ -2708,8 +2847,9 @@
-
+ 
    pair = priv_add_new_check_pair (agent, stream_id, component,
        (NiceCandidateImpl *) local, (NiceCandidateImpl *) remote, initial_state);
 -  if (pair && !(component->punch_endpoints && component->state == NICE_COMPONENT_STATE_READY &&
@@ -285,7 +285,7 @@
      if (cand_use)
        priv_report_upgrade_pair (agent, component, pair, UPGRADE_NOMINATION_SEND_FAILED);
 @@ -3337,7 +3478,7 @@
-
+ 
      /* Keep higher-priority direct checks during the negotiated background
       * window. They do not delay READY for the working relay. */
 -    if (priv_relay_upgrade_active (agent, component) &&
@@ -304,7 +304,7 @@
                        component->id, NICE_COMPONENT_STATE_CONNECTED);
              }
 @@ -3502,10 +3644,29 @@
-
+ 
    if (i) {
      nice_debug ("Agent %p : Adding a triggered check to conn.check list (local=%p).", agent, local);
 +    /* An authenticated triggered check can reveal a changed mapping.
@@ -336,7 +336,7 @@
    else {
 @@ -3776,14 +3937,10 @@
    }
-
+ 
    if (new_pair) {
 -    /* note: when new_pair is distinct from p, it means new_pair is a
 -     * previously discovered peer-reflexive candidate pair, so we don't
@@ -356,7 +356,7 @@
 @@ -4007,6 +4164,10 @@
  	  }
  	}
-
+ 
 +        if (ok_pair->valid && agent->relay_upgrade_timeout &&
 +            ok_pair->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
 +            priv_is_direct_upgrade (component, ok_pair))
