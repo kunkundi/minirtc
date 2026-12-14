@@ -2,10 +2,13 @@
 #include "minirtc_inner.h"
 #include "video_frame_rate.h"
 
+#include <asio/error.hpp>
 #include <cstring>
 #include <future>
 #include <memory>
+#include <new>
 #include <nlohmann/json.hpp>
+#include <system_error>
 
 #include "ice_agent.h"
 #include "log.h"
@@ -18,6 +21,45 @@ using nlohmann::json;
 
 namespace {
 
+// Creation can fail before a peer exists. Keep the synchronous diagnostic local
+// to its caller, independent of callbacks and other peers starting concurrently.
+thread_local MiniRtcStartupError startup_error{};
+
+void RecordStartupException(MiniRtcStartupErrorKind fallback) noexcept {
+  try {
+    throw;
+  } catch (const std::bad_alloc&) {
+    startup_error = {MiniRtcStartupResourceExhausted, 0};
+  } catch (const std::system_error& error) {
+    // Asio wraps native error numbers in its own category, which does not
+    // consistently map them to std::errc on all supported platforms.
+    auto code = error.code();
+    if (code.category() == asio::error::get_system_category())
+      code.assign(code.value(), std::system_category());
+    const bool exhausted = code == std::errc::resource_unavailable_try_again ||
+                           code == std::errc::not_enough_memory ||
+                           code == std::errc::no_buffer_space ||
+                           code == std::errc::too_many_files_open ||
+                           code == std::errc::too_many_files_open_in_system;
+    startup_error = {exhausted ? MiniRtcStartupResourceExhausted : fallback, code.value()};
+  } catch (...) {
+    startup_error = {fallback, 0};
+  }
+}
+
+// Registration may need to start the logger's worker even before MiniRtcInit.
+template <typename Operation>
+int RunStartupStep(MiniRtcStartupErrorKind failure, Operation operation) noexcept {
+  try {
+    const int result = operation();
+    startup_error = {result == 0 ? MiniRtcStartupOk : failure, 0};
+    return result;
+  } catch (...) {
+    RecordStartupException(failure);
+    return -1;
+  }
+}
+
 bool IsValidDesktopEncodingMode(MiniRtcDesktopEncodingMode mode) {
   return mode == MiniRtcDesktopEncodingModeLowLoad ||
          mode == MiniRtcDesktopEncodingModeEncoderDefault;
@@ -28,6 +70,8 @@ bool IsValidAudioFrameInput(const MiniRtcAudioFrame* audio_frame) {
 }
 
 }  // namespace
+
+MiniRtcStartupError MiniRtcGetLastStartupError(void) { return startup_error; }
 
 MiniRtcPeerPtr* MiniRtcCreatePeer(const MiniRtcParams* params) {
   return MiniRtcCreatePeerWithLogDirectory(params, nullptr);
@@ -41,6 +85,7 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithLogDirectory(const MiniRtcParams* params,
 
 MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
     const char* log_directory, MiniRtcVideoCodec codec) try {
+  startup_error = {MiniRtcStartupPeerCreationFailed, 0};
   if (!params || codec > MiniRtcVideoCodecH264Only) return nullptr;
   const auto terminated = [](const auto& text) { return std::memchr(text, 0, sizeof(text)) != nullptr; };
   if ((!log_directory && !terminated(params->log_path)) ||
@@ -98,8 +143,10 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
 #else
   peer_ptr->peer_connection = new PeerConnection();
 #endif
+  startup_error = {};
   return peer_ptr.release();
 } catch (...) {
+  RecordStartupException(MiniRtcStartupPeerCreationFailed);
   return nullptr;
 }
 
@@ -107,13 +154,16 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(const MiniRtcParams* params,
     const char* log_directory, MiniRtcVideoCodec codec, const char* proxy) {
   char normalized[MiniRtcSignalingProxyCapacity];
   if (!proxy || MiniRtcNormalizeSignalingProxy(proxy, std::strlen(proxy),
-                                               normalized, sizeof(normalized)) != 0)
+                                               normalized, sizeof(normalized)) != 0) {
+    startup_error = {MiniRtcStartupInvalidProxy, 0};
     return nullptr;
+  }
   auto* peer = MiniRtcCreatePeerWithVideoCodec(params, log_directory, codec);
   try {
     if (peer) peer->pc_params.signaling_proxy = normalized;
     return peer;
   } catch (...) {
+    RecordStartupException(MiniRtcStartupPeerCreationFailed);
     MiniRtcDestroyPeer(&peer);
     return nullptr;
   }
@@ -141,7 +191,12 @@ int MiniRtcCheckNetworkProxy(const MiniRtcNetworkProxy* config, const char* host
 
 MiniRtcPeerPtr* MiniRtcCreatePeerWithNetworkProxy(const MiniRtcParams* params,
     const char* log_directory, MiniRtcVideoCodec codec, const MiniRtcNetworkProxy* config) {
-  if (!params || !config || config->struct_size < sizeof(*config) ||
+  if (!params) {
+    startup_error = {MiniRtcStartupPeerCreationFailed, 0};
+    return nullptr;
+  }
+  startup_error = {MiniRtcStartupInvalidProxy, 0};
+  if (!config || config->struct_size < sizeof(*config) ||
       config->version != MiniRtcNetworkProxyVersion || !config->url)
     return nullptr;
   try {
@@ -151,7 +206,10 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithNetworkProxy(const MiniRtcParams* params,
     auto* peer = MiniRtcCreatePeerWithVideoCodec(params, log_directory, codec);
     if (peer) peer->pc_params.network_proxy = std::move(snapshot);
     return peer;
-  } catch (...) { return nullptr; }
+  } catch (...) {
+    RecordStartupException(MiniRtcStartupPeerCreationFailed);
+    return nullptr;
+  }
 }
 
 void MiniRtcDestroyPeer(MiniRtcPeerPtr** peer_ptr) {
@@ -165,15 +223,13 @@ void MiniRtcDestroyPeer(MiniRtcPeerPtr** peer_ptr) {
 
 int MiniRtcInit(MiniRtcPeerPtr* peer_ptr) {
   if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
+    startup_error = {MiniRtcStartupPeerCreationFailed, 0};
     return -1;
   }
 
-  try {
+  return RunStartupStep(MiniRtcStartupSignalingFailed, [&] {
     return peer_ptr->peer_connection->Init(peer_ptr->pc_params);
-  } catch (...) {
-    return -1;
-  }
+  });
 }
 
 int MiniRtcInitDirectPeer(MiniRtcPeerPtr* peer,
@@ -276,8 +332,10 @@ int MiniRtcDisconnectPeerConnection(MiniRtcPeerPtr* peer_ptr,
 }
 
 int MiniRtcAddVideoStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id) {
-  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id) return -1;
-  return peer_ptr->peer_connection->AddVideoStream(stream_id);
+  return RunStartupStep(MiniRtcStartupPeerCreationFailed, [&] {
+    if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id) return -1;
+    return peer_ptr->peer_connection->AddVideoStream(stream_id);
+  });
 }
 
 int MiniRtcAddAudioStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id) {
@@ -288,18 +346,21 @@ int MiniRtcAddAudioStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id) {
 int MiniRtcAddAudioStreamWithContentType(MiniRtcPeerPtr* peer_ptr,
                                          const char* stream_id,
                                          MiniRtcAudioContentType content_type) {
-  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
-      (content_type != MiniRtcAudioContentTypeSpeech &&
-       content_type != MiniRtcAudioContentTypeSystemAudio)) {
-    return -1;
-  }
-  return peer_ptr->peer_connection->AddAudioStream(stream_id, content_type);
+  return RunStartupStep(MiniRtcStartupPeerCreationFailed, [&] {
+    if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
+        (content_type != MiniRtcAudioContentTypeSpeech &&
+         content_type != MiniRtcAudioContentTypeSystemAudio))
+      return -1;
+    return peer_ptr->peer_connection->AddAudioStream(stream_id, content_type);
+  });
 }
 
 int MiniRtcAddDataStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id,
                          bool reliable) {
-  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id) return -1;
-  return peer_ptr->peer_connection->AddDataStream(stream_id, reliable);
+  return RunStartupStep(MiniRtcStartupPeerCreationFailed, [&] {
+    if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id) return -1;
+    return peer_ptr->peer_connection->AddDataStream(stream_id, reliable);
+  });
 }
 
 int MiniRtcSendVideoFrame(MiniRtcPeerPtr* peer_ptr,

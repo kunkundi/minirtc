@@ -120,6 +120,10 @@ MINIRTC_API int MiniRtcSetIcePathCacheDirectory(MiniRtcPeerPtr* peer,
  */
 MINIRTC_API int MiniRtcInit(MiniRtcPeerPtr* peer_ptr);
 
+/// Read immediately after peer creation, stream registration or MiniRtcInit
+/// on the calling thread. These calls reset the result on success.
+MINIRTC_API MiniRtcStartupError MiniRtcGetLastStartupError(void);
+
 /**
  * @brief Update the parameters this peer uses for future remote connections.
  * Call after MiniRtcInit. All four fields take effect together for connections

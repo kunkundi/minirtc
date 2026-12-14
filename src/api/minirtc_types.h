@@ -33,6 +33,20 @@ extern "C" {
 /// Opaque owned handle. Create with MiniRtcCreatePeer; release only with MiniRtcDestroyPeer.
 typedef struct MiniRtcPeer MiniRtcPeerPtr;
 
+/// Synchronous startup failures. Asynchronous login errors use MiniRtcSignalStatus.
+typedef enum MiniRtcStartupErrorKind {
+  MiniRtcStartupOk = 0,
+  MiniRtcStartupInvalidProxy,
+  MiniRtcStartupPeerCreationFailed,
+  MiniRtcStartupSignalingFailed,
+  MiniRtcStartupResourceExhausted
+} MiniRtcStartupErrorKind;
+
+typedef struct MiniRtcStartupError {
+  MiniRtcStartupErrorKind kind;
+  int system_error;  ///< Numeric system error when available, otherwise zero.
+} MiniRtcStartupError;
+
 // -----------------------------------------------------------------------------
 // Connection types and routing policy
 // -----------------------------------------------------------------------------
