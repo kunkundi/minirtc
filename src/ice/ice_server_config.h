@@ -84,6 +84,7 @@ struct IceServerConfiguration {
   int64_t expires_at = 0;
   std::vector<IceServerEndpoint> servers;
   std::shared_ptr<const NetworkProxy> proxy;  // Local configuration, never supplied by signaling.
+  std::string path_cache_scope;  // Local signaling service, independent of rotating ICE credentials.
 
   bool Fresh(int64_t now = IceUnixTime()) const {
     if (expires_at <= now + 5) return false;

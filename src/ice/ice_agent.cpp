@@ -212,6 +212,9 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   p2p_enhancement_enabled_.store(false);
   relay_selected_ms_ = 0;
   network_epoch_ = 0;
+  path_history_ = {};
+  last_direct_path_.reset();
+  history_hint_used_ = false;
   gather_start_ms_ = 0;
   direct_ready_ms_ = -1;
   punch_log_id_ = 0;
@@ -361,7 +364,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       const char* cache = std::getenv("MINIRTC_ICE_PATH_CACHE");
       const bool cache_paths =
           (!cache || std::string_view(cache) == "1") &&
-          !peers_.first.empty() && !peers_.second.empty() &&
+          !peers_.local.empty() && !peers_.remote.empty() &&
           !ice_config_.proxy && !use_reliable_ice_ &&
           !MiniRtcIsRelayOnly(turn_mode_);
       network_epoch_ = PreferUnscopedLocalAddresses(agent, cache_paths);
@@ -556,6 +559,17 @@ gboolean IceAgent::CloseNiceAgentStatic(gpointer data) {
   NiceAgent* agent = self->agent_.load();
   // A long, healthy session is still recent at disconnect.
   self->RememberDirectPath();
+  // Only count a miss after an actual check and a usable authenticated
+  // session. Short cancellations and handshake failures are inconclusive.
+  if (self->network_epoch_ && self->dtls_peer_verified_ && !self->dtls_failed_ &&
+      agent && self->stream_id_ &&
+      (self->last_direct_path_ ||
+       g_get_monotonic_time() / 1000 - self->gather_start_ms_.load() >= 30000) &&
+      nice_agent_get_component_state(agent, self->stream_id_, 1) ==
+          NICE_COMPONENT_STATE_READY) {
+    self->history_hint_used_ =
+        nice_agent_used_path_hint(agent, self->stream_id_, 1);
+  }
   self->StopPunch();
   self->CancelLateCheck();
   self->dtls_timer_.Stop();
@@ -616,6 +630,11 @@ int IceAgent::DestroyIceAgent() {
 
   if (nice_thread_.joinable()) {
     nice_thread_.join();
+  }
+
+  if (network_epoch_ && (last_direct_path_ || history_hint_used_)) {
+    path_history_.Finish(peers_, network_epoch_, last_direct_path_,
+                         history_hint_used_, g_get_real_time() / 1000);
   }
 
   // Destroy the agent while its private context is still alive so any
@@ -1078,6 +1097,18 @@ void IceAgent::ApplyPathHint() {
   if (!network_epoch_) return;
   const auto now = g_get_real_time() / 1000;
   auto last = IcePathCache::Shared().Lookup(peers_, network_epoch_, now);
+  // Prefer a recent exact match. Beyond five minutes the in-memory entry
+  // would only rank checks, so consult local port history first.
+  if (!last || IcePathCache::Preference(now - last->last_used_ms) == NICE_PATH_RANK) {
+    auto path = path_history_.Lookup(peers_, network_epoch_, now);
+    if (path && nice_agent_set_direct_path_hint(
+                    agent_, stream_id_, NICE_COMPONENT_TYPE_RTP, &*path,
+                    NICE_PATH_HISTORY)) {
+      LOG_DEBUG("ICE path history hit reuse_port={}",
+                nice_address_get_port(&path->base) != 0);
+      return;
+    }
+  }
   if (!last) return;
   if (nice_interfaces_get_if_index_by_addr(&last->path.base) !=
       last->interface_index)
@@ -1104,9 +1135,9 @@ void IceAgent::RememberDirectPath() {
     direct_ready_ms_ = g_get_monotonic_time() / 1000 - gather_start_ms_.load();
     LOG_DEBUG("ICE authenticated direct path ready_ms={}", direct_ready_ms_);
   }
-  IcePathCache::Shared().Store(
-      peers_, network_epoch_,
-      {path, index, direct_ready_ms_, g_get_real_time() / 1000});
+  last_direct_path_ = IcePathCache::Entry{
+      path, index, direct_ready_ms_, g_get_real_time() / 1000};
+  IcePathCache::Shared().Store(peers_, network_epoch_, *last_direct_path_);
 }
 
 int IceAgent::GatherCandidates() {

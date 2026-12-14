@@ -1,6 +1,6 @@
 --- a/agent/agent.c
 +++ b/agent/agent.c
-@@ -4087,6 +4087,18 @@
+@@ -4087,6 +4087,19 @@
          current_port = start_port;
 
          host_candidate = NULL;
@@ -8,6 +8,7 @@
 +         * fall straight through to the unchanged ephemeral port allocator. */
 +        if (transport == NICE_CANDIDATE_TRANSPORT_UDP && !agent->force_relay &&
 +            component->path_preference >= NICE_PATH_REUSE &&
++            nice_address_get_port (&component->path_hint.base) != 0 &&
 +            !component->min_port && !component->max_port &&
 +            nice_address_equal_no_port (addr, &component->path_hint.base)) {
 +          nice_address_set_port (addr, nice_address_get_port (&component->path_hint.base));
@@ -19,7 +20,7 @@
          while (res == HOST_CANDIDATE_CANT_CREATE_SOCKET ||
              res == HOST_CANDIDATE_DUPLICATE_PORT) {
            nice_address_set_port (addr, current_port);
-@@ -4294,6 +4306,67 @@
+@@ -4294,6 +4307,85 @@
    }
 
    agent_unlock_and_emit (agent);
@@ -74,9 +75,14 @@
 +  if (agent_find_component (agent, sid, cid, &stream, &component) &&
 +      !stream->gathering_started && !agent->force_relay && !agent->reliable &&
 +      agent->use_ice_udp && !component->min_port && !component->max_port &&
-+      preference >= NICE_PATH_RANK && preference <= NICE_PATH_RECENT &&
-+      nice_address_is_valid (&path->base) && nice_address_get_port (&path->base) &&
-+      nice_address_is_valid (&path->remote) && nice_address_get_port (&path->remote)) {
++      nice_address_is_valid (&path->base) &&
++      ((preference == NICE_PATH_HISTORY &&
++        (!nice_address_get_port (&path->base) || nice_address_get_port (&path->base) >= 1024) &&
++        path->remote_type >= NICE_CANDIDATE_TYPE_HOST &&
++        path->remote_type <= NICE_CANDIDATE_TYPE_PEER_REFLEXIVE) ||
++       (preference >= NICE_PATH_RANK && preference <= NICE_PATH_RECENT &&
++        nice_address_get_port (&path->base) && nice_address_is_valid (&path->remote) &&
++        nice_address_get_port (&path->remote)))) {
 +    component->path_hint = *path;
 +    component->path_preference = preference;
 +    component->path_check_used = FALSE;
@@ -84,6 +90,19 @@
 +  }
 +  agent_unlock_and_emit (agent);
 +  return ok;
++}
++
++NICEAPI_EXPORT gboolean
++nice_agent_used_path_hint (NiceAgent *agent, guint sid, guint cid)
++{
++  NiceComponent *component;
++  gboolean used;
++  g_return_val_if_fail (NICE_IS_AGENT (agent), FALSE);
++  agent_lock (agent);
++  used = agent_find_component (agent, sid, cid, NULL, &component) &&
++      component->path_check_used;
++  agent_unlock_and_emit (agent);
++  return used;
  }
 
  NICEAPI_EXPORT void
@@ -119,7 +138,7 @@
    guint ready_status; /* zero until the first readiness evaluation */
 --- a/agent/conncheck.c
 +++ b/agent/conncheck.c
-@@ -738,6 +738,55 @@
+@@ -738,6 +738,64 @@
    return FALSE;
  }
 
@@ -148,8 +167,17 @@
 +        p->remote->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
 +        ((NiceCandidateImpl *) p->local)->punch_internal ||
 +        g_str_has_prefix (p->remote->foundation, "px-") ||
-+        !nice_address_equal_no_port (&p->local->addr, &hint->base) ||
-+        !nice_address_equal_no_port (&p->remote->addr, &hint->remote))
++        !nice_address_equal_no_port (&p->local->addr, &hint->base))
++      continue;
++    if (component->path_preference == NICE_PATH_HISTORY) {
++      /* Only rank a current candidate. History supplies no destination. */
++      if (p->remote->type == hint->remote_type) {
++        similar = p;
++        break;
++      }
++      continue;
++    }
++    if (!nice_address_equal_no_port (&p->remote->addr, &hint->remote))
 +      continue;
 +    /* Older hints only break ties within the same candidate type. */
 +    if (component->path_preference == NICE_PATH_RANK &&
@@ -175,7 +203,7 @@
  static gboolean
  priv_conn_check_ordinary_check (NiceAgent *agent, NiceStream *stream)
  {
-@@ -760,6 +809,7 @@
+@@ -760,6 +818,7 @@
    }
 
    if (pair) {
@@ -183,24 +211,24 @@
      stun_sent = priv_conn_check_initiate (agent, pair);
      priv_print_conn_check_lists (agent, G_STRFUNC,
          ", initiated an ordinary connection check");
-@@ -2441,6 +2491,7 @@
+@@ -2441,6 +2500,7 @@
    READY_STATUS_WAIT_NOMINATION = 1,
    READY_STATUS_WAIT_CHECKS,
    READY_STATUS_RELAY_BACKGROUND,
-+  READY_STATUS_RECONNECT_BACKGROUND,
++  READY_STATUS_DIRECT_BACKGROUND,
    READY_STATUS_COMPLETE
  } ReadyStatus;
 
-@@ -2467,7 +2518,7 @@
+@@ -2467,7 +2527,7 @@
      ReadyStatus status)
  {
    static const gchar *names[] = { "", "waiting-nomination", "waiting-checks",
 -    "relay-background", "ready" };
-+    "relay-background", "reconnect-background", "ready" };
++    "relay-background", "direct-background", "ready" };
    const gboolean ready = status >= READY_STATUS_RELAY_BACKGROUND;
    const gint64 now = g_get_monotonic_time ();
    guint candidates = 0, shown = 0, background_direct = 0;
-@@ -2591,15 +2642,32 @@
+@@ -2591,15 +2651,30 @@
       * checks must not delay first media either. Keep them running under the
       * existing pacing/timers, just like the preserved direct checks.
       * Never bypass nomination, consent, or reliable-transport readiness. */
@@ -213,34 +241,32 @@
 -        priv_relay_upgrade_active (agent, component);
 +        component->selected_pair.remote_consent.have;
 +    gboolean relay_ready = usable && priv_relay_upgrade_active (agent, component);
-+    /* The same UDP path passed fresh checks and nomination. Let the
-+     * remaining higher-priority pairs finish in the background without
-+     * waiting for their retransmission timers before reporting READY. */
-+    gboolean reconnect_ready = usable && agent->relay_upgrade_timeout &&
++    /* A freshly validated, nominated direct UDP pair has the same
++     * readiness guarantees on the first connection as on a reconnect.
++     * Keep pending checks and their normal pacing independent of READY. */
++    gboolean direct_ready = usable && agent->relay_upgrade_timeout &&
 +        agent->nomination_mode == NICE_NOMINATION_MODE_REGULAR &&
-+        !agent->force_relay && component->path_preference >= NICE_PATH_REUSE &&
++        !agent->force_relay && stream->n_components == 1 &&
 +        local && remote && local->sockptr &&
 +        local->c.transport == NICE_CANDIDATE_TRANSPORT_UDP &&
 +        local->sockptr->type == NICE_SOCKET_TYPE_UDP_BSD &&
 +        local->c.type != NICE_CANDIDATE_TYPE_RELAYED &&
 +        remote->c.type != NICE_CANDIDATE_TYPE_RELAYED &&
-+        remote->c.transport == NICE_CANDIDATE_TRANSPORT_UDP &&
-+        nice_address_equal (&local->sockptr->addr, &component->path_hint.base) &&
-+        nice_address_equal (&remote->c.addr, &component->path_hint.remote);
++        remote->c.transport == NICE_CANDIDATE_TRANSPORT_UDP;
 
      priv_report_ready_status (agent, stream, component, valid, nominated,
          pending, pending == 0 ? READY_STATUS_COMPLETE :
 -        relay_ready ? READY_STATUS_RELAY_BACKGROUND : READY_STATUS_WAIT_CHECKS);
 -    if (pending == 0 || relay_ready) {
 +        relay_ready ? READY_STATUS_RELAY_BACKGROUND :
-+        reconnect_ready ? READY_STATUS_RECONNECT_BACKGROUND : READY_STATUS_WAIT_CHECKS);
-+    if (pending == 0 || relay_ready || reconnect_ready) {
++        direct_ready ? READY_STATUS_DIRECT_BACKGROUND : READY_STATUS_WAIT_CHECKS);
++    if (pending == 0 || relay_ready || direct_ready) {
        /* Continue through the states to give client code a nice
         * logical progression. See http://phabricator.freedesktop.org/D218 for
         * discussion. */
 --- a/agent/punch.h
 +++ b/agent/punch.h
-@@ -24,6 +24,25 @@
+@@ -24,6 +24,28 @@
  /* Only for peers that negotiated late direct checks and completed DTLS.
   * Returns the number of original UDP pairs scheduled on the owning context. */
  guint nice_agent_recheck_direct (NiceAgent *, guint, guint, gboolean require_progress);
@@ -258,22 +284,26 @@
 +  NICE_PATH_NONE,
 +  NICE_PATH_RANK,
 +  NICE_PATH_REUSE,
-+  NICE_PATH_RECENT
++  NICE_PATH_RECENT,
++  /* Local interface and remote type only. A zero port means rank only. */
++  NICE_PATH_HISTORY
 +} NicePathPreference;
 +gboolean nice_agent_get_direct_path (NiceAgent *, guint, guint, NiceDirectPath *);
 +gboolean nice_agent_set_direct_path_hint (NiceAgent *, guint, guint,
 +    const NiceDirectPath *, NicePathPreference);
++gboolean nice_agent_used_path_hint (NiceAgent *, guint, guint);
  /* punch-packet signal: stream, component, generation, handle,
   * NiceCandidate (addr=raw source, base_addr=actual bound address), GBytes.
   * Emitted outside the agent lock. Caller must reject stale scope and verify
 --- a/nice/libnice.sym
 +++ b/nice/libnice.sym
-@@ -177,6 +177,8 @@
+@@ -177,6 +177,9 @@
  stun_usage_turn_refresh_process
  nice_agent_punch_get_deadline
  nice_agent_recheck_direct
 +nice_agent_get_direct_path
 +nice_agent_set_direct_path_hint
++nice_agent_used_path_hint
  nice_agent_punch_send
  nice_agent_punch_promote
  nice_agent_punch_stop

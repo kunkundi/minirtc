@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -24,7 +25,13 @@ namespace minirtc {
 // credentials or SDP survive the session. A hint can never select a pair.
 class IcePathCache {
  public:
-  using Peers = std::pair<std::string, std::string>;
+  struct Peers {
+    std::string local, remote, scope;
+    bool operator<(const Peers& other) const {
+      return std::tie(local, remote, scope) <
+             std::tie(other.local, other.remote, other.scope);
+    }
+  };
   struct Entry {
     NiceDirectPath path;
     unsigned interface_index;
@@ -57,6 +64,12 @@ class IcePathCache {
     return NICE_PATH_RANK;
   }
 
+  std::vector<std::string> Network(uint64_t epoch) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!epoch || epoch != epoch_) return {};
+    return addresses_;
+  }
+
   std::optional<Entry> Lookup(const Peers& peers, uint64_t epoch, int64_t now) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!epoch || epoch != epoch_) return std::nullopt;
@@ -70,7 +83,7 @@ class IcePathCache {
   void Store(const Peers& peers, uint64_t epoch, const Entry& entry) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!epoch || epoch != epoch_ || !entry.interface_index ||
-        peers.first.empty() || peers.second.empty())
+        peers.local.empty() || peers.remote.empty())
       return;
     Prune(entry.last_used_ms);
     entries_[peers] = entry;
@@ -101,6 +114,21 @@ class IcePathCache {
   uint64_t epoch_ = 0;
   std::vector<std::string> addresses_;
   std::map<Peers, Entry> entries_;
+};
+
+// Long-lived hints contain no remote endpoint. Match a hashed interface
+// against the current network before considering a local bind or check.
+class IcePathHistory {
+ public:
+  std::optional<NiceDirectPath> Lookup(const IcePathCache::Peers& peers,
+                                       uint64_t epoch, int64_t now_ms);
+  void Finish(const IcePathCache::Peers& peers, uint64_t epoch,
+              const std::optional<IcePathCache::Entry>& direct,
+              bool tried_hint, int64_t now_ms);
+
+ private:
+  std::string hinted_interface_;
+  NiceCandidateType hinted_type_ = NICE_CANDIDATE_TYPE_HOST;
 };
 
 }  // namespace minirtc

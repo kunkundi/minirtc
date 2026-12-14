@@ -880,6 +880,8 @@ bool PeerConnection::BuildConnectionInfo(const json& ice,
       "Using per-connection ICE configuration, endpoints [{}], expires [{}]",
       config.servers.size(), config.expires_at);
   config.proxy = network_proxy_;
+  config.path_cache_scope =
+      cfg_signal_server_ip_ + ":" + std::to_string(signal_server_port_);
   info.ice_config = std::move(config);
   return true;
 }

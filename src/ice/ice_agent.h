@@ -174,6 +174,9 @@ class IceAgent {
 
  private:
   const IcePathCache::Peers peers_;
+  IcePathHistory path_history_;
+  std::optional<IcePathCache::Entry> last_direct_path_;
+  bool history_hint_used_ = false;
   uint64_t network_epoch_ = 0;
   std::atomic<int64_t> gather_start_ms_{0};
   int64_t direct_ready_ms_ = -1;
