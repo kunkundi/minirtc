@@ -185,6 +185,9 @@ class MediaCodec {
   // configured capture ceiling. Implementations must not rebuild their codec
   // for routine measurement updates. Unsupported encoders keep their settings.
   virtual bool SupportsInputFrameRateUpdates() const { return false; }
+  // Some encoders budget each picture from the admission ceiling even when
+  // idle capture or queue drops temporarily reduce the measured input rate.
+  virtual bool PrefersAdmissionFrameRate() const { return false; }
   virtual int SetInputFrameRate(int frame_rate) { return -1; }
 
   virtual bool SupportsDynamicEncodingSpeedPriority() const { return false; }
