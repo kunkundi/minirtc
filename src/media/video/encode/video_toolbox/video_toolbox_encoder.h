@@ -27,6 +27,9 @@ class VideoToolboxEncoder : public MediaCodec {
 
 #if TARGET_OS_OSX
   static bool IsHardwareHevcSupported();
+  bool SupportsInputFrameRateUpdates() const override { return true; }
+  bool PrefersAdmissionFrameRate() const override { return true; }
+  int SetInputFrameRate(int frame_rate) override;
   bool TryScaleNativeFrame(RawFrame& frame, uint32_t width, uint32_t height) override;
 #endif
 

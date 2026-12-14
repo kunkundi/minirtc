@@ -19,8 +19,11 @@ namespace minirtc {
 // never prevents the encoder from returning to the requested frame rate.
 class EncoderInputCadence {
 public:
-  std::optional<int> Observe(int64_t now_ms, int max_frame_rate) {
-    const int ceiling = std::clamp(max_frame_rate, 1, 240);
+  std::optional<int> Observe(int64_t now_ms, int max_frame_rate,
+                             std::optional<int> admission_frame_rate = std::nullopt) {
+    const int configured_ceiling = std::clamp(max_frame_rate, 1, 240);
+    const int ceiling = std::clamp(admission_frame_rate.value_or(configured_ceiling),
+                                   1, configured_ceiling);
     if (times_.empty() || now_ms < times_.back() ||
         now_ms - times_.back() > 2000 || ceiling != ceiling_) {
       Reset();

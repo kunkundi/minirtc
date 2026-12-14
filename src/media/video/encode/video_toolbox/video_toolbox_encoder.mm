@@ -40,6 +40,7 @@ class VideoToolboxEncoder::Impl {
   int ForceIdr();
   int SetTargetBitrate(int bitrate);
   int SetTargetFrameRate(int frame_rate);
+  int SetInputFrameRate(int frame_rate);
   bool SupportsDynamicEncodingSpeedPriority() const {
     return speed_priority_supported_.load();
   }
@@ -64,6 +65,7 @@ class VideoToolboxEncoder::Impl {
   pair<int, int> SelectResolution(int width, int height);
   EncoderResolutionSelector resolution_selector_;
   int ApplyBitrateProperties(VTCompressionSessionRef session, int bitrate, bool low_latency);
+  int SetExpectedFrameRateLocked(int frame_rate);
   int ApplyEncodingSpeedPriority(VTCompressionSessionRef session,
                                  bool prioritize_speed);
   void ResetCodecState();
@@ -87,6 +89,8 @@ class VideoToolboxEncoder::Impl {
   int width_ = 2880;
   int height_ = 1800;
   int max_fps_ = 60;
+  int expected_fps_ = 60;
+  bool expected_fps_applied_ = false;
   int average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
   int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   int keyframe_interval_ = 30;
@@ -186,6 +190,7 @@ int VideoToolboxEncoder::Impl::Init(const MediaCodecConfig& config) {
   desktop_realtime_rate_control_ = config.UseDesktopRealtimeRateControl();
 #endif
   max_fps_ = config.max_frame_rate;
+  expected_fps_ = max_fps_;
   max_bitrate_ = config.max_bitrate;
   prioritize_encoding_speed_ =
       config.video_degradation_preference ==
@@ -273,6 +278,15 @@ int VideoToolboxEncoder::Impl::CreateCompressionSession(
   return result;
 }
 
+static OSStatus ApplyExpectedFrameRate(VTCompressionSessionRef session, int frame_rate) {
+  CFNumberRef fps = CFNumberCreate(nullptr, kCFNumberIntType, &frame_rate);
+  if (!fps) return kVTAllocationFailedErr;
+  const OSStatus status = VTSessionSetProperty(
+      session, kVTCompressionPropertyKey_ExpectedFrameRate, fps);
+  CFRelease(fps);
+  return status;
+}
+
 int VideoToolboxEncoder::Impl::TryCompressionSession(
     int width, int height, CFDictionaryRef encoder_spec, bool low_latency,
     [[maybe_unused]] bool try_spatial_aq, VTCompressionSessionRef* session_out) {
@@ -313,9 +327,9 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
                        frameIntervalRef);
   CFRelease(frameIntervalRef);
 
-  CFNumberRef fpsRef = CFNumberCreate(nullptr, kCFNumberIntType, &max_fps_);
-  VTSessionSetProperty(new_session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
-  CFRelease(fpsRef);
+  // Keep the desired cadence across resizes, but only cache a successful
+  // property write on the session that actually finishes preparation.
+  const bool fps_applied = ApplyExpectedFrameRate(new_session, expected_fps_) == noErr;
 
   if (ApplyBitrateProperties(new_session, average_bitrate_, low_latency) != 0) {
     VTCompressionSessionInvalidate(new_session);
@@ -356,6 +370,7 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
   }
 
   low_latency_active_ = low_latency;
+  expected_fps_applied_ = fps_applied;
   speed_priority_supported_.store(speed_priority_supported);
   *session_out = new_session;
   LOG_INFO("{} session {}x{}: low_latency={}", GetEncoderName(), width, height, low_latency);
@@ -832,14 +847,22 @@ int VideoToolboxEncoder::Impl::SetTargetBitrate(int bitrate) {
 
 int VideoToolboxEncoder::Impl::SetTargetFrameRate(int frame_rate) {
   lock_guard<mutex> guard(lock_);
-  if (!session_ || frame_rate < 1 || frame_rate > kMaxVideoFrameRate) return -1;
-  if (frame_rate == max_fps_) return 0;
-  CFNumberRef fps = CFNumberCreate(nullptr, kCFNumberIntType, &frame_rate);
-  const OSStatus status = VTSessionSetProperty(
-      session_, kVTCompressionPropertyKey_ExpectedFrameRate, fps);
-  CFRelease(fps);
-  if (status != noErr) return -1;
+  if (SetExpectedFrameRateLocked(frame_rate) != 0) return -1;
   max_fps_ = frame_rate;
+  return 0;
+}
+
+int VideoToolboxEncoder::Impl::SetInputFrameRate(int frame_rate) {
+  lock_guard<mutex> guard(lock_);
+  return SetExpectedFrameRateLocked(std::min(frame_rate, max_fps_));
+}
+
+int VideoToolboxEncoder::Impl::SetExpectedFrameRateLocked(int frame_rate) {
+  if (!session_ || frame_rate < 1 || frame_rate > kMaxVideoFrameRate) return -1;
+  if (expected_fps_applied_ && frame_rate == expected_fps_) return 0;
+  if (ApplyExpectedFrameRate(session_, frame_rate) != noErr) return -1;
+  expected_fps_ = frame_rate;
+  expected_fps_applied_ = true;
   return 0;
 }
 
@@ -1063,6 +1086,12 @@ int VideoToolboxEncoder::SetTargetBitrate(int bitrate) { return impl_->SetTarget
 int VideoToolboxEncoder::SetTargetFrameRate(int frame_rate) {
   return impl_->SetTargetFrameRate(frame_rate);
 }
+
+#if TARGET_OS_OSX
+int VideoToolboxEncoder::SetInputFrameRate(int frame_rate) {
+  return impl_->SetInputFrameRate(frame_rate);
+}
+#endif
 
 bool VideoToolboxEncoder::SupportsDynamicEncodingSpeedPriority() const {
   return impl_->SupportsDynamicEncodingSpeedPriority();

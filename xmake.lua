@@ -456,6 +456,17 @@ target("minirtc")
 --     os.rm("$(projectdir)/out/include/log.h")
 -- end)
 
+if is_plat("macosx") then
+    target("video_toolbox_admission_rate_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("minirtc")
+        add_includedirs("src/api", "src/common", "src/frame", "src/media",
+            "src/media/resolution_adapter", "src/media/video/encode",
+            "src/media/video/encode/video_toolbox", "src/shared")
+        add_files("tests/video_toolbox_admission_rate_test.cpp")
+end
+
 -- No sockets or signaling credentials are needed for the TURN policy contract.
 target("turn_policy_test")
     set_kind("binary")
