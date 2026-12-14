@@ -1204,8 +1204,11 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         const int64_t input_time_ms = self->clock_->CurrentTimeMs();
         context->encoder_limits = encoder_limits;
         context->video_rate_control.OnEncoderInput(input_time_ms);
+        // Publish a new budget ceiling before its first encode, including an
+        // IDR. Waiting for a measured cadence leaves rate control at the old FPS.
         input_frame_rate = context->encoder_input_cadence.Observe(
-            input_time_ms, self->media_config_.max_frame_rate);
+            input_time_ms, self->media_config_.max_frame_rate,
+            context->admission_frame_rate);
       }
       // Already on the encode queue. Feed cadence even when bitrate stayed
       // unchanged, without posting rate tasks that compete with frame work.
