@@ -104,6 +104,12 @@ MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(
     const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec,
     const char* proxy);
 
+/// Store this peer's ICE history in <directory>/ice-paths-v1. Set before
+/// initialization. The UTF-8 directory is resolved and copied at call time.
+/// If unset, MiniRTC uses the minirtc subdirectory of the user cache.
+MINIRTC_API int MiniRtcSetIcePathCacheDirectory(MiniRtcPeerPtr* peer,
+                                                const char* directory);
+
 /**
  * @brief Read configuration and start asynchronous signaling/login.
  * @return 0 on startup, -1 for invalid configuration or a startup error.

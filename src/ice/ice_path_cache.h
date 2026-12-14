@@ -26,10 +26,10 @@ namespace minirtc {
 class IcePathCache {
  public:
   struct Peers {
-    std::string local, remote, scope;
+    std::string local, remote, scope, cache_directory;
     bool operator<(const Peers& other) const {
-      return std::tie(local, remote, scope) <
-             std::tie(other.local, other.remote, other.scope);
+      return std::tie(local, remote, scope, cache_directory) <
+             std::tie(other.local, other.remote, other.scope, other.cache_directory);
     }
   };
   struct Entry {

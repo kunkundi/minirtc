@@ -491,6 +491,14 @@ int MiniRtcSendSignalMessage(MiniRtcPeerPtr* peer_ptr, const char* message,
   return peer_ptr->peer_connection->SendSignalMessage(message, size);
 }
 
+int MiniRtcSetIcePathCacheDirectory(MiniRtcPeerPtr* peer, const char* directory) {
+  if (!peer || !peer->peer_connection || !directory || !*directory) return -1;
+  try {
+    peer->peer_connection->SetIcePathCacheDirectory(directory);
+    return 0;
+  } catch (...) { return -1; }
+}
+
 int MiniRtcSetDiagnosticDirectory(MiniRtcPeerPtr* peer, const char* directory) {
   if (!peer || !peer->peer_connection || !directory || !*directory) return -1;
   try {

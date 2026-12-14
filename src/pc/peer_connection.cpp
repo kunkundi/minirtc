@@ -882,6 +882,7 @@ bool PeerConnection::BuildConnectionInfo(const json& ice,
   config.proxy = network_proxy_;
   config.path_cache_scope =
       cfg_signal_server_ip_ + ":" + std::to_string(signal_server_port_);
+  config.path_cache_directory = ice_path_cache_directory_;
   info.ice_config = std::move(config);
   return true;
 }

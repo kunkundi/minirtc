@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -150,6 +151,10 @@ class PeerConnection {
   int64_t GetSystemTimeMicros();
 
   void SetDiagnosticDirectory(const char* directory) { diagnostic_directory_ = directory; }
+  void SetIcePathCacheDirectory(const char* directory) {
+    const auto path = std::filesystem::absolute(std::filesystem::u8path(directory)).u8string();
+    ice_path_cache_directory_.assign(path.begin(), path.end());
+  }
   void SetAnnouncementCacheDirectory(const char* path) {
     announcements_ = std::make_shared<AnnouncementSync>(std::filesystem::u8path(path));
   }
@@ -160,6 +165,7 @@ class PeerConnection {
 
  private:
   std::string diagnostic_directory_;
+  std::string ice_path_cache_directory_;
   void LoggedIn(const nlohmann::json& message);
   int ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::string& message);
   SessionSignaling* Sessions() const { return signaling_ ? signaling_->Sessions() : external_sessions_.get(); }

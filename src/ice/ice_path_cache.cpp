@@ -30,12 +30,14 @@ struct Record {
 
 std::mutex history_mutex;
 
-std::string HistoryFile() {
+std::string HistoryFile(const std::string& directory) {
   const char* enabled = std::getenv("MINIRTC_ICE_PATH_HISTORY");
   if (enabled && std::string_view(enabled) != "1") return {};
-  const char* root = g_get_user_cache_dir();
+  const char* root = directory.empty() ? g_get_user_cache_dir() : directory.c_str();
   if (!root || !g_path_is_absolute(root)) return {};
-  gchar* path = g_build_filename(root, "minirtc", "ice-paths-v1", nullptr);
+  gchar* path = directory.empty()
+                    ? g_build_filename(root, "minirtc", "ice-paths-v1", nullptr)
+                    : g_build_filename(root, "ice-paths-v1", nullptr);
   std::string file(path);
   g_free(path);
   return file;
@@ -115,7 +117,7 @@ void Write(const std::string& file, std::vector<Record>& rows) {
 
 std::optional<NiceDirectPath> IcePathHistory::Lookup(
     const IcePathCache::Peers& peers, uint64_t epoch, int64_t now_ms) {
-  const auto file = HistoryFile();
+  const auto file = HistoryFile(peers.cache_directory);
   if (file.empty()) return std::nullopt;
   const auto addresses = IcePathCache::Shared().Network(epoch);
   if (addresses.empty()) return std::nullopt;
@@ -155,7 +157,7 @@ std::optional<NiceDirectPath> IcePathHistory::Lookup(
 void IcePathHistory::Finish(const IcePathCache::Peers& peers, uint64_t epoch,
                             const std::optional<IcePathCache::Entry>& direct,
                             bool tried_hint, int64_t now_ms) {
-  const auto file = HistoryFile();
+  const auto file = HistoryFile(peers.cache_directory);
   if (file.empty() || (!direct && (!tried_hint || hinted_interface_.empty())))
     return;
   const auto addresses = IcePathCache::Shared().Network(epoch);
