@@ -102,7 +102,8 @@ class IceAgent {
   int SetRemoteSdp(const std::string& remote_sdp);
   int AddRemoteCandidate(const std::string& candidate_sdp);
   int SetRemoteCandidateGatheringDone();
-  int GatherCandidates();
+  bool CanGatherBeforeAnswer() const;
+  int GatherCandidates(bool before_answer = false);
   ICE_STATE GetIceState();
 
   int Send(const char* data, size_t size);
@@ -179,8 +180,16 @@ class IceAgent {
   bool history_hint_used_ = false;
   uint64_t network_epoch_ = 0;
   std::atomic<int64_t> gather_start_ms_{0};
+  int64_t gather_wall_ms_ = 0;
   int64_t direct_ready_ms_ = -1;
-  void ApplyPathHint();
+  bool ApplyPathHint();
+  // The signaling worker starts gathering once and releases TURN on Answer.
+  bool awaiting_answer_ = false;
+  guint registered_turn_ = 0;
+  guint backup_turn_ = 0;
+  GSource* backup_source_ = nullptr;  // Owned by the Nice context.
+  void ScheduleBackupTurn();
+  void ConfigureSocketBuffers();
   void RememberDirectPath();
   void DispatchIceCallback(std::function<void()> callback);
   static void OnIceCheckStatusStatic(NiceAgent*, guint stream_id,

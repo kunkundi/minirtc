@@ -32,6 +32,9 @@ package("libnice")
         "65a6350fff3733df8b981067874e2927277c730891248c13040066f1014a05f2")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "reconnect_path_0.1.24.patch"),
         "360f6984a40d4426c7e3ab2c6a4641e0ef5123c268a682bc54ca106e2c88f2c2")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "ice_startup_0.1.24.patch"),
+        "d9f505276e2e9c396b9f20809e23630ccfbb22df3d0a7a3186e6446529452975")
+    add_configs("ice_startup_revision", {description = "Staged TURN gathering and early ICE checks", default = "d9f505276e2e", type = "string", readonly = true})
     add_configs("reconnect_path_revision", {description = "Direct ICE path hints", default = "360f6984a40d", type = "string", readonly = true})
     add_configs("direct_recheck_revision", {description = "Bounded direct ICE rechecks", default = "65a6350fff37", type = "string", readonly = true})
     add_configs("proxy_turn_tls_v2", {description = "Preserve TURN authority through TCP proxies", default = true, type = "boolean", readonly = true})

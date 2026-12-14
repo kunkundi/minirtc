@@ -1,5 +1,6 @@
 #include "ice_path_cache.h"
 
+#include <gio/gio.h>
 #include <glib/gstdio.h>
 
 #include <cstdio>
@@ -20,6 +21,7 @@ constexpr int64_t kMaxDelayMs = 30000;
 // ports, mapped ports, credentials, or a serialized NiceCandidate.
 struct Record {
   std::string network, interface_id;
+  std::string rank_key;
   unsigned index = 0;
   int type = 0;
   unsigned port = 0;
@@ -58,6 +60,30 @@ std::string NetworkKey(const IcePathCache::Peers& peers,
   return Digest(bytes);
 }
 
+// Keep the complete IPv4 set and all non-link-local IPv6 /64 prefixes.
+// Rotating temporary host bits must never authorize a local port bind.
+std::string RankKey(const IcePathCache::Peers& peers,
+                    const std::vector<std::string>& addresses,
+                    const std::string& source) {
+  if (source.empty() || peers.scope.empty() ||
+      !std::binary_search(addresses.begin(), addresses.end(), source))
+    return {};
+  std::vector<std::string> network;
+  for (const auto& ip : addresses) {
+    NiceAddress address{};
+    if (!nice_address_set_from_string(&address, ip.c_str())) return {};
+    if (nice_address_ip_version(&address) == 4) {
+      network.push_back(ip);
+    } else if (!nice_address_is_linklocal(&address)) {
+      const auto* bytes = address.s.ip6.sin6_addr.s6_addr;
+      network.emplace_back(reinterpret_cast<const char*>(bytes), 8);
+    }
+  }
+  std::sort(network.begin(), network.end());
+  network.erase(std::unique(network.begin(), network.end()), network.end());
+  return Digest("rank-v1/" + NetworkKey(peers, network) + source);
+}
+
 bool IsDigest(const std::string& text) {
   return text.size() == 64 &&
          text.find_first_not_of("0123456789abcdef") == std::string::npos;
@@ -89,6 +115,8 @@ std::vector<Record> Read(const std::string& file, int64_t now) {
         now - r.last_success > 30 * kDayMs)
       continue;
     if (now - r.last_success > 7 * kDayMs) r.port = 0;
+    // Older rows are exact-only. Older readers ignore the optional field.
+    if (!(fields >> r.rank_key) || !IsDigest(r.rank_key)) r.rank_key.clear();
     rows.push_back(std::move(r));
   }
   return rows;
@@ -104,16 +132,48 @@ void Write(const std::string& file, std::vector<Record>& rows) {
   });
   if (rows.size() > kMaxPaths) rows.resize(kMaxPaths);
   std::ostringstream text;
-  for (const auto& r : rows)
+  for (const auto& r : rows) {
     text << r.network << ' ' << r.interface_id << ' ' << r.index << ' '
          << r.type << ' ' << r.port << ' ' << r.last_success << ' ' << r.delay
-         << ' ' << r.reliability << '\n';
+         << ' ' << r.reliability;
+    if (!r.rank_key.empty()) text << ' ' << r.rank_key;
+    text << '\n';
+  }
   const auto data = text.str();
   g_file_set_contents_full(file.c_str(), data.data(), data.size(),
                            G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr);
 }
 
 }  // namespace
+
+void IcePathHistory::ObserveRoute(const std::string& host, uint16_t port) {
+  if (!route_source_.empty() || !port) return;
+  GInetAddress* ip = g_inet_address_new_from_string(host.c_str());
+  if (!ip) return;
+  if (g_inet_address_get_family(ip) == G_SOCKET_FAMILY_IPV4 &&
+      !g_inet_address_get_is_any(ip) && !g_inet_address_get_is_multicast(ip)) {
+    GSocket* socket = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM,
+                                   G_SOCKET_PROTOCOL_UDP, nullptr);
+    if (socket) {
+      GSocketAddress* endpoint = g_inet_socket_address_new(ip, port);
+      // UDP connect selects the source locally. No DNS or STUN transaction.
+      if (g_socket_connect(socket, endpoint, nullptr, nullptr)) {
+        GSocketAddress* local = g_socket_get_local_address(socket, nullptr);
+        if (local) {
+          auto* address =
+              g_inet_socket_address_get_address(G_INET_SOCKET_ADDRESS(local));
+          gchar* text = g_inet_address_to_string(address);
+          if (text) route_source_ = text;
+          g_free(text);
+          g_object_unref(local);
+        }
+      }
+      g_object_unref(endpoint);
+      g_object_unref(socket);
+    }
+  }
+  g_object_unref(ip);
+}
 
 std::optional<NiceDirectPath> IcePathHistory::Lookup(
     const IcePathCache::Peers& peers, uint64_t epoch, int64_t now_ms) {
@@ -122,28 +182,37 @@ std::optional<NiceDirectPath> IcePathHistory::Lookup(
   const auto addresses = IcePathCache::Shared().Network(epoch);
   if (addresses.empty()) return std::nullopt;
   const auto key = NetworkKey(peers, addresses);
+  const auto rank_key = RankKey(peers, addresses, route_source_);
   std::vector<Record> rows;
   {
     std::lock_guard<std::mutex> lock(history_mutex);
     rows = Read(file, now_ms);
   }
   std::optional<NiceDirectPath> best;
+  bool exact_match = false;
   double high_score = 0;
   for (const auto& r : rows) {
-    if (r.network != key || r.reliability < 500) continue;
+    const bool exact = r.network == key;
+    if (r.reliability < 500 ||
+        (!exact && (exact_match || rank_key.empty() || rank_key != r.rank_key)))
+      continue;
     // Give recent, responsive paths a preference without excluding any
     // other candidate from the current ICE checklist.
     const double days = double(now_ms - r.last_success) / kDayMs;
     const double score = r.reliability / ((1 + days / 7) * (100 + r.delay));
-    if (score <= high_score) continue;
+    if (exact == exact_match && score <= high_score) continue;
     for (const auto& address : addresses) {
-      if (Digest(key + address) != r.interface_id) continue;
+      if ((!exact && address != route_source_) ||
+          Digest(r.network + address) != r.interface_id)
+        continue;
       NiceDirectPath path{};
       if (!nice_address_set_from_string(&path.base, address.c_str()) ||
           nice_interfaces_get_if_index_by_addr(&path.base) != r.index)
         continue;
-      nice_address_set_port(&path.base, r.port);
+      nice_address_set_port(&path.base, exact ? r.port : 0);
       path.remote_type = static_cast<NiceCandidateType>(r.type);
+      exact_match = exact;
+      hinted_network_ = r.network;
       hinted_interface_ = r.interface_id;
       hinted_type_ = path.remote_type;
       high_score = score;
@@ -164,20 +233,25 @@ void IcePathHistory::Finish(const IcePathCache::Peers& peers, uint64_t epoch,
   if (addresses.empty()) return;
   const auto key = NetworkKey(peers, addresses);
   std::string successful;
+  std::string rank_key;
   if (direct) {
     char ip[NICE_ADDRESS_STRING_LEN] = {};
     nice_address_to_string(&direct->path.base, ip);
     successful = Digest(key + ip);
+    if (route_source_ == ip)
+      rank_key = RankKey(peers, addresses, route_source_);
   }
   std::lock_guard<std::mutex> lock(history_mutex);
   auto rows = Read(file, now_ms);
   Record* matched = nullptr;
   for (auto& r : rows) {
-    if (r.network != key) continue;
-    if (direct && r.interface_id == successful && r.type == direct->path.remote_type)
+    if (direct && r.network == key && r.interface_id == successful &&
+        r.type == direct->path.remote_type)
       matched = &r;
-    else if (tried_hint && r.interface_id == hinted_interface_ &&
-             r.type == hinted_type_)
+    else if (tried_hint && r.network == hinted_network_ &&
+             r.interface_id == hinted_interface_ && r.type == hinted_type_ &&
+             !(direct && !rank_key.empty() && rank_key == r.rank_key &&
+               r.type == direct->path.remote_type))
       r.reliability = 3 * r.reliability / 4;
   }
   if (direct) {
@@ -192,6 +266,7 @@ void IcePathHistory::Finish(const IcePathCache::Peers& peers, uint64_t epoch,
     }
     const unsigned port = nice_address_get_port(&direct->path.base);
     matched->index = direct->interface_index;
+    matched->rank_key = rank_key;
     matched->port = port >= 1024 ? port : 0;
     matched->last_success = direct->last_used_ms;
     matched->delay = (3 * matched->delay + delay) / 4;

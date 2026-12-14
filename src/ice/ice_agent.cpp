@@ -29,12 +29,15 @@ namespace minirtc {
 namespace {
 
 constexpr int64_t kPunchTriggerDelayMs = 250;
+constexpr guint kBackupTurnDelayMs = 150;
+
+bool EnabledByDefault(const char* name) {
+  const char* value = std::getenv(name);
+  return !value || std::string_view(value) == "1";
+}
 
 bool LateChecksEnabled() {
-  static const bool enabled = [] {
-    const char* value = std::getenv("MINIRTC_ICE_LATE_CHECKS");
-    return !value || std::string_view(value) == "1";
-  }();
+  static const bool enabled = EnabledByDefault("MINIRTC_ICE_LATE_CHECKS");
   return enabled;
 }
 
@@ -216,6 +219,9 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   last_direct_path_.reset();
   history_hint_used_ = false;
   gather_start_ms_ = 0;
+  gather_wall_ms_ = 0;
+  awaiting_answer_ = false;
+  registered_turn_ = backup_turn_ = 0;
   direct_ready_ms_ = -1;
   punch_log_id_ = 0;
   punch_early_control_seen_ = false;
@@ -361,9 +367,8 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
                    "direct-peer-address", direct_policy_.remote_address.c_str(),
                    nullptr);
     } else {
-      const char* cache = std::getenv("MINIRTC_ICE_PATH_CACHE");
       const bool cache_paths =
-          (!cache || std::string_view(cache) == "1") &&
+          EnabledByDefault("MINIRTC_ICE_PATH_CACHE") &&
           !peers_.local.empty() && !peers_.remote.empty() &&
           !ice_config_.proxy && !use_reliable_ice_ &&
           !MiniRtcIsRelayOnly(turn_mode_);
@@ -472,18 +477,33 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
                    "proxy-username", proxy->username.empty() ? nullptr : proxy->username.c_str(),
                    "proxy-password", proxy->password.empty() ? nullptr : proxy->password.c_str(), nullptr);
     }
+    const bool rank_paths = network_epoch_ && !peers_.scope.empty() &&
+                            EnabledByDefault("MINIRTC_ICE_PATH_HISTORY") &&
+                            EnabledByDefault("MINIRTC_ICE_HISTORY_RANK");
     if (turn_mode_ != MiniRtcTurnDisabled) {
-      bool relay_registered = false;
+      bool udp_v4 = false, udp_v6 = false;
+      guint bit = 1;
       for (const auto& server :
            ResolveTurnServerEndpoints(ice_config_, turn_mode_)) {
         const auto type =
             server.tls ? NICE_RELAY_TYPE_TURN_TLS : server.tcp ? NICE_RELAY_TYPE_TURN_TCP : NICE_RELAY_TYPE_TURN_UDP;
-        relay_registered |=
-            AddTurnRelay(agent, stream_id_, server.host, server.port,
-                         server.username, server.password, type);
+        if (!AddTurnRelay(agent, stream_id_, server.host, server.port,
+                          server.username, server.password, type))
+          continue;
+        registered_turn_ |= bit;
+        // Preserve the first UDP endpoint of each family, and every TCP/TLS
+        // fallback. libnice assigns slot numbers in registration order.
+        if (type == NICE_RELAY_TYPE_TURN_UDP) {
+          bool& have_primary =
+              server.host.find(':') == std::string::npos ? udp_v4 : udp_v6;
+          if (have_primary) backup_turn_ |= bit;
+          have_primary = true;
+        }
+        bit <<= 1;
+        if (rank_paths) path_history_.ObserveRoute(server.host, server.port);
       }
 
-      if (!relay_registered || !ice_config_.Fresh()) {
+      if (!registered_turn_ || !ice_config_.Fresh()) {
         LOG_WARN("No TURN endpoint could be registered from signaling configuration");
         if (MiniRtcIsRelayOnly(turn_mode_) || !ice_config_.Fresh()) {
           init_failed_.store(true);
@@ -499,6 +519,11 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
           return;
         }
       }
+    }
+
+    if (rank_paths) {
+      for (const auto& endpoint : stun_endpoints)
+        path_history_.ObserveRoute(endpoint.host, endpoint.port);
     }
 
     if (MiniRtcIsRelayOnly(turn_mode_)) {
@@ -557,8 +582,18 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
 gboolean IceAgent::CloseNiceAgentStatic(gpointer data) {
   auto* self = static_cast<IceAgent*>(data);
   NiceAgent* agent = self->agent_.load();
+  if (self->backup_source_) {
+    g_source_destroy(self->backup_source_);
+    g_source_unref(self->backup_source_);
+    self->backup_source_ = nullptr;
+  }
   // A long, healthy session is still recent at disconnect.
   self->RememberDirectPath();
+  if (self->network_epoch_ && self->dtls_peer_verified_ && !self->dtls_failed_ &&
+      self->relay_selected_ms_ && !self->last_direct_path_) {
+    IcePathCache::Shared().Forget(self->peers_, self->network_epoch_,
+                                  self->gather_wall_ms_);
+  }
   // Only count a miss after an actual check and a usable authenticated
   // session. Short cancellations and handshake failures are inconclusive.
   if (self->network_epoch_ && self->dtls_peer_verified_ && !self->dtls_failed_ &&
@@ -1093,9 +1128,9 @@ int IceAgent::SetRemoteCandidateGatheringDone() {
   return 0;
 }
 
-void IceAgent::ApplyPathHint() {
-  if (!network_epoch_) return;
-  const auto now = g_get_real_time() / 1000;
+bool IceAgent::ApplyPathHint() {
+  if (!network_epoch_) return false;
+  const auto now = gather_wall_ms_;
   auto last = IcePathCache::Shared().Lookup(peers_, network_epoch_, now);
   // Prefer a recent exact match. Beyond five minutes the in-memory entry
   // would only rank checks, so consult local port history first.
@@ -1106,20 +1141,24 @@ void IceAgent::ApplyPathHint() {
                     NICE_PATH_HISTORY)) {
       LOG_DEBUG("ICE path history hit reuse_port={}",
                 nice_address_get_port(&path->base) != 0);
-      return;
+      return false;
     }
   }
-  if (!last) return;
+  if (!last) return false;
   if (nice_interfaces_get_if_index_by_addr(&last->path.base) !=
       last->interface_index)
-    return;
+    return false;
   const auto age = now - last->last_used_ms;
   const auto preference = IcePathCache::Preference(age);
   if (nice_agent_set_direct_path_hint(agent_, stream_id_, NICE_COMPONENT_TYPE_RTP,
                                       &last->path, preference)) {
     LOG_DEBUG("ICE reconnect hint age_ms={} reuse_port={} previous_direct_ms={}",
               age, preference >= NICE_PATH_REUSE, last->connected_ms);
+    // Disk history, including rank-only matches, never postpones fallback.
+    return (preference == NICE_PATH_RECENT || preference == NICE_PATH_REUSE) &&
+           last->connected_ms >= 0 && last->connected_ms <= 1000;
   }
+  return false;
 }
 
 void IceAgent::RememberDirectPath() {
@@ -1140,7 +1179,39 @@ void IceAgent::RememberDirectPath() {
   IcePathCache::Shared().Store(peers_, network_epoch_, *last_direct_path_);
 }
 
-int IceAgent::GatherCandidates() {
+bool IceAgent::CanGatherBeforeAnswer() const {
+  return controlling_ && use_trickle_ice_ && !use_reliable_ice_ &&
+         !MiniRtcIsRelayOnly(turn_mode_) && !ice_config_.proxy &&
+         !direct_policy_.enabled() && EnabledByDefault("MINIRTC_ICE_EARLY_GATHER");
+}
+
+void IceAgent::ScheduleBackupTurn() {
+  if (!backup_turn_) return;
+  DispatchIceCallback([this] {
+    backup_source_ = g_timeout_source_new(kBackupTurnDelayMs);
+    g_source_set_callback(
+        backup_source_,
+        [](gpointer data) -> gboolean {
+          auto* self = static_cast<IceAgent*>(data);
+          g_source_unref(self->backup_source_);
+          self->backup_source_ = nullptr;
+          if (self->destroyed_ || self->send_disabled_) return G_SOURCE_REMOVE;
+          NiceDirectPath path{};
+          const bool direct =
+              self->dtls_peer_verified_ && !self->dtls_failed_ &&
+              nice_agent_get_direct_path(self->agent_, self->stream_id_, 1, &path);
+          const bool cancel = direct || !self->ice_config_.Fresh();
+          nice_agent_set_deferred_turn(self->agent_, self->stream_id_, 0, cancel);
+          if (!cancel) self->ConfigureSocketBuffers();
+          LOG_DEBUG("ICE backup TURN cancelled={} verified_direct={}", cancel, direct);
+          return G_SOURCE_REMOVE;
+        },
+        this, nullptr);
+    g_source_attach(backup_source_, gcontext_);
+  });
+}
+
+int IceAgent::GatherCandidates(bool before_answer) {
   if (!nice_inited_) {
     LOG_ERROR("Nice agent has not been initialized");
     return -1;
@@ -1156,17 +1227,47 @@ int IceAgent::GatherCandidates() {
     return -1;
   }
 
+  if (before_answer && !CanGatherBeforeAnswer()) return -1;
   int64_t not_started = 0;
-  if (gather_start_ms_.compare_exchange_strong(
-          not_started, g_get_monotonic_time() / 1000))
-    ApplyPathHint();
+  if (!gather_start_ms_.compare_exchange_strong(
+          not_started, g_get_monotonic_time() / 1000)) {
+    if (!before_answer && awaiting_answer_) {
+      awaiting_answer_ = false;
+      if (registered_turn_) {
+        const bool expired = !ice_config_.Fresh();
+        nice_agent_set_deferred_turn(agent_, stream_id_, expired ? 0 : backup_turn_,
+                                     expired);
+        ConfigureSocketBuffers();
+        if (!expired) ScheduleBackupTurn();
+      }
+    }
+    return 0;
+  }
+  gather_wall_ms_ = g_get_real_time() / 1000;
+  const bool recent_direct = ApplyPathHint();
+  if (!recent_direct || !use_trickle_ice_ || use_reliable_ice_ ||
+      turn_mode_ != MiniRtcTurnAutoUdpTcp || ice_config_.proxy ||
+      !EnabledByDefault("MINIRTC_ICE_STAGE_TURN"))
+    backup_turn_ = 0;
+  const guint deferred = before_answer ? registered_turn_ : backup_turn_;
+  if (deferred)
+    nice_agent_set_deferred_turn(agent_, stream_id_, deferred, FALSE);
   if (!nice_agent_gather_candidates(agent_, stream_id_)) {
+    if (deferred) nice_agent_set_deferred_turn(agent_, stream_id_, 0, TRUE);
+    gather_start_ms_ = 0;
     LOG_ERROR("Failed to start candidate gathering");
     if (direct_policy_.enabled() && direct_error_)
       direct_error_(MiniRtcDirectNetworkPolicyFailed);
     return -1;
   }
 
+  awaiting_answer_ = before_answer;
+  ConfigureSocketBuffers();
+  if (!before_answer) ScheduleBackupTurn();
+  return 0;
+}
+
+void IceAgent::ConfigureSocketBuffers() {
   // libnice creates the component sockets during gathering. The OS may
   // clamp these requests; keep its existing buffers if a setting is rejected.
   for (guint component = 1; component <= n_components_; ++component) {
@@ -1184,7 +1285,6 @@ int IceAgent::GatherCandidates() {
     }
     g_ptr_array_unref(sockets);
   }
-  return 0;
 }
 
 ICE_STATE IceAgent::GetIceState() {

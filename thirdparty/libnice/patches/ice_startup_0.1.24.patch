@@ -1,0 +1,237 @@
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -2581,7 +2581,7 @@
+ 
+   for (i = agent->streams; i; i = i->next) {
+     NiceStream *stream = i->data;
+-    if (stream->gathering) {
++    if (stream->gathering && !stream->deferred_turn) {
+       stream->gathering = FALSE;
+       agent_queue_signal (agent, signals[SIGNAL_CANDIDATE_GATHERING_DONE],
+           stream->id);
+@@ -3275,6 +3275,48 @@
+         stream, component->id, host->c.transport != NICE_CANDIDATE_TRANSPORT_UDP);
+   }
+   return added;
++}
++
++/* Numeric TURN endpoints keep their registration order and priority.
++ * After gathering starts, bits can only be removed. Keep the gathering
++ * barrier until each deferred allocation has been scheduled or cancelled. */
++NICEAPI_EXPORT void
++nice_agent_set_deferred_turn (NiceAgent *agent, guint sid, guint mask,
++    gboolean cancel)
++{
++  NiceStream *stream;
++  NiceComponent *component;
++
++  g_return_if_fail (NICE_IS_AGENT (agent));
++  agent_lock (agent);
++  if (!agent_find_component (agent, sid, 1, &stream, &component) ||
++      stream->n_components != 1 || agent->force_relay || agent->reliable ||
++      !agent->use_ice_trickle)
++    goto done;
++
++  if (!stream->gathering_started) {
++    stream->deferred_turn = mask;
++  } else if (stream->deferred_turn) {
++    guint release = stream->deferred_turn & ~mask;
++    GList *item;
++
++    stream->deferred_turn &= mask;
++    if (!cancel) {
++      for (item = component->turn_servers; item; item = item->next) {
++        TurnServer *turn = item->data;
++        if ((release & (1u << turn->preference)) &&
++            nice_address_is_valid (&turn->server))
++          priv_gather_turn_server (agent, stream, component, turn);
++      }
++    }
++    if (agent->discovery_unsched_items)
++      discovery_schedule (agent);
++    else if (!stream->deferred_turn && !agent->discovery_timer_source)
++      agent_gathering_done (agent);
++  }
++
++done:
++  agent_unlock_and_emit (agent);
+ }
+ 
+ NICEAPI_EXPORT guint
+@@ -4157,7 +4199,10 @@
+       for (item = component->turn_servers; item; item = item->next) {
+         TurnServer *turn = item->data;
+         if (nice_address_is_valid (&turn->server)) {
+-          can_gather |= priv_gather_turn_server (agent, stream, component, turn);
++          if (stream->deferred_turn & (1u << turn->preference))
++            can_gather = TRUE;
++          else
++            can_gather |= priv_gather_turn_server (agent, stream, component, turn);
+         } else if (!turn->resolution_failed) {
+           resolving_turn = TRUE;
+           if (agent->use_ice_udp && agent_uses_routed_turn_udp (agent, turn->type))
+--- a/agent/component.c
++++ b/agent/component.c
+@@ -531,6 +531,9 @@
+   cmp->direct_recheck_next = 0;
+   cmp->direct_recheck_remaining = 0;
+   cmp->direct_recheck_count = 0;
++  cmp->first_host_family = 0;
++  cmp->host_checks_interleaved = FALSE;
++  cmp->relay_nomination_after = 0;
+   cmp->direct_check_valid = FALSE;
+   cmp->path_preference = NICE_PATH_NONE;
+   cmp->ready_wait_started = 0;
+--- a/agent/component.h
++++ b/agent/component.h
+@@ -185,6 +185,9 @@
+   NiceDirectPath path_hint;
+   NicePathPreference path_preference;
+   gboolean path_check_used;
++  gint first_host_family; /* IPv4 or IPv6 of the first ordinary host check. */
++  gboolean host_checks_interleaved;
++  gint64 relay_nomination_after;
+   gint64 ready_wait_started;
+   gint64 ready_status_last_log;
+   guint ready_status; /* zero until the first readiness evaluation */
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -797,6 +797,51 @@
+ }
+ 
+ static gboolean
++priv_is_udp_host_pair (const CandidateCheckPair *pair)
++{
++  return pair->local->type == NICE_CANDIDATE_TYPE_HOST &&
++      pair->remote->type == NICE_CANDIDATE_TYPE_HOST &&
++      pair->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++      pair->remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++      !((NiceCandidateImpl *) pair->local)->punch_internal &&
++      !g_str_has_prefix (pair->remote->foundation, "px-");
++}
++
++/* Use only the second ordinary host check. Never unfreeze extra pairs,
++ * override a reconnect hint or consume a triggered check's pacing slot. */
++static CandidateCheckPair *
++priv_interleave_host_checks (NiceAgent *agent, NiceStream *stream,
++    NiceComponent *component, CandidateCheckPair *pair, gboolean preferred)
++{
++  gint family;
++  GSList *item;
++
++  if (!component || component->host_checks_interleaved ||
++      component->selected_pair.local || agent->reliable || agent->force_relay ||
++      agent->direct_peer_ip || !priv_is_udp_host_pair (pair))
++    return pair;
++
++  family = nice_address_ip_version (&pair->local->addr);
++  if (!component->first_host_family) {
++    component->first_host_family = family;
++    return pair;
++  }
++  if (!preferred && component->first_host_family == family) {
++    for (item = stream->conncheck_list; item; item = item->next) {
++      CandidateCheckPair *other = item->data;
++      if (other->state == NICE_CHECK_WAITING &&
++          other->component_id == component->id && priv_is_udp_host_pair (other) &&
++          nice_address_ip_version (&other->local->addr) != family) {
++        pair = other;
++        break;
++      }
++    }
++  }
++  component->host_checks_interleaved = TRUE;
++  return pair;
++}
++
++static gboolean
+ priv_conn_check_ordinary_check (NiceAgent *agent, NiceStream *stream)
+ {
+   CandidateCheckPair *pair;
+@@ -818,7 +863,12 @@
+   }
+ 
+   if (pair) {
++    NiceComponent *component = nice_stream_find_component_by_id (stream,
++        pair->component_id);
++    gboolean used = component && component->path_check_used;
+     pair = priv_prefer_reconnect_path (agent, stream, pair);
++    pair = priv_interleave_host_checks (agent, stream, component, pair,
++        component && !used && component->path_check_used);
+     stun_sent = priv_conn_check_initiate (agent, pair);
+     priv_print_conn_check_lists (agent, G_STRFUNC,
+         ", initiated an ordinary connection check");
+@@ -1220,6 +1270,7 @@
+           guint p_waiting = 0;
+           guint p_inprogress = 0;
+           guint p_host_host_valid = 0;
++          gboolean direct_possible = FALSE;
+ 
+           /* we compute some component-wide counter values */
+           for (j = stream->conncheck_list; j ; j = j->next) {
+@@ -1238,6 +1289,10 @@
+                 p_inprogress++;
+               if (p->valid)
+                 p_valid++;
++              if (p->state != NICE_CHECK_FAILED &&
++                  p->local->type != NICE_CANDIDATE_TYPE_RELAYED &&
++                  p->remote->type != NICE_CANDIDATE_TYPE_RELAYED)
++                direct_possible = TRUE;
+               if (p->valid &&
+                   p->local->type == NICE_CANDIDATE_TYPE_HOST &&
+                   p->remote->type == NICE_CANDIDATE_TYPE_HOST)
+@@ -1392,6 +1447,22 @@
+             /* A validated direct UDP path, including srflx/prflx, can be
+              * nominated without waiting for a second pair or TURN timeout. */
+             stopping_criterion = TRUE;
++          } else if (first_nomination && agent->relay_upgrade_timeout &&
++              !agent->force_relay && !agent->reliable && !component->selected_pair.local &&
++              stream->n_components == 1 && p_valid == 1 &&
++              (p_waiting || p_inprogress || p_frozen) &&
++              !direct_possible && this_component_pair->local->transport ==
++                  NICE_CANDIDATE_TRANSPORT_UDP &&
++              (this_component_pair->local->type == NICE_CANDIDATE_TYPE_RELAYED ||
++               this_component_pair->remote->type == NICE_CANDIDATE_TYPE_RELAYED)) {
++            /* Only relays remain. Give trickled direct candidates a short
++             * head start if the remote is still gathering (e.g. a dead TURN
++             * endpoint). Keep checking and nominating direct upgrades. */
++            gint64 now = g_get_monotonic_time ();
++            if (!component->relay_nomination_after)
++              component->relay_nomination_after = now + 250 * 1000;
++            stopping_criterion = stream->peer_gathering_done ||
++                now >= component->relay_nomination_after;
+           } else if (first_nomination &&
+               p_valid >= NICE_MIN_NUMBER_OF_VALID_PAIRS) {
+             stopping_criterion = TRUE;
+--- a/agent/punch.h
++++ b/agent/punch.h
+@@ -46,6 +46,9 @@
+ gboolean nice_agent_set_direct_path_hint (NiceAgent *, guint, guint,
+     const NiceDirectPath *, NicePathPreference);
+ gboolean nice_agent_used_path_hint (NiceAgent *, guint, guint);
++/* One-component trickle ICE, numeric endpoints only. Set before gathering,
++ * then clear bits to start (or cancel) the corresponding allocations. */
++void nice_agent_set_deferred_turn (NiceAgent *, guint, guint, gboolean);
+ /* punch-packet signal: stream, component, generation, handle,
+  * NiceCandidate (addr=raw source, base_addr=actual bound address), GBytes.
+  * Emitted outside the agent lock. Caller must reject stale scope and verify
+--- a/agent/stream.h
++++ b/agent/stream.h
+@@ -88,6 +88,7 @@
+   gchar remote_password[NICE_STREAM_MAX_PWD];
+   gboolean gathering;
+   gboolean gathering_started;
++  guint deferred_turn; /* One bit per registered TURN endpoint. */
+   gboolean peer_gathering_done;
+   gint tos;
+   guint tick_counter;
+--- a/nice/libnice.sym
++++ b/nice/libnice.sym
+@@ -180,6 +180,7 @@
+ nice_agent_get_direct_path
+ nice_agent_set_direct_path_hint
+ nice_agent_used_path_hint
++nice_agent_set_deferred_turn
+ nice_agent_punch_send
+ nice_agent_punch_promote
+ nice_agent_punch_stop

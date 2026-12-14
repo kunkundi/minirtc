@@ -180,6 +180,7 @@ class IceTransport {
                         NiceComponentState state, gpointer user_ptr);
 
   void OnNewLocalCandidate(NiceAgent* agent, NiceCandidate* candidate);
+  void SendLocalCandidateLocked(const std::string& sdp);
 
   void OnGatheringDone(NiceAgent* agent, guint stream_id, gpointer user_ptr);
 
@@ -272,6 +273,8 @@ class IceTransport {
   std::string local_ice_username_ = "";
   std::unordered_set<std::string> seen_local_candidate_sdps_;
   std::mutex local_candidate_mutex_;
+  bool hold_local_candidates_ = false;
+  std::vector<std::string> pending_local_candidates_;
   std::unordered_set<std::string> remote_candidate_keys_;
   std::vector<IceCandidateSignal> pending_remote_candidates_;
   bool local_gathering_done_sent_ = false;

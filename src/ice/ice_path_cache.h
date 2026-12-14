@@ -95,6 +95,14 @@ class IcePathCache {
     }
   }
 
+  void Forget(const Peers& peers, uint64_t epoch, int64_t started_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!epoch || epoch != epoch_) return;
+    auto it = entries_.find(peers);
+    if (it != entries_.end() && it->second.last_used_ms <= started_ms)
+      entries_.erase(it);
+  }
+
  private:
   static constexpr int64_t kLifetimeMs = 30 * 60 * 1000;
   static constexpr size_t kCapacity = 128;
@@ -120,6 +128,8 @@ class IcePathCache {
 // against the current network before considering a local bind or check.
 class IcePathHistory {
  public:
+  // A route lookup on an already resolved service address, without sending.
+  void ObserveRoute(const std::string& host, uint16_t port);
   std::optional<NiceDirectPath> Lookup(const IcePathCache::Peers& peers,
                                        uint64_t epoch, int64_t now_ms);
   void Finish(const IcePathCache::Peers& peers, uint64_t epoch,
@@ -127,6 +137,8 @@ class IcePathHistory {
               bool tried_hint, int64_t now_ms);
 
  private:
+  std::string route_source_;
+  std::string hinted_network_;
   std::string hinted_interface_;
   NiceCandidateType hinted_type_ = NICE_CANDIDATE_TYPE_HOST;
 };
