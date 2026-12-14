@@ -1,0 +1,184 @@
+--- a/agent/agent-priv.h
++++ b/agent/agent-priv.h
+@@ -260,6 +260,15 @@
+ 
+ guint64 agent_candidate_pair_priority (NiceAgent *agent, NiceCandidate *local, NiceCandidate *remote);
+ 
++/* Prefer current global unicast space (2000::/3) for the first check.
++ * Other IPv6 addresses stay eligible at their ordinary priority. */
++static inline gboolean
++agent_is_global_v6 (const NiceAddress *addr)
++{
++  return nice_address_ip_version (addr) == 6 &&
++      (addr->s.ip6.sin6_addr.s6_addr[0] & 0xe0) == 0x20;
++}
++
+ /* RFC5245 TURN/UDP allocations use a component socket independent of hosts. */
+ static inline gboolean
+ agent_uses_routed_turn_udp (const NiceAgent *agent, NiceRelayType type)
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -3977,6 +3977,36 @@
+   return G_SOURCE_REMOVE;
+ }
+ 
++/* Trickle one global IPv6 and one IPv4 address early on dual-stack
++ * mobile interfaces. A matching current path hint takes the first slot.
++ * Relink only the temporary list, preserving all other addresses in order. */
++static GSList *
++priv_mobile_gather_order (GSList *addresses, const NiceComponent *component)
++{
++  GSList *item, *v4 = NULL, *v6 = NULL, *hint = NULL, *first, *second;
++
++  for (item = addresses; item; item = item->next) {
++    const NiceAddress *addr = item->data;
++    if (!v4 && nice_address_ip_version (addr) == 4)
++      v4 = item;
++    if (!v6 && agent_is_global_v6 (addr))
++      v6 = item;
++    if (component->path_preference != NICE_PATH_NONE &&
++        nice_address_equal_no_port (addr, &component->path_hint.base))
++      hint = item;
++  }
++  if (!v4 || !v6)
++    return addresses;
++
++  first = hint ? hint : v6;
++  second = nice_address_ip_version (first->data) == 4 ? v6 : v4;
++  addresses = g_slist_remove_link (addresses, first);
++  addresses = g_slist_remove_link (addresses, second);
++  first->next = second;
++  second->next = addresses;
++  return first;
++}
++
+ NICEAPI_EXPORT gboolean
+ nice_agent_gather_candidates (
+   NiceAgent *agent,
+@@ -4089,6 +4119,10 @@
+ 
+     if (component == NULL)
+       continue;
++
++    if (stream->n_components == 1 && agent->use_ice_udp &&
++        !agent->reliable && !agent->direct_peer_ip && !agent->force_relay)
++      local_addresses = priv_mobile_gather_order (local_addresses, component);
+ 
+     /* generate a local host candidate for each local address */
+     length = 0;
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -797,47 +797,66 @@
+ }
+ 
+ static gboolean
+-priv_is_udp_host_pair (const CandidateCheckPair *pair)
++priv_is_direct_udp_pair (const CandidateCheckPair *pair)
+ {
+   return pair->local->type == NICE_CANDIDATE_TYPE_HOST &&
+-      pair->remote->type == NICE_CANDIDATE_TYPE_HOST &&
++      pair->remote->type != NICE_CANDIDATE_TYPE_RELAYED &&
+       pair->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+       pair->remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+       !((NiceCandidateImpl *) pair->local)->punch_internal &&
+       !g_str_has_prefix (pair->remote->foundation, "px-");
+ }
+ 
+-/* Use only the second ordinary host check. Never unfreeze extra pairs,
+- * override a reconnect hint or consume a triggered check's pacing slot. */
++/* On mobile a usable family may trickle in after several checks. Cover
++ * both using ordinary slots only. Preserve likely LAN and reconnect paths,
++ * and never unfreeze a pair or reorder triggered checks or nominations. */
+ static CandidateCheckPair *
+-priv_interleave_host_checks (NiceAgent *agent, NiceStream *stream,
++priv_interleave_direct_checks (NiceAgent *agent, NiceStream *stream,
+     NiceComponent *component, CandidateCheckPair *pair, gboolean preferred)
+ {
+   gint family;
+   GSList *item;
+ 
+-  if (!component || component->host_checks_interleaved ||
++  if (!component || component->direct_families_checked ||
+       component->selected_pair.local || agent->reliable || agent->force_relay ||
+-      agent->direct_peer_ip || !priv_is_udp_host_pair (pair))
++      agent->direct_peer_ip || !priv_is_direct_udp_pair (pair))
+     return pair;
+ 
+   family = nice_address_ip_version (&pair->local->addr);
+-  if (!component->first_host_family) {
+-    component->first_host_family = family;
++  if (!component->first_direct_family) {
++    if (!preferred && family == 4 &&
++        pair->remote->type == NICE_CANDIDATE_TYPE_HOST &&
++        !(nice_address_is_private (&pair->local->addr) &&
++          nice_address_is_private (&pair->remote->addr))) {
++      for (item = stream->conncheck_list; item; item = item->next) {
++        CandidateCheckPair *other = item->data;
++        if (other->state == NICE_CHECK_WAITING &&
++            other->component_id == component->id &&
++            priv_is_direct_udp_pair (other) &&
++            other->remote->type == NICE_CANDIDATE_TYPE_HOST &&
++            agent_is_global_v6 (&other->local->addr) &&
++            agent_is_global_v6 (&other->remote->addr)) {
++          pair = other;
++          break;
++        }
++      }
++    }
++    component->first_direct_family = nice_address_ip_version (&pair->local->addr);
+     return pair;
+   }
+-  if (!preferred && component->first_host_family == family) {
++  if (!preferred && component->first_direct_family == family) {
+     for (item = stream->conncheck_list; item; item = item->next) {
+       CandidateCheckPair *other = item->data;
+       if (other->state == NICE_CHECK_WAITING &&
+-          other->component_id == component->id && priv_is_udp_host_pair (other) &&
++          other->component_id == component->id && priv_is_direct_udp_pair (other) &&
+           nice_address_ip_version (&other->local->addr) != family) {
+         pair = other;
+         break;
+       }
+     }
+   }
+-  component->host_checks_interleaved = TRUE;
++  component->direct_families_checked =
++      component->first_direct_family != nice_address_ip_version (&pair->local->addr);
+   return pair;
+ }
+ 
+@@ -867,7 +886,7 @@
+         pair->component_id);
+     gboolean used = component && component->path_check_used;
+     pair = priv_prefer_reconnect_path (agent, stream, pair);
+-    pair = priv_interleave_host_checks (agent, stream, component, pair,
++    pair = priv_interleave_direct_checks (agent, stream, component, pair,
+         component && !used && component->path_check_used);
+     stun_sent = priv_conn_check_initiate (agent, pair);
+     priv_print_conn_check_lists (agent, G_STRFUNC,
+--- a/agent/component.h
++++ b/agent/component.h
+@@ -185,8 +185,8 @@
+   NiceDirectPath path_hint;
+   NicePathPreference path_preference;
+   gboolean path_check_used;
+-  gint first_host_family; /* IPv4 or IPv6 of the first ordinary host check. */
+-  gboolean host_checks_interleaved;
++  gint first_direct_family; /* IPv4 or IPv6 of the first ordinary direct check. */
++  gboolean direct_families_checked;
+   gint64 relay_nomination_after;
+   gint64 ready_wait_started;
+   gint64 ready_status_last_log;
+--- a/agent/component.c
++++ b/agent/component.c
+@@ -531,8 +531,8 @@
+   cmp->direct_recheck_next = 0;
+   cmp->direct_recheck_remaining = 0;
+   cmp->direct_recheck_count = 0;
+-  cmp->first_host_family = 0;
+-  cmp->host_checks_interleaved = FALSE;
++  cmp->first_direct_family = 0;
++  cmp->direct_families_checked = FALSE;
+   cmp->relay_nomination_after = 0;
+   cmp->direct_check_valid = FALSE;
+   cmp->path_preference = NICE_PATH_NONE;

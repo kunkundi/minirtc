@@ -41,6 +41,11 @@ package("libnice")
     add_configs("turn_channel_bind", {description = "Bound TURN channel renewal and authentication retries", default = true, type = "boolean", readonly = true})
     add_configs("relay_protocol", {description = "Report the selected local TURN transport", default = true, type = "boolean", readonly = true})
     add_configs("turn_udp_system_route_revision", {description = "Component-scoped TURN UDP gathering and relay transport selection", default = "3", type = "string", readonly = true})
+    if is_plat("iphoneos", "android", "harmony") then
+        add_patches("0.1.24", path.join(os.scriptdir(), "patches", "mobile_dual_stack_0.1.24.patch"),
+            "3e56cc756ac28b31f0ce5f9c82272d518716315c4056eb3c064cba6a2028f2c6")
+        add_configs("mobile_dual_stack_revision", {description = "Mobile dual-stack ICE checks", default = "3e56cc756ac2", type = "string", readonly = true})
+    end
     if is_plat("windows", "linux", "macosx") then
         add_patches("0.1.24", path.join(os.scriptdir(), "patches", "desktop_wired_preference_0.1.24.patch"),
             "d1db779e29c029209720905a21f1c397b1cd14455fa1f846a9eea416773d1b18")

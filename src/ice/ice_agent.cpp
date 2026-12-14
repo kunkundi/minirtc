@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <optional>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,12 @@ namespace {
 
 constexpr int64_t kPunchTriggerDelayMs = 250;
 constexpr guint kBackupTurnDelayMs = 150;
+constexpr guint kHistoryCheckpointDelayMs = 2000;
+
+bool SameDirectPath(const NiceDirectPath& a, const NiceDirectPath& b) {
+  return a.remote_type == b.remote_type && nice_address_equal(&a.base, &b.base) &&
+         nice_address_equal(&a.remote, &b.remote);
+}
 
 bool EnabledByDefault(const char* name) {
   const char* value = std::getenv(name);
@@ -587,6 +594,7 @@ gboolean IceAgent::CloseNiceAgentStatic(gpointer data) {
     g_source_unref(self->backup_source_);
     self->backup_source_ = nullptr;
   }
+  self->CancelHistoryCheckpoint();
   // A long, healthy session is still recent at disconnect.
   self->RememberDirectPath();
   if (self->network_epoch_ && self->dtls_peer_verified_ && !self->dtls_failed_ &&
@@ -667,6 +675,11 @@ int IceAgent::DestroyIceAgent() {
     nice_thread_.join();
   }
 
+  // Serialize the final update with the mobile checkpoint outside the ICE loop.
+  if (history_write_.valid()) {
+    history_write_.wait();
+    history_write_ = {};
+  }
   if (network_epoch_ && (last_direct_path_ || history_hint_used_)) {
     path_history_.Finish(peers_, network_epoch_, last_direct_path_,
                          history_hint_used_, g_get_real_time() / 1000);
@@ -1174,9 +1187,56 @@ void IceAgent::RememberDirectPath() {
     direct_ready_ms_ = g_get_monotonic_time() / 1000 - gather_start_ms_.load();
     LOG_DEBUG("ICE authenticated direct path ready_ms={}", direct_ready_ms_);
   }
+  if (last_direct_path_ && !SameDirectPath(last_direct_path_->path, path))
+    CancelHistoryCheckpoint();
   last_direct_path_ = IcePathCache::Entry{
       path, index, direct_ready_ms_, g_get_real_time() / 1000};
   IcePathCache::Shared().Store(peers_, network_epoch_, *last_direct_path_);
+  if (kMobileIce && !destroyed_ && !send_disabled_ && !history_source_ &&
+      !history_write_.valid() && EnabledByDefault("MINIRTC_ICE_PATH_HISTORY"))
+    ScheduleHistoryCheckpoint();
+}
+
+void IceAgent::CancelHistoryCheckpoint() {
+  if (!history_source_) return;
+  g_source_destroy(history_source_);
+  g_source_unref(history_source_);
+  history_source_ = nullptr;
+}
+
+void IceAgent::ScheduleHistoryCheckpoint() {
+  // Mobile apps may be suspended without a normal disconnect. Save once
+  // while the verified UDP pair is still ready, before the app goes away.
+  history_source_ = g_timeout_source_new(kHistoryCheckpointDelayMs);
+  g_source_set_callback(
+      history_source_,
+      [](gpointer data) -> gboolean {
+        auto* self = static_cast<IceAgent*>(data);
+        g_source_unref(self->history_source_);
+        self->history_source_ = nullptr;
+        NiceDirectPath path{};
+        if (self->destroyed_ || self->send_disabled_ || self->dtls_failed_ ||
+            !self->dtls_peer_verified_ || !self->last_direct_path_ ||
+            !nice_agent_get_direct_path(self->agent_, self->stream_id_, 1, &path) ||
+            !SameDirectPath(self->last_direct_path_->path, path))
+          return G_SOURCE_REMOVE;
+        // Never wait on storage from the ICE context. The worker owns its
+        // snapshot and verifies the network epoch again before writing.
+        try {
+          self->history_write_ = std::async(
+              std::launch::async,
+              [history = self->path_history_, peers = self->peers_,
+               epoch = self->network_epoch_, entry = *self->last_direct_path_] {
+                history.Finish(peers, epoch, entry, /*tried_hint=*/false,
+                               g_get_real_time() / 1000, /*checkpoint=*/true);
+              });
+        } catch (const std::system_error&) {
+          LOG_DEBUG("ICE history checkpoint unavailable, saving at disconnect");
+        }
+        return G_SOURCE_REMOVE;
+      },
+      this, nullptr);
+  g_source_attach(history_source_, gcontext_);
 }
 
 bool IceAgent::CanGatherBeforeAnswer() const {
@@ -1850,6 +1910,7 @@ void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
   if (stream_id != stream_id_ || component_id != NICE_COMPONENT_TYPE_RTP) {
     return;
   }
+  if (state != NICE_COMPONENT_STATE_READY) CancelHistoryCheckpoint();
   if (state == NICE_COMPONENT_STATE_READY) {
     int64_t no_ready = 0;
     punch_relay_ready_ms_.compare_exchange_strong(
@@ -1926,10 +1987,13 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
             if (!relay) {
               self->CancelLateCheck();
               self->RememberDirectPath();
-            } else if (!self->relay_selected_ms_) {
+            } else {
+              self->CancelHistoryCheckpoint();
               // Anchor all timers to first relay selection, never to a recheck.
-              self->relay_selected_ms_ = g_get_monotonic_time() / 1000;
-              self->ScheduleLateCheck();
+              if (!self->relay_selected_ms_) {
+                self->relay_selected_ms_ = g_get_monotonic_time() / 1000;
+                self->ScheduleLateCheck();
+              }
             }
           }
           self->MaybeStartDtls();

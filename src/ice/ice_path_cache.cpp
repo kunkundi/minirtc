@@ -69,6 +69,7 @@ std::string RankKey(const IcePathCache::Peers& peers,
       !std::binary_search(addresses.begin(), addresses.end(), source))
     return {};
   std::vector<std::string> network;
+  std::string source_prefix;
   for (const auto& ip : addresses) {
     NiceAddress address{};
     if (!nice_address_set_from_string(&address, ip.c_str())) return {};
@@ -77,10 +78,15 @@ std::string RankKey(const IcePathCache::Peers& peers,
     } else if (!nice_address_is_linklocal(&address)) {
       const auto* bytes = address.s.ip6.sin6_addr.s6_addr;
       network.emplace_back(reinterpret_cast<const char*>(bytes), 8);
+      if (source == ip) source_prefix = network.back();
     }
   }
   std::sort(network.begin(), network.end());
   network.erase(std::unique(network.begin(), network.end()), network.end());
+  // Preserve the IPv4 digest format. A mobile IPv6 route can change its
+  // temporary address, but only within the same outgoing /64 and interface.
+  if (!source_prefix.empty())
+    return Digest("rank-v6/" + NetworkKey(peers, network) + source_prefix);
   return Digest("rank-v1/" + NetworkKey(peers, network) + source);
 }
 
@@ -147,13 +153,18 @@ void Write(const std::string& file, std::vector<Record>& rows) {
 }  // namespace
 
 void IcePathHistory::ObserveRoute(const std::string& host, uint16_t port) {
-  if (!route_source_.empty() || !port) return;
+  if (!port || (!route_v4_.empty() && (!kMobileIce || !route_v6_.empty())))
+    return;
   GInetAddress* ip = g_inet_address_new_from_string(host.c_str());
   if (!ip) return;
-  if (g_inet_address_get_family(ip) == G_SOCKET_FAMILY_IPV4 &&
+  const auto family = g_inet_address_get_family(ip);
+  const bool ipv6 = family == G_SOCKET_FAMILY_IPV6;
+  auto& source = ipv6 ? route_v6_ : route_v4_;
+  const bool allowed = !ipv6 || (kMobileIce && !g_inet_address_get_is_link_local(ip));
+  if (allowed && source.empty() &&
       !g_inet_address_get_is_any(ip) && !g_inet_address_get_is_multicast(ip)) {
-    GSocket* socket = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM,
-                                   G_SOCKET_PROTOCOL_UDP, nullptr);
+    GSocket* socket = g_socket_new(family, G_SOCKET_TYPE_DATAGRAM,
+                                  G_SOCKET_PROTOCOL_UDP, nullptr);
     if (socket) {
       GSocketAddress* endpoint = g_inet_socket_address_new(ip, port);
       // UDP connect selects the source locally. No DNS or STUN transaction.
@@ -163,7 +174,7 @@ void IcePathHistory::ObserveRoute(const std::string& host, uint16_t port) {
           auto* address =
               g_inet_socket_address_get_address(G_INET_SOCKET_ADDRESS(local));
           gchar* text = g_inet_address_to_string(address);
-          if (text) route_source_ = text;
+          if (text) source = text;
           g_free(text);
           g_object_unref(local);
         }
@@ -182,7 +193,8 @@ std::optional<NiceDirectPath> IcePathHistory::Lookup(
   const auto addresses = IcePathCache::Shared().Network(epoch);
   if (addresses.empty()) return std::nullopt;
   const auto key = NetworkKey(peers, addresses);
-  const auto rank_key = RankKey(peers, addresses, route_source_);
+  const auto rank_v4 = RankKey(peers, addresses, route_v4_);
+  const auto rank_v6 = RankKey(peers, addresses, route_v6_);
   std::vector<Record> rows;
   {
     std::lock_guard<std::mutex> lock(history_mutex);
@@ -193,8 +205,9 @@ std::optional<NiceDirectPath> IcePathHistory::Lookup(
   double high_score = 0;
   for (const auto& r : rows) {
     const bool exact = r.network == key;
-    if (r.reliability < 500 ||
-        (!exact && (exact_match || rank_key.empty() || rank_key != r.rank_key)))
+    if (r.reliability < 500 || (!exact && exact_match)) continue;
+    const bool rotated_v6 = !exact && !rank_v6.empty() && rank_v6 == r.rank_key;
+    if (!exact && !rotated_v6 && (rank_v4.empty() || rank_v4 != r.rank_key))
       continue;
     // Give recent, responsive paths a preference without excluding any
     // other candidate from the current ICE checklist.
@@ -202,9 +215,10 @@ std::optional<NiceDirectPath> IcePathHistory::Lookup(
     const double score = r.reliability / ((1 + days / 7) * (100 + r.delay));
     if (exact == exact_match && score <= high_score) continue;
     for (const auto& address : addresses) {
-      if ((!exact && address != route_source_) ||
-          Digest(r.network + address) != r.interface_id)
-        continue;
+      // For a rotated IPv6 address the old interface digest cannot match.
+      // Only consider today's route-selected source, never the old endpoint.
+      if (!exact && address != (rotated_v6 ? route_v6_ : route_v4_)) continue;
+      if (!rotated_v6 && Digest(r.network + address) != r.interface_id) continue;
       NiceDirectPath path{};
       if (!nice_address_set_from_string(&path.base, address.c_str()) ||
           nice_interfaces_get_if_index_by_addr(&path.base) != r.index)
@@ -225,7 +239,8 @@ std::optional<NiceDirectPath> IcePathHistory::Lookup(
 
 void IcePathHistory::Finish(const IcePathCache::Peers& peers, uint64_t epoch,
                             const std::optional<IcePathCache::Entry>& direct,
-                            bool tried_hint, int64_t now_ms) {
+                            bool tried_hint, int64_t now_ms,
+                            bool checkpoint) const {
   const auto file = HistoryFile(peers.cache_directory);
   if (file.empty() || (!direct && (!tried_hint || hinted_interface_.empty())))
     return;
@@ -238,8 +253,8 @@ void IcePathHistory::Finish(const IcePathCache::Peers& peers, uint64_t epoch,
     char ip[NICE_ADDRESS_STRING_LEN] = {};
     nice_address_to_string(&direct->path.base, ip);
     successful = Digest(key + ip);
-    if (route_source_ == ip)
-      rank_key = RankKey(peers, addresses, route_source_);
+    if (route_v4_ == ip || route_v6_ == ip)
+      rank_key = RankKey(peers, addresses, ip);
   }
   std::lock_guard<std::mutex> lock(history_mutex);
   auto rows = Read(file, now_ms);
@@ -264,13 +279,17 @@ void IcePathHistory::Finish(const IcePathCache::Peers& peers, uint64_t epoch,
       matched->type = direct->path.remote_type;
       matched->delay = delay;
     }
+    if (matched->last_success > direct->last_used_ms) return;
     const unsigned port = nice_address_get_port(&direct->path.base);
     matched->index = direct->interface_index;
     matched->rank_key = rank_key;
     matched->port = port >= 1024 ? port : 0;
     matched->last_success = direct->last_used_ms;
-    matched->delay = (3 * matched->delay + delay) / 4;
-    matched->reliability = (3 * matched->reliability + 1000) / 4;
+    // Only the final update counts towards the session's performance.
+    if (!checkpoint) {
+      matched->delay = (3 * matched->delay + delay) / 4;
+      matched->reliability = (3 * matched->reliability + 1000) / 4;
+    }
   }
   Write(file, rows);
 }

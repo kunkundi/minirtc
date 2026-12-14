@@ -16,6 +16,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <queue>
@@ -178,6 +179,10 @@ class IceAgent {
   IcePathHistory path_history_;
   std::optional<IcePathCache::Entry> last_direct_path_;
   bool history_hint_used_ = false;
+  GSource* history_source_ = nullptr;
+  std::future<void> history_write_;
+  void CancelHistoryCheckpoint();
+  void ScheduleHistoryCheckpoint();
   uint64_t network_epoch_ = 0;
   std::atomic<int64_t> gather_start_ms_{0};
   int64_t gather_wall_ms_ = 0;

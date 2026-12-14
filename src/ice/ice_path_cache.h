@@ -21,6 +21,12 @@
 
 namespace minirtc {
 
+#if defined(MINIRTC_IOS) || defined(__ANDROID__) || defined(__OHOS__)
+inline constexpr bool kMobileIce = true;
+#else
+inline constexpr bool kMobileIce = false;
+#endif
+
 // One authenticated UDP path per local/remote identity. No sockets, ICE
 // credentials or SDP survive the session. A hint can never select a pair.
 class IcePathCache {
@@ -134,10 +140,12 @@ class IcePathHistory {
                                        uint64_t epoch, int64_t now_ms);
   void Finish(const IcePathCache::Peers& peers, uint64_t epoch,
               const std::optional<IcePathCache::Entry>& direct,
-              bool tried_hint, int64_t now_ms);
+              bool tried_hint, int64_t now_ms,
+              bool checkpoint = false) const;
 
  private:
-  std::string route_source_;
+  std::string route_v4_;
+  std::string route_v6_;
   std::string hinted_network_;
   std::string hinted_interface_;
   NiceCandidateType hinted_type_ = NICE_CANDIDATE_TYPE_HOST;
