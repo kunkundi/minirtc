@@ -60,6 +60,13 @@ extern "C" {
 MINIRTC_API int MiniRtcConfigureLogging(
     MiniRtcLogLevel level, MiniRtcOnLog callback, void* user_data);
 
+/// Optional process-wide UTC bounds (Unix seconds) for signaling TLS and ICE
+/// expiration. Return false when no authenticated time is available. The
+/// callback must be thread safe, nonblocking and valid for the process lifetime.
+/// Pass NULL to restore the system clock (the default).
+typedef bool (*MiniRtcVerificationClock)(int64_t* earliest, int64_t* latest);
+MINIRTC_API void MiniRtcSetVerificationClock(MiniRtcVerificationClock clock);
+
 /// Supply Android's JavaVM* as an opaque pointer from JNI_OnLoad before creating
 /// peers. The VM must outlive all peers/codecs. A null pointer clears the VM and
 /// leaves software codecs available. Returns 0 on Android, -1 on other platforms.

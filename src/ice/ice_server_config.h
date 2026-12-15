@@ -20,6 +20,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "../common/verification_clock.h"
 #include "ice_utils.h"
 #include "minirtc_types.h"
 
@@ -42,6 +43,11 @@ struct IceServerEndpoint {
 };
 
 inline int64_t IceUnixTime() {
+  if (auto clock = verification_clock.load()) {
+    // Expire conservatively, including the five-second margin in Fresh().
+    VerificationTime time;
+    return time.Read(clock) ? time.latest : INT64_MAX - 5;
+  }
   return std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();

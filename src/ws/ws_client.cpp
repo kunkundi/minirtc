@@ -1,5 +1,6 @@
 #include "ws_client.h"
 
+#include "../common/verification_clock.h"
 #include "socks5_handshake.h"
 
 #include <algorithm>
@@ -886,6 +887,23 @@ void WsClient::PingLoop(websocketpp::connection_hdl hdl, asio::ip::tcp::endpoint
   if (connection_lost && !shutdown_) AsyncReConnect();
 }
 
+namespace {
+bool CheckCertificateTime(X509_STORE_CTX* store, MiniRtcVerificationClock clock) {
+  VerificationTime time;
+  X509* cert = X509_STORE_CTX_get_current_cert(store);
+  if (!cert || !time.Read(clock)) return false;
+  time_t from = static_cast<time_t>(time.earliest);
+  time_t to = static_cast<time_t>(time.latest);
+  if (X509_cmp_time(X509_get0_notBefore(cert), &from) != -1)
+    X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_NOT_YET_VALID);
+  else if (X509_cmp_time(X509_get0_notAfter(cert), &to) != 1)
+    X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_HAS_EXPIRED);
+  else
+    return true;
+  return false;
+}
+}  // namespace
+
 ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
   namespace asio = websocketpp::lib::asio;
   auto ctx = std::make_shared<asio::ssl::context>(asio::ssl::context::sslv23);
@@ -898,11 +916,24 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
 
     LoadTlsSystemRootCertificates(ctx->native_handle());
 
+    const auto clock = proxy_uri_.empty() ? verification_clock.load() : nullptr;
+    VerificationTime time;
+    const bool available = time.Read(clock);
+    if (available) {
+      X509_VERIFY_PARAM_set_time(SSL_CTX_get0_param(ctx->native_handle()),
+                                 static_cast<time_t>(time.earliest));
+    }
     std::weak_ptr<WsClient> weak_self = shared_from_this();
     ctx->set_verify_callback(
-        [weak_self](bool preverified, asio::ssl::verify_context& ctx) {
+        [weak_self, clock, available](bool preverified, asio::ssl::verify_context& ctx) {
           if (auto self = weak_self.lock()) {
-            return self->OnTlsVerify(preverified, ctx);
+            // Reject a clock change during the handshake. Each certificate
+            // must cover the full current uncertainty interval.
+            if (self->proxy_uri_.empty() && clock != verification_clock.load()) return false;
+            if (clock && !available) return false;
+            if (clock && preverified)
+              preverified = CheckCertificateTime(ctx.native_handle(), clock);
+            return self->OnTlsVerify(preverified, ctx, clock != nullptr);
           }
           return false;
         });
@@ -913,8 +944,9 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
 }
 
 bool WsClient::OnTlsVerify(bool preverified,
-                           websocketpp::lib::asio::ssl::verify_context& ctx) {
-  if (!preverified &&
+                           websocketpp::lib::asio::ssl::verify_context& ctx,
+                           bool network_time) {
+  if (!network_time && !preverified &&
       VerifyTlsWithSystemTrust(ctx.native_handle(), uri_)) {
     tls_failure_count_ = 0;
     return true;
@@ -924,7 +956,7 @@ bool WsClient::OnTlsVerify(bool preverified,
 #if defined(__ANDROID__)
   constexpr bool verify_hostname = true;
 #else
-  const bool verify_hostname = !proxy_uri_.empty();
+  const bool verify_hostname = network_time || !proxy_uri_.empty();
 #endif
   if (verify_hostname && preverified &&
       !websocketpp::lib::asio::ssl::host_name_verification(

@@ -1,5 +1,6 @@
 #define MINIRTC_TURN_INLINE
 #include "minirtc_inner.h"
+#include "../common/verification_clock.h"
 #include "video_frame_rate.h"
 
 #include <asio/error.hpp>
@@ -550,6 +551,10 @@ int MiniRtcSendSignalMessage(MiniRtcPeerPtr* peer_ptr, const char* message,
     return -1;
   }
   return peer_ptr->peer_connection->SendSignalMessage(message, size);
+}
+
+void MiniRtcSetVerificationClock(MiniRtcVerificationClock clock) {
+  minirtc::verification_clock.store(clock);
 }
 
 int MiniRtcSetIcePathCacheDirectory(MiniRtcPeerPtr* peer, const char* directory) {

@@ -99,7 +99,8 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   ssl_context_ptr OnTlsInit(websocketpp::connection_hdl hdl);
 
   bool OnTlsVerify(bool preverified,
-                   websocketpp::lib::asio::ssl::verify_context& ctx);
+                   websocketpp::lib::asio::ssl::verify_context& ctx,
+                   bool network_time = false);
 
   void OnOpen(client* c, websocketpp::connection_hdl hdl);
 
