@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <deque>
 #include <memory>
+#include <optional>
 
 #include "acknowledged_bitrate_estimator_interface.h"
 #include "alr_detector.h"
@@ -50,6 +51,8 @@ class CongestionControl {
   void OnVideoSendPaused(bool paused, Timestamp at_time);
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
   PacerConfig GetPacingRates(Timestamp at_time) const;
+  // Read on the controller queue before posting an encoder allocation.
+  std::optional<DataRate> VideoResumeLimit(Timestamp at_time) const;
 
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,
                                     bool route_changed = false,
@@ -120,6 +123,7 @@ class CongestionControl {
   TimeDelta direct_min_rtt_ = TimeDelta::PlusInfinity();
   Timestamp clean_direct_since_ = Timestamp::MinusInfinity();
   Timestamp last_video_send_ = Timestamp::MinusInfinity();
+  Timestamp resume_until_ = Timestamp::MinusInfinity();
   Timestamp first_video_send_ = Timestamp::MinusInfinity();
   std::optional<DataRate> startup_pacing_limit_;
 

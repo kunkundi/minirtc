@@ -38,6 +38,7 @@ class NackRequester {
     uint16_t send_at_seq_num;
     Timestamp created_at_time;
     Timestamp first_request_time;
+    Timestamp first_sent_at_time = Timestamp::MinusInfinity();
     Timestamp sent_at_time;
     Timestamp last_send_attempt_time;
     int retries;
@@ -49,13 +50,28 @@ class NackRequester {
   ~NackRequester();
 
  public:
-  std::vector<uint16_t> OnReceivedPacket(uint16_t seq_num, bool is_recovered,
+  enum class PacketSource { kOriginal, kRtx, kFec };
+  struct RepairTiming {
+    TimeDelta peak_rtt = TimeDelta::Zero();
+    TimeDelta deviation = TimeDelta::Zero();
+    TimeDelta exchange = TimeDelta::Zero();
+    int64_t p90_ms = 0;
+    size_t samples = 0;
+  };
+
+  std::vector<uint16_t> OnReceivedPacket(uint16_t seq_num, PacketSource source,
                                          bool* missing_changed = nullptr);
 
   std::vector<uint16_t> ProcessNacks();
   Timestamp NextNackTime() const;
   void OnNackBatchSent(const std::vector<uint16_t>& nack_batch,
                        bool send_successful);
+  void OnTailNackSent(uint16_t sequence);
+  RepairTiming GetRepairTiming(Timestamp now) const;
+  bool HasRecentRtt(Timestamp now) const;
+  std::optional<Timestamp> ExpectedRepairTime(
+      uint16_t through_sequence, Timestamp soft_deadline) const;
+  void ResetPathTiming();
   bool ConsumeKeyFrameRequest();
   bool HasPendingNacks() const { return !nack_list_.empty(); }
   bool IsNewestPacket(uint16_t sequence) const {
@@ -72,23 +88,37 @@ class NackRequester {
  private:
   void AddPacketsToNack(uint16_t seq_num_start, uint16_t seq_num_end);
   std::vector<uint16_t> GetNackBatch(NackFilterOptions options);
+  void RecordRepair(Timestamp first_sent, Timestamp now);
+  TimeDelta RecentRtt(Timestamp now) const;
   void UpdateReorderingStatistics(uint16_t seq_num);
   int WaitNumberOfPackets(float probability) const;
   TimeDelta SendNackDelay(Timestamp now) const;
-  Timestamp RetryAt(const NackInfo& info, Timestamp now) const;
+  Timestamp RetryAt(const NackInfo& info, Timestamp now,
+                    TimeDelta retry_rtt) const;
 
  private:
   std::shared_ptr<Clock> clock_;
   std::map<uint16_t, NackInfo, DescendingSeqNumComp<uint16_t>> nack_list_;
   std::set<uint16_t, DescendingSeqNumComp<uint16_t>> recovered_list_;
   Histogram reordering_histogram_;
-  struct ReorderSample {
+  struct DelaySample {
     Timestamp received = Timestamp::MinusInfinity();
     int64_t delay_ms = 0;
   };
+  struct TailRequest {
+    uint16_t sequence;
+    Timestamp sent;
+  };
   static constexpr size_t kReorderSamples = 8;
-  std::array<ReorderSample, kReorderSamples> recent_reordering_{};
+  static constexpr size_t kRepairSamples = 16;
+  std::array<DelaySample, kReorderSamples> recent_reordering_{};
   size_t next_reorder_sample_ = 0;
+  std::optional<TailRequest> tail_request_;
+  std::array<DelaySample, 8> recent_rtt_{};
+  std::array<DelaySample, kRepairSamples> recent_repairs_{};
+  size_t next_rtt_sample_ = 0;
+  size_t next_repair_sample_ = 0;
+  TimeDelta rtt_deviation_ = TimeDelta::Zero();
   bool initialized_;
   TimeDelta rtt_;
   bool has_rtt_sample_;

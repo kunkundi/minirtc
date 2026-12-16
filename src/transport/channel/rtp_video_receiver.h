@@ -65,6 +65,7 @@ class RtpVideoReceiver : public ThreadBase {
                       rtp::PAYLOAD_TYPE media_payload_type) {
     if (remote_ssrc_.load() != remote_ssrc) {
       rtp_timestamp_mapper_.Reset();
+      ResetPathTiming();
     }
     remote_ssrc_.store(remote_ssrc);
     rtx_ssrc_.store(rtx_ssrc != remote_ssrc ? rtx_ssrc : 0);
@@ -93,7 +94,10 @@ class RtpVideoReceiver : public ThreadBase {
     rtp_timestamp_mapper_.UpdateClockOffset(
         offset_us, rtt_us, system_clock_->CurrentTimeUs());
   }
-  void ResetClockOffset() { rtp_timestamp_mapper_.ResetClockOffset(); }
+  void ResetClockOffset() {
+    rtp_timestamp_mapper_.ResetClockOffset();
+    ResetPathTiming();
+  }
 
   // A viewer can need a fresh picture even while the RTP reference chain
   // is intact. Preserve useful deltas and leave retries to the active viewer.
@@ -139,6 +143,7 @@ class RtpVideoReceiver : public ThreadBase {
     int64_t hard_deadline_ms;
   };
   FrameRecoveryTiming GetFrameRecoveryTiming();
+  void ResetPathTiming();
   void MaybeLogRecoveryStats(bool force = false);
   void MaybeRetryKeyFrameRequest();
   bool IsReceivingKeyFrame();
@@ -203,7 +208,21 @@ class RtpVideoReceiver : public ThreadBase {
     int64_t last_progress_time = 0;
     uint64_t request_generation = 0;
     std::optional<int64_t> admission_blocked_since_ms;
+
+    bool NeedsTail() const {
+      return !is_complete && !tail_received && last_sequence_number.has_value();
+    }
   };
+  struct RecoverySchedule {
+    int64_t warning_ms;
+    int64_t fir_delay_ms;
+    std::optional<uint16_t> tail_nack;
+  };
+  RecoverySchedule GetRecoveryScheduleLocked(
+      const PendingFrame& frame, const FrameRecoveryTiming& timing,
+      webrtc::Timestamp now, int64_t recovery_age_ms, bool has_blocking_nacks,
+      bool waiting_for_sync) const;
+
   struct RtpTimestampLess {
     bool operator()(uint32_t lhs, uint32_t rhs) const {
       return lhs != rhs && webrtc::AheadOf(rhs, lhs);

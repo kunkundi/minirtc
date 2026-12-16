@@ -12,9 +12,13 @@ namespace minirtc {
 namespace {
 constexpr int64_t kLossUpdateInterval = 1000;
 constexpr TimeDelta kDirectFeedbackTimeout = TimeDelta::Seconds(1);
+constexpr TimeDelta kDirectRecoveryWindow = TimeDelta::Seconds(1);
 constexpr TimeDelta kDirectRttHeadroom = TimeDelta::Millis(15);
 constexpr TimeDelta kLowQueueDelay = TimeDelta::Millis(5);
 constexpr TimeDelta kDirectMaxRtt = TimeDelta::Millis(250);
+constexpr TimeDelta kVideoIdleThreshold = TimeDelta::Millis(1500);
+constexpr TimeDelta kResumeFeedbackWindow = TimeDelta::Millis(250);
+constexpr DataRate kRefreshAllowance = DataRate::KilobitsPerSec(1500);
 
 // Pacing-rate relative to our target send rate.
 // Multiplicative factor that is applied to the target bitrate to calculate
@@ -210,6 +214,19 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
   bandwidth_estimation_->UpdateEstimate(msg.at_time);
   std::optional<int64_t> start_time_ms =
       alr_detector_->GetApplicationLimitedRegionStartTime();
+  // A static desktop normally updates once a second. Arm a temporary
+  // pacing limit only after a missed update. Let fresh video feedback
+  // release it sooner than the maximum wait for the first report.
+  if (wait_for_video_ && !relay_path_ && last_video_send_.IsFinite() &&
+      msg.at_time - last_video_send_ >= kVideoIdleThreshold)
+    resume_until_ = msg.at_time + kResumeFeedbackWindow;
+
+  // During inactivity an allocation change can remove the video
+  // ceiling. Do not put a periodic ALR cluster at the old peak in
+  // front of the first new picture.
+  if (start_time_ms && resume_until_.IsFinite() && starting_rate_ &&
+      bandwidth_estimation_->target_rate() >= *starting_rate_)
+    start_time_ms = std::max(*start_time_ms, resume_until_.ms());
   probe_controller_->SetAlrStartTime(
       start_time_ms
           ? std::optional<Timestamp>(Timestamp::Millis(*start_time_ms))
@@ -220,7 +237,7 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
   MaybeTriggerOnNetworkChanged(&update, msg.at_time);
   const bool direct_recovery =
       clean_direct_since_.IsFinite() &&
-      msg.at_time - clean_direct_since_ >= TimeDelta::Seconds(1) &&
+      msg.at_time - clean_direct_since_ >= kDirectRecoveryWindow &&
       msg.at_time >= last_feedback_time_ &&
       msg.at_time - last_feedback_time_ < kDirectFeedbackTimeout &&
       msg.at_time - last_video_send_ < kDirectFeedbackTimeout &&
@@ -347,6 +364,7 @@ void CongestionControl::ResetDirectFeedback() {
   burst_hold_active_ = false;
   last_feedback_time_ = Timestamp::MinusInfinity();
   last_wire_rtt_ = direct_min_rtt_ = TimeDelta::PlusInfinity();
+  resume_until_ = Timestamp::MinusInfinity();
   clean_direct_since_ = last_video_send_ = Timestamp::MinusInfinity();
   first_video_send_ = Timestamp::MinusInfinity();
   // A pause during the first picture invalidates its temporary ACK cap.
@@ -539,15 +557,19 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
 
   NetworkControlUpdate update;
 
-  // A host candidate can cross a slower link. A stable RTT just above
-  // the LAN threshold should not prevent recovery for the whole call.
-  // Require a fresh baseline and little queue growth on these paths.
-  // LAN pacing still has its own, stricter entry criteria.
+  const auto target = bandwidth_estimation_->target_rate();
+  const bool below_start = starting_rate_ && target < *starting_rate_;
+  // A single packet's serialization delay can put every report beyond
+  // the RTT cutoff. Allow recovery up to the starting rate on longer
+  // paths with a fresh baseline and very little queue growth.
+  const bool long_path = min_wire_rtt > kDirectMaxRtt;
+  const auto headroom =
+      host_direct_path_ || long_path ? kLowQueueDelay : kDirectRttHeadroom;
   const bool low_delay = direct_video &&
       ((host_direct_path_ && min_wire_rtt <= LanLowLatencyPolicy::kExitMaxRtt) ||
-       (direct_min_rtt_.IsFinite() && min_wire_rtt <= kDirectMaxRtt &&
-        min_wire_rtt <= direct_min_rtt_ +
-                            (host_direct_path_ ? kLowQueueDelay : kDirectRttHeadroom)));
+       (direct_min_rtt_.IsFinite() && min_wire_rtt < kDirectFeedbackTimeout &&
+        (!long_path || (wait_for_video_ && below_start)) &&
+        min_wire_rtt <= direct_min_rtt_ + headroom));
   if (direct_video) direct_min_rtt_ = std::min(direct_min_rtt_, min_wire_rtt);
   const bool queue_growing = direct_video && min_wire_rtt.IsFinite() &&
       min_wire_rtt > direct_min_rtt_ + kDirectRttHeadroom;
@@ -568,20 +590,38 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     alr_queue_until_ = report.feedback_time + TimeDelta::Millis(500);
     burst_hold_until_ = std::max(burst_hold_until_, alr_queue_until_);
   }
-  std::optional<DataRate> keyframe_capacity;
+  std::optional<DataRate> delivery_capacity;
   if (direct_video && wait_for_video_ && min_wire_rtt.IsFinite() &&
-      direct_min_rtt_ <= kDirectMaxRtt &&
+      direct_min_rtt_ < kDirectFeedbackTimeout &&
       report.feedback_time - last_video_send_ < TimeDelta::Millis(100)) {
-    const auto target = bandwidth_estimation_->target_rate();
     // On an abrupt rate cut, packets can accumulate for several reports
     // before a later receipt exposes the first sequence gap. Allow for the
     // propagation delay, one feedback interval and small frame bursts.
     const bool excess_in_flight = outstanding_data_ >= std::max(
         DataSize::Bytes(12000), target * (direct_min_rtt_ + TimeDelta::Millis(60)));
-    keyframe_capacity = delivery_limiter_.OnFeedback(
+    if (report.feedback_time < resume_until_) {
+      if (min_wire_rtt <= TimeDelta::Millis(40) &&
+          min_wire_rtt <= direct_min_rtt_ + kLowQueueDelay &&
+          sorted_feedback.size() == report.packet_feedbacks.size() &&
+          DeliveryRateLimiter::StartupTrainDelivered(sorted_feedback))
+        resume_until_ = report.feedback_time;
+      else
+        delivery_limiter_.OnRefresh(report.feedback_time);
+    }
+    delivery_capacity = delivery_limiter_.OnFeedback(
         report.feedback_time, sorted_feedback, report.packet_feedbacks.size(),
         min_wire_rtt - direct_min_rtt_, target, min_data_rate_,
         probe_bitrate ? std::nullopt : acknowledged_bitrate, excess_in_flight);
+  }
+  // Temporary pushback can expire before a long path returns feedback
+  // at the reduced rate. Back off AIMD only when a queue, severe settled
+  // loss and both delivery estimates independently confirm the cut.
+  if (!delivery_capacity && wait_for_video_ && queue_growing && !probe_bitrate &&
+      recent.packets >= 40 && recent.lost * 5 >= recent.packets &&
+      acknowledged_bitrate) {
+    const auto delivered = std::max(
+        *acknowledged_bitrate, delivery_limiter_.PushbackLimit(report.feedback_time));
+    if (delivered < target * 0.5) delivery_capacity = delivered;
   }
   const bool clean_feedback = low_delay && no_pushback &&
       feedbacks.size() == report.packet_feedbacks.size() &&
@@ -601,25 +641,42 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
                      min_wire_rtt <= direct_min_rtt_ + TimeDelta::Millis(60))) &&
       recent.packets >= 20 && recent.lost * 100 <= recent.packets * 8 &&
       outstanding_data_ <= std::max(DataSize::Bytes(4800),
-          bandwidth_estimation_->target_rate() * (direct_min_rtt_ + TimeDelta::Millis(60)));
+          target * (direct_min_rtt_ + TimeDelta::Millis(60)));
   const bool clean_alr = clean_feedback &&
       bandwidth_estimation_->loss_based_state() != LossBasedState::kDecreasing;
-  // A reordered burst also distorts the delay trend outside ALR. Confirm
-  // only while recent packets can still cross with little extra delay.
-  const bool reordered = direct_video && no_pushback &&
+  // Both media and feedback can arrive out of order. Require an actual
+  // correction and a recent drain, even when the current RTT is high.
+  // On long paths above the startup budget, insist on low delay to
+  // avoid delaying backoff for another RTT when the link is saturated.
+  const bool require_low_delay = !below_start && direct_min_rtt_ > kDirectMaxRtt;
+  const bool reordered = direct_video && wait_for_video_ && no_pushback &&
       min_wire_rtt.IsFinite() &&
-      min_wire_rtt <= direct_min_rtt_ + TimeDelta::Millis(90) &&
-      recent.packets >= 12 && recent.lost * 100 <= recent.packets * 8 &&
-      delivery_limiter_.ReorderingWithoutBacklog(report.feedback_time);
+      min_wire_rtt <= direct_min_rtt_ + TimeDelta::Millis(160) &&
+      recent.packets >= 12 && recent.lost * 100 <= recent.packets * 15 &&
+      delivery_limiter_.ReorderingWithoutBacklog(report.feedback_time,
+                                                 require_low_delay);
+  if (direct_video && wait_for_video_ && probe_bitrate && *probe_bitrate < target) {
+    // A late tail can revise a successful ALR probe down to a fraction
+    // of the current rate. On an already constrained path, let ordinary
+    // media confirm such a drop instead of adopting a single noisy probe.
+    const bool delayed_tail = alr_start_time && no_pushback && below_start &&
+        *probe_bitrate * 2 < target &&
+        received_fraction >= 0.95 && recent.packets >= 20 && !recent.lost &&
+        delay_based_bwe_->last_state() != BandwidthUsage::kBwOverusing;
+    if (reordered || delayed_tail) {
+      probe_controller_->OnProbeResultRejected(probe_id);
+      probe_bitrate.reset();
+    }
+  }
   const bool sparse_screen = alr_start_time && (clean_alr || mild_jitter) &&
-      acknowledged_bitrate &&
-      *acknowledged_bitrate < bandwidth_estimation_->target_rate() * 0.5;
+      acknowledged_bitrate && *acknowledged_bitrate < target * (below_start ? 0.7 : 0.5);
   // A lossless step can influence nearly a full trendline window at 30 fps.
   // Recheck the conditions on every report, even within that window.
   auto backoff_confirmation = TimeDelta::Zero();
   if (sparse_screen || reordered) {
-    backoff_confirmation = sparse_screen && level_rtt ? TimeDelta::Millis(650)
-                                                      : TimeDelta::Millis(350);
+    const bool sparse_jitter =
+        (sparse_screen && level_rtt) || (reordered && alr_start_time);
+    backoff_confirmation = TimeDelta::Millis(sparse_jitter ? 650 : 350);
   }
   // Only accelerate an existing delay backoff. Keep the full ACK window for
   // loss control, probing and normal growth.
@@ -628,6 +685,14 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
       delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing) {
     if (auto recent = acknowledged_bitrate_estimator_->PeekRate())
       delay_rate = std::min(*delay_rate, *recent);
+  }
+  // A new burst can already be filling a narrower link while the ACK
+  // estimator still measures a mostly idle screen. Use the current train
+  // for delay control only, without changing loss control or probe history.
+  if (direct_video && wait_for_video_ && alr_start_time && delay_rate) {
+    const auto train = delivery_limiter_.RecentDelivery(report.feedback_time);
+    if (train && *train < target && *delay_rate < *train * 0.7)
+      delay_rate = *train;
   }
   auto result = delay_based_bwe_->IncomingPacketFeedbackVector(
       report, delay_rate, probe_bitrate, alr_start_time.has_value(),
@@ -638,22 +703,28 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     delivery_limiter_.OnRefresh(report.feedback_time);
   }
 
-  // A stale peak can keep an oversized keyframe in flight for seconds.
-  // Reuse AIMD's overuse response once independent delivery windows agree.
-  if (keyframe_capacity && !result.probe &&
-      (!result.updated || result.target_bitrate > *keyframe_capacity * 1.5)) {
+  if (delivery_capacity && !result.probe &&
+      (!result.updated || result.target_bitrate > *delivery_capacity * 1.5)) {
     result.target_bitrate =
-        delay_based_bwe_->TriggerOveruse(report.feedback_time, *keyframe_capacity);
+        delay_based_bwe_->TriggerOveruse(report.feedback_time, *delivery_capacity);
     result.updated = true;
-    LOG_DEBUG("Keyframe delivery backoff: capacity_bps={} target_bps={}",
-              keyframe_capacity->bps(), result.target_bitrate.bps());
+    LOG_DEBUG("Media delivery backoff: capacity_bps={} target_bps={}",
+              delivery_capacity->bps(), result.target_bitrate.bps());
   }
-  if (!direct_video || !clean_feedback ||
+  // Preserve the recovery timer across isolated wireless losses only
+  // after startup. Keep the first refresh on the strict pacing policy.
+  // Recovery probes still require a settled, loss-free sample.
+  const bool steady_lan = host_direct_path_ && direct_video && wait_for_video_ &&
+      report.feedback_time - first_video_send_ >= kDirectRecoveryWindow &&
+      no_pushback && min_wire_rtt <= TimeDelta::Millis(35) &&
+      min_wire_rtt <= direct_min_rtt_ + TimeDelta::Millis(20) &&
+      recent.packets >= 20 && recent.lost * 20 <= recent.packets;
+  if ((!clean_feedback && !steady_lan) ||
       result.delay_detector_state != BandwidthUsage::kBwNormal) {
     clean_direct_since_ = Timestamp::MinusInfinity();
   } else if (!clean_direct_since_.IsFinite()) {
     clean_direct_since_ = report.feedback_time;
-  } else if (report.feedback_time < burst_hold_until_ &&
+  } else if (clean_feedback && report.feedback_time < burst_hold_until_ &&
              report.feedback_time - clean_direct_since_ >= TimeDelta::Millis(200) &&
              loss_tracker_.recent().packets >= 20 && !queue_growing) {
     // A large refresh can take several seconds at the minimum rate. Restore
@@ -708,8 +779,8 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
                                  }),
                   packets.end());
   }
-  const bool clean_path = clean_direct_since_.IsFinite() &&
-      report.feedback_time - clean_direct_since_ >= TimeDelta::Seconds(1) &&
+  const bool clean_path = clean_feedback && clean_direct_since_.IsFinite() &&
+      report.feedback_time - clean_direct_since_ >= kDirectRecoveryWindow &&
       !queue_growing && report.feedback_time >= burst_hold_until_ &&
       loss_tracker_.recent().packets >= 20;
   std::optional<DataRate> validated_probe;
@@ -786,13 +857,9 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
     else
       encoding_rate_ratio_ = std::min(1.0, encoding_rate_ratio_ * 1.05);
   }
-  const auto pushback_target_rate = std::min(
+  auto pushback_target_rate = std::min(
       {loss_based_target_rate, delivery_limiter_.PushbackLimit(at_time),
        std::max(min_data_rate_, loss_based_target_rate * encoding_rate_ratio_)});
-
-  DataRate stable_target_rate =
-      bandwidth_estimation_->GetEstimatedLinkCapacity();
-  stable_target_rate = std::min(stable_target_rate, pushback_target_rate);
 
   const bool in_alr =
       alr_detector_->GetApplicationLimitedRegionStartTime().has_value();
@@ -818,7 +885,7 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   burst_hold_active_ = hold;
   // Pace a refresh against the observed delivery rate while the GCC
   // estimate is stale. A sparse ACK rate is not a capacity measurement:
-  // keep at least the startup allowance and leave the BWE untouched.
+  // allow for a refresh burst and leave the BWE untouched.
   const DataRate old_limit = alr_pacing_limit_;
   alr_pacing_limit_ = DataRate::PlusInfinity();
   if (hold && in_alr && at_time < alr_queue_until_ && starting_rate_) {
@@ -828,15 +895,47 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
       alr_pacing_limit_ = std::max(*starting_rate_, *ack * 1.25);
   }
 
+  if (auto resume = VideoResumeLimit(at_time))
+    alr_pacing_limit_ = std::min(alr_pacing_limit_, *resume);
   // Sending the first part of a refresh can end ALR. Keep the limit long
   // enough to see feedback from that picture, then retire the sample.
   if (!relay_path_ && wait_for_video_ && in_alr && last_video_send_.IsFinite() &&
-      !recent.lost && recent.packets >= 20 && last_wire_rtt_.IsFinite() &&
-      last_wire_rtt_ <= direct_min_rtt_ + kDirectRttHeadroom &&
+      direct_min_rtt_.IsFinite() && last_wire_rtt_.IsFinite() &&
       at_time >= last_feedback_time_ &&
-      at_time - last_feedback_time_ < kDirectFeedbackTimeout)
-    delivery_limiter_.OnRefresh(at_time);
+      at_time - last_feedback_time_ < kDirectFeedbackTimeout) {
+    const auto queue_delay = last_wire_rtt_ - direct_min_rtt_;
+    if (recent.packets >= 20 && (recent.lost || queue_delay <= kDirectRttHeadroom))
+      delivery_limiter_.OnRefresh(at_time);
 
+    // When an idle screen starts moving, a queue can grow for a full
+    // RTT before we see loss. Outside low-latency LAN mode, pace a
+    // high estimate against the startup budget as soon as this happens.
+    // Allow at least twice the sparse ACK rate while it catches up.
+    const bool lossy = recent.packets >= 20 && recent.lost * 50 >= recent.packets;
+    const bool untested = starting_rate_ &&
+        loss_based_target_rate > *starting_rate_ * 2 &&
+        !lan_low_latency_policy_.active() && queue_delay > kLowQueueDelay;
+    if (starting_rate_ &&
+        (lossy || untested || queue_delay > TimeDelta::Millis(35))) {
+      const auto ack = acknowledged_bitrate_estimator_->bitrate();
+      if (ack && *ack * 4 < loss_based_target_rate &&
+          (untested || *ack * 5 < *starting_rate_ || recent.lost ||
+           delivery_limiter_.ReorderingWithoutBacklog(at_time))) {
+        const auto allowance = untested && !lossy
+                                   ? *starting_rate_
+                                   : std::min(*starting_rate_, kRefreshAllowance);
+        alr_pacing_limit_ =
+            std::min(alr_pacing_limit_, std::max(allowance, *ack * 2));
+        // Limit the encoder as well if the delay detector reports overuse.
+        if (delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing)
+          pushback_target_rate =
+              std::min(pushback_target_rate, std::max(*starting_rate_, *ack * 2));
+      }
+    }
+  }
+
+  const auto stable_target_rate = std::min(
+      bandwidth_estimation_->GetEstimatedLinkCapacity(), pushback_target_rate);
   const bool fresh_lan_feedback =
       last_feedback_time_.IsFinite() && at_time >= last_feedback_time_ &&
       at_time - last_feedback_time_ <= LanLowLatencyPolicy::kMaxFeedbackAge;
@@ -939,6 +1038,12 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   } else if (lan_direct_changed || hold_changed || old_limit != alr_pacing_limit_) {
     update->pacer_config = GetPacingRates(at_time);
   }
+}
+
+std::optional<DataRate> CongestionControl::VideoResumeLimit(
+    Timestamp at_time) const {
+  if (!starting_rate_ || at_time >= resume_until_) return std::nullopt;
+  return std::min(*starting_rate_, kRefreshAllowance);
 }
 
 PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {

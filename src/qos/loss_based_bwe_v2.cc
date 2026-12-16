@@ -237,6 +237,13 @@ void LossBasedBweV2::UpdateBandwidthEstimate(
       // ACKs for a queued IDR and its repairs can arrive in a compressed
       // batch. Do not let that floor bypass the ramp-up limit during loss.
       lower_bound = std::min(lower_bound, previous * config_.max_increase_factor);
+      // A lost refresh can dominate the byte-weighted window long after
+      // the queue drains. When the screen now uses little of the budget,
+      // limit each further loss cut to 10% per observation. Keep the full
+      // response to a new queue or a lower delay estimate.
+      if (in_alr && uncongested && latest.sending_rate < previous * 0.65)
+        lower_bound = std::max(lower_bound,
+                               std::min(previous * 0.9, delay_based_estimate_));
     } else if (latest.num_lost_packets == 0 &&
                (in_alr || average_reported_loss_ratio_ >
                               config_.instant_upper_bound_loss_offset)) {
@@ -346,15 +353,20 @@ void LossBasedBweV2::OnCleanAlrFeedback(
     std::optional<DataRate> validated_probe) {
   // A sparse screen may never fill a padding window. Repeatedly entering
   // HOLD then doubles the wait up to 60 seconds even after loss stops.
-  // Require a whole window of clean observations, including any pending
-  // losses, before switching to periodic, single-step measurements.
+  // Keep the full history for fitting loss, but require only a recent
+  // second of clean observations to permit a single measured recovery
+  // step. Repeated short bursts can otherwise block every opportunity.
   if (!IsReady() || !IsInLossLimitedState() ||
       (!validated_probe && last_hold_info_.duration <= kInitHoldDuration * 2) ||
       num_observations_ < config_.observation_window_size ||
-      !partial_observation_.lost_packets.empty() ||
-      std::any_of(observations_.begin(), observations_.end(),
-                  [](const Observation& o) { return o.num_lost_packets > 0; }))
+      !partial_observation_.lost_packets.empty())
     return;
+  const int windows = std::min(config_.observation_window_size, 4);
+  for (int age = 0; age < windows; ++age) {
+    const auto& observation = observations_[
+        (num_observations_ - age - 1) % config_.observation_window_size];
+    if (observation.num_lost_packets) return;
+  }
   auto& rate = loss_based_result_.bandwidth_estimate;
   if (validated_probe && *validated_probe > rate) {
     // A probe can raise the loss estimate by only one normal ramp-up step.

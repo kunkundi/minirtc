@@ -988,9 +988,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     const auto [source_width, source_height] = FitVideoResolution(
         raw_frame.Width(), raw_frame.Height(), video_resolution_width_,
         video_resolution_height_, context->encoder_limits);
-    if (context->source_width <= 0 || context->source_height <= 0 ||
-        context->source_width != source_width ||
-        context->source_height != source_height) {
+    const bool source_changed = context->source_width <= 0 ||
+        context->source_height <= 0 || context->source_width != source_width ||
+        context->source_height != source_height;
+    if (source_changed) {
       if (context->startup_keyframe_pending) {
         context->FinishStartupKeyframe();
       }
@@ -1091,6 +1092,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     context->encode_frame_queued = true;
     encode_queue->PostTask([weak_self, weak_context, encode_queue, channel_name,
                             force_i_frame, target_resolution, settings_generation,
+                            source_changed,
                             last_keyframe = context->last_keyframe_enqueue_us,
                             source_width = source_width, source_height = source_height,
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
@@ -1111,8 +1113,21 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         // The previous encode may have completed an IDR while this input
         // was waiting. Its enqueue also satisfies a FIR already consumed by
         // this input. New requests in force_i_frame_streams_ stay pending.
-        if (context->last_keyframe_enqueue_us != last_keyframe)
+        if (context->last_keyframe_enqueue_us != last_keyframe) {
+          // Admission ran before the previous encode published its IDR.
+          // The pacer posts packets asynchronously, so its queue snapshot
+          // may still be empty. Check the actual refresh cost before
+          // encoding a stale input into the new reference chain.
+          const auto bps = context->last_keyframe_allocation_bps;
+          const auto bytes = context->video_rate_control.last_keyframe_bytes();
+          if (!source_changed && !force_i_frame && self->paced_sender_ &&
+              self->media_transport_ready_.load() && bps > 0 &&
+              self->media_config_.video_content_type ==
+                  MiniRtcVideoContentTypeScreenContent &&
+              int64_t(bytes) * 8000 >= bps * kDesktopFrameAdmissionQueueMs)
+            return;
           force_i_frame = false;
+        }
       }
       // The transport may have become unavailable after frame admission.
       // Restore the request consumed above so the next frame can resync.
@@ -4670,9 +4685,15 @@ void IceTransportController::UpdateFecProtection() {
         // allocation. Compare the rate against the picture still draining.
         const int64_t allocation = keyframe ? c->last_keyframe_allocation_bps
                                             : c->last_frame_allocation_bps;
+        // Replacing a partly sent full-resolution refresh often repeats
+        // the same bytes. Let the last part drain if there is no delta
+        // behind it and a replacement cannot use a smaller size budget.
+        const bool finishing_refresh = keyframe && !c->last_delta_bytes &&
+            !UsesKeyframeSizeBudget(media_config_) &&
+            remaining < TimeDelta::Millis(video_recovery::kDeltaAssemblyLimitMs);
         const bool rate_cut =
             allocation >= (misses_deadline ? 2 : 3) * config.media_bitrate_bps &&
-            (!keyframe || heavy_loss || misses_deadline);
+            (!keyframe || misses_deadline || (heavy_loss && !finishing_refresh));
         const bool oversized_delta = !keyframe &&
             int64_t(c->last_delta_bytes) * 8000 >
             target_bitrate_ * video_recovery::kDeltaAssemblyLimitMs;
@@ -4875,6 +4896,9 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
 
   std::vector<PendingBitrateTask> pending_tasks;
   const int64_t now_ms = clock_->CurrentTimeMs();
+  const auto resume_limit =
+      controller_ ? controller_->VideoResumeLimit(webrtc_clock_->CurrentTime())
+                  : std::nullopt;
   const auto backlog = paced_sender_ ? paced_sender_->GetVideoBacklog()
                                      : PacedSender::VideoBacklog{};
   {
@@ -4918,9 +4942,19 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
       const int ceiling = resolution_adapter_->MaxMediaBitrate(
           context->target_width.value_or(context->source_width),
           context->target_height.value_or(context->source_height));
+      int encoder_budget = std::min(media_bps, ceiling);
+      // Prepare a smaller first refresh while the encoder is idle.
+      // A capture can otherwise queue its IDR before a new allocation
+      // can replace the previous peak on the encode thread.
+      if (resume_limit && host_direct_path_state_.load() == 1 &&
+          media_config_.video_content_type ==
+              MiniRtcVideoContentTypeScreenContent &&
+          media_config_.video_degradation_preference ==
+              MiniRtcVideoDegradationPreferenceMaintainResolution &&
+          backlog.remaining.IsZero())
+        encoder_budget = std::min(encoder_budget, resume_limit->bps<int>());
       const int per_video_bitrate = context->video_rate_control.SetRates(
-          std::min(media_bps, ceiling),
-          media_config_.min_bitrate, cwnd_reduce_ratio_, now_ms);
+          encoder_budget, media_config_.min_bitrate, cwnd_reduce_ratio_, now_ms);
       context->desired_target_bitrate = per_video_bitrate;
       // Admission pauses at zero; avoid passing unsupported zero to codecs.
       if (per_video_bitrate <= 0 || !context->codec) continue;
