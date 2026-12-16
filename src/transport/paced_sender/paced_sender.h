@@ -201,6 +201,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
   void EnqueuePacket(std::unique_ptr<webrtc::RtpPacketToSend> packet);
   // Remove any pending packets matching this SSRC from the packet queue.
   void RemovePacketsForSsrc(uint32_t ssrc);
+  void AbandonVideoFrame(uint32_t ssrc, webrtc::Timestamp capture_time);
 
   void CreateProbeClusters(
       std::vector<webrtc::ProbeClusterConfig> probe_cluster_configs) override;
@@ -235,6 +236,13 @@ class PacedSender : public webrtc::RtpPacketPacer,
 
   // Time since the oldest packet currently in the queue was added.
   webrtc::TimeDelta OldestPacketWaitTime() const override;
+  struct VideoBacklog {
+    webrtc::TimeDelta oldest;
+    webrtc::TimeDelta remaining;
+    // One stream with a queued IDR. A match is required for FIR suppression.
+    uint32_t keyframe_ssrc = 0;
+  };
+  VideoBacklog GetVideoBacklog() const;
 
   // Sum of payload + padding bytes of all packets currently in the pacer queue.
   webrtc::DataSize QueueSizeData() const override;
@@ -262,6 +270,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
     webrtc::Timestamp oldest_packet_enqueue_time;
     webrtc::DataSize queue_size;
     webrtc::TimeDelta expected_queue_time;
+    uint32_t keyframe_ssrc = 0;
     std::optional<webrtc::Timestamp> first_sent_packet_time;
   };
   void OnStatsUpdated(const Stats& stats);

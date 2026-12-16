@@ -46,7 +46,8 @@ uint16_t SequenceNumberAt(uint16_t start_sequence_number, uint32_t offset) {
 // A large desktop keyframe can take several seconds to serialize on TURN.
 // The RTT-based no-progress deadline still abandons stalled frames promptly.
 constexpr int64_t FrameAssemblyLimitMs(bool keyframe) {
-  return keyframe ? 5000 : 1500;
+  return keyframe ? video_recovery::kKeyframeAssemblyLimitMs
+                  : video_recovery::kDeltaAssemblyLimitMs;
 }
 
 bool IsHevcIrap(uint8_t type) { return type >= 16 && type <= 21; }

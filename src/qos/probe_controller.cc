@@ -463,6 +463,7 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
 }
 
 void ProbeController::Reset(Timestamp at_time) {
+  probe_hold_until_ = Timestamp::MinusInfinity();
   rate_before_allocation_limit_ = DataRate::Zero();
   probe_after_allocation_increase_ = false;
   min_valid_probe_id_ = next_probe_cluster_id_;
@@ -515,7 +516,7 @@ bool ProbeController::TimeForAlrProbe(Timestamp at_time) const {
 std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
                                                         bool direct_recovery) {
   if (!network_available_ || (require_video_ && !video_started_) ||
-      video_paused_)
+      video_paused_ || at_time < probe_hold_until_)
     return {};
   if (state_ == State::kInit && !start_bitrate_.IsZero())
     return InitiateExponentialProbing(at_time);
@@ -620,7 +621,7 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
     Timestamp now, const std::vector<DataRate>& bitrates_to_probe,
     bool probe_further) {
   if (!network_available_ || (require_video_ && !video_started_) ||
-      video_paused_)
+      video_paused_ || now < probe_hold_until_)
     return {};
   if (HasSignificantSettledLoss(now)) return {};
   const bool recovering = IsRecoveringProbeRisk();
@@ -721,6 +722,11 @@ void ProbeController::SetRelayPath(bool relay_path) {
     config_.min_probe_duration = TimeDelta::Millis(relay_config_.probe_duration_ms);
     config_.min_probe_delta = TimeDelta::Millis(relay_config_.probe_delta_ms);
   }
+}
+
+void ProbeController::HoldProbesUntil(Timestamp until) {
+  // Preserve kInit so Process can launch the initial probe after the IDR.
+  probe_hold_until_ = std::max(probe_hold_until_, until);
 }
 
 void ProbeController::OnVideoPacketSent() { video_started_ = true; }

@@ -14,6 +14,8 @@ namespace minirtc {
 namespace video_recovery {
 
 constexpr int64_t kDecodeOutputTimeoutMs = 2000;
+constexpr int64_t kDeltaAssemblyLimitMs = 1500;
+constexpr int64_t kKeyframeAssemblyLimitMs = 5000;
 
 // `successful_nack_count` is the number of successful NACK transmissions for
 // one missing packet.  Once an RTT sample exists, keep the early recovery

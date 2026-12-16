@@ -82,6 +82,7 @@ class ProbeController {
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
   void SetRelayPath(bool relay_path);
   void OnVideoPacketSent();
+  void HoldProbesUntil(Timestamp until);
   void OnVideoSendPaused(bool paused);
   void OnProbeSent(int id, Timestamp at_time);
   void OnProbeResult(int id, double received_fraction = 1.0);
@@ -173,6 +174,7 @@ class ProbeController {
   const RelayQosConfig relay_config_;
   bool video_started_ = false;
   bool video_paused_ = false;
+  Timestamp probe_hold_until_ = Timestamp::MinusInfinity();
   int min_valid_probe_id_ = 1;
   int current_probe_start_id_ = 1;
   int last_probe_result_id_ = -1;

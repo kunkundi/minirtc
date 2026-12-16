@@ -43,6 +43,9 @@ class CongestionControl {
                     bool is_video = false,
                     DataSize data_in_flight = DataSize::Zero());
 
+  void HoldProbesUntil(Timestamp until) {
+    probe_controller_->HoldProbesUntil(until);
+  }
   void OnProbeCompleted(int cluster_id, int sent_packets, Timestamp at_time);
   void OnProbeAborted(int cluster_id, Timestamp at_time, const char* reason);
   void OnVideoSendPaused(bool paused, Timestamp at_time);

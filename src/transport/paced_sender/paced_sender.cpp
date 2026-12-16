@@ -650,6 +650,22 @@ void PacedSender::EnqueueReadyPacket(
   pacing_controller_.EnqueuePacket(std::move(packet));
 }
 
+void PacedSender::AbandonVideoFrame(uint32_t ssrc,
+                                   webrtc::Timestamp capture_time) {
+  RunOrPost([this, ssrc, capture_time] {
+    const auto stream = video_streams_.find(ssrc);
+    if (stream == video_streams_.end() ||
+        stream->second.keyframe_capture_time > capture_time)
+      return;
+    // The controller has already blocked dependent deltas. Retire the FEC
+    // block and reject late history callbacks until the replacement arrives.
+    OnKeyframeEnqueued(ssrc, capture_time + webrtc::TimeDelta::Micros(1));
+    RemovePacketsForSsrcOnQueue(ssrc);
+    if (auto rtx = GetRtxSsrcForMedia(ssrc)) RemovePacketsForSsrcOnQueue(*rtx);
+    MaybeProcessPackets(webrtc::Timestamp::MinusInfinity());
+  });
+}
+
 void PacedSender::RemovePacketsForSsrc(uint32_t ssrc) {
   RunOrPost([this, ssrc] {
     RemovePacketsForSsrcOnQueue(ssrc);
@@ -714,18 +730,16 @@ std::optional<webrtc::Timestamp> PacedSender::FirstSentPacketTime() const {
 }
 
 webrtc::TimeDelta PacedSender::OldestPacketWaitTime() const {
-  webrtc::Timestamp oldest_packet = GetStats().oldest_packet_enqueue_time;
-  if (oldest_packet.IsInfinite()) {
-    return webrtc::TimeDelta::Zero();
-  }
+  return GetVideoBacklog().oldest;
+}
 
-  // (webrtc:9716): The clock is not always monotonic.
-  webrtc::Timestamp current = clock_->CurrentTime();
-  if (current < oldest_packet) {
-    return webrtc::TimeDelta::Zero();
-  }
-
-  return current - oldest_packet;
+PacedSender::VideoBacklog PacedSender::GetVideoBacklog() const {
+  const auto stats = GetStats();
+  const auto oldest = stats.oldest_packet_enqueue_time;
+  const auto wait = oldest.IsFinite()
+      ? std::max(webrtc::TimeDelta::Zero(), clock_->CurrentTime() - oldest)
+      : webrtc::TimeDelta::Zero();
+  return {wait, stats.expected_queue_time, stats.keyframe_ssrc};
 }
 
 void PacedSender::OnStatsUpdated(const Stats& stats) {
@@ -849,6 +863,17 @@ void PacedSender::UpdateStats() {
   new_stats.oldest_packet_enqueue_time =
       pacing_controller_.OldestPacketEnqueueTime();
   new_stats.queue_size = pacing_controller_.QueueSizeData();
+  // The first delta can already be queued behind a large keyframe. Sample
+  // the media queues here rather than inferring their contents from the
+  // last encoder callback on another thread.
+  if (!new_stats.queue_size.IsZero()) {
+    for (const auto& stream : video_streams_) {
+      if (pacing_controller_.HasKeyframePackets(stream.first)) {
+        new_stats.keyframe_ssrc = stream.first;
+        break;
+      }
+    }
+  }
   OnStatsUpdated(new_stats);
 }
 
