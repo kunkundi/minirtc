@@ -20,6 +20,7 @@
 #include "lan_low_latency_policy.h"
 #include "log.h"
 #include "rtp_extension_negotiation.h"
+#include "opus_red.h"
 #include "rtp_fec.h"
 #include "rtp_header_extension.h"
 #include "rtx_ssrc_mapping.h"
@@ -115,6 +116,16 @@ std::string GetMediaSection(const std::string& sdp,
   const size_t end = sdp.find("\nm=", start + 1);
   return sdp.substr(start, end == std::string::npos ? std::string::npos
                                                     : end - start);
+}
+
+std::string OpusAttributes(bool red) {
+  std::string attributes = "a=rtpmap:111 opus/48000/2\r\n"
+                           "a=fmtp:111 useinbandfec=1\r\na=ptime:10\r\n";
+  if (red) {
+    attributes += std::string(opus_red::kRtpMap) + "\r\n" +
+                  opus_red::kFormat + "\r\n" + opus_red::kProfile + "\r\n";
+  }
+  return attributes;
 }
 
 std::string GetSessionSection(const std::string& sdp) {
@@ -1290,7 +1301,7 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
                 rtp::H265) != support_video_payload_types_.end();
   video_capabilities += " " + std::to_string(rtp::RTX) + " 122";
   if (offer_hevc) video_capabilities += " " + std::to_string(rtp::H265_RTX);
-  const std::string audio_capabilities = "UDP/TLS/RTP/SAVPF 111";
+  const std::string audio_capabilities = "UDP/TLS/RTP/SAVPF 111 112";
   const std::string data_capabilities = "UDP/TLS/RTP/SAVPF 120 121";
 
   video_abs_send_time_ext_id_ = rtp::kPreferredAbsoluteSendTimeExtensionId;
@@ -1312,7 +1323,7 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
                                         audio_abs_recv_time_ext_id_});
   video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
                       "a=rtpmap:122 x-minirtc-rs/90000\r\n";
-  audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
+  audio_ssrc_lines += OpusAttributes(true);
   std::string data_ssrc_lines;
   AppendLocalSenderSsrcAttributes(true, video_ssrc_lines, audio_ssrc_lines,
                                   data_ssrc_lines);
@@ -1344,7 +1355,8 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
       SupportsRsFec(GetMediaSection(remote_sdp_, "video"));
   if (fec_enabled) negotiated_video_capability += " 122";
   const std::string negotiated_audio_pt =
-      protocol + std::to_string(negotiated_audio_pt_);
+      protocol + std::to_string(negotiated_audio_pt_) +
+      (audio_red_negotiated_ ? " 112" : "");
   const std::string negotiated_data_pt =
       protocol + std::to_string(negotiated_data_pt_);
 
@@ -1362,7 +1374,7 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
   if (fec_enabled)
     video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
                         "a=rtpmap:122 x-minirtc-rs/90000\r\n";
-  audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
+  audio_ssrc_lines += OpusAttributes(audio_red_negotiated_);
   std::string data_ssrc_lines;
   AppendLocalSenderSsrcAttributes(remote_video_capabilities.rtx,
                                   video_ssrc_lines, audio_ssrc_lines,
@@ -1669,12 +1681,13 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
 
     if (ice_transport_controller_) {
       const auto video_section = GetMediaSection(remote_sdp, "video");
+      const auto audio_section = GetMediaSection(remote_sdp, "audio");
       ice_transport_controller_->SetFecEnabled(
           SupportsRsFec(video_section) &&
               ParseVideoTransportCapabilities(video_section,
                                               negotiated_video_pt_)
                   .rtx,
-          SupportsOpusFec(GetMediaSection(remote_sdp, "audio")));
+          SupportsOpusFec(audio_section), audio_red_negotiated_);
     }
     if (ice_transport_controller_ && offer_peer_) {
       const VideoTransportCapabilities remote_video_capabilities =
@@ -1739,63 +1752,52 @@ bool IceTransport::NegotiateVideoPayloadType(const std::string& remote_sdp) {
 }
 
 bool IceTransport::NegotiateAudioPayloadType(const std::string& remote_sdp) {
-  std::string remote_audio_capabilities;
-  std::string remote_prefered_audio_pt;
+  std::istringstream section(GetMediaSection(remote_sdp, "audio"));
+  std::string line;
+  std::getline(section, line);
+  std::istringstream media(line);
+  std::string tag, port, protocol, value;
+  media >> tag >> port >> protocol;
 
-  std::size_t start =
-      remote_sdp.find("m=audio") + std::string("m=audio").length();
-  if (start != std::string::npos) {
-    std::size_t end = remote_sdp.find("\n", start);
-    std::string::size_type pos1 = remote_sdp.find(' ', start);
-    std::string::size_type pos2 = remote_sdp.find(' ', pos1 + 1);
-    std::string::size_type pos3 = remote_sdp.find(' ', pos2 + 1);
-    if (end != std::string::npos && pos1 != std::string::npos &&
-        pos2 != std::string::npos && pos3 != std::string::npos) {
-      remote_audio_capabilities = remote_sdp.substr(pos3 + 1, end - pos3 - 1);
+  // RED may precede its primary format. It is never a standalone codec.
+  bool red = false;
+  negotiated_audio_pt_ = rtp::UNDEFINED;
+  audio_red_negotiated_ = false;
+  while (media >> value) {
+    const auto pt = ParseUint32(value);
+    if (!pt || *pt > 127) continue;
+    if (*pt == opus_red::kPayloadType) {
+      red = true;
+    } else if (negotiated_audio_pt_ == rtp::UNDEFINED &&
+               std::find(support_audio_payload_types_.begin(),
+                         support_audio_payload_types_.end(), *pt) !=
+                   support_audio_payload_types_.end()) {
+      negotiated_audio_pt_ = static_cast<rtp::PAYLOAD_TYPE>(*pt);
     }
   }
-  LOG_DEBUG("remote audio capabilities [{}]", remote_audio_capabilities.c_str());
-
-  std::size_t prefered_pt_start = 0;
-
-  while (prefered_pt_start <= remote_audio_capabilities.length()) {
-    std::size_t prefered_pt_end =
-        remote_audio_capabilities.find(' ', prefered_pt_start);
-    if (prefered_pt_end != std::string::npos) {
-      remote_prefered_audio_pt =
-          remote_audio_capabilities.substr(0, prefered_pt_end);
-    } else {
-      remote_prefered_audio_pt = remote_audio_capabilities;
-    }
-
-    remote_prefered_audio_pt_ =
-        (rtp::PAYLOAD_TYPE)(atoi(remote_prefered_audio_pt.c_str()));
-
-    bool is_support_this_audio_pt =
-        std::find(support_audio_payload_types_.begin(),
-                  support_audio_payload_types_.end(),
-                  remote_prefered_audio_pt_) !=
-        support_audio_payload_types_.end();
-
-    if (is_support_this_audio_pt) {
-      negotiated_audio_pt_ = (rtp::PAYLOAD_TYPE)remote_prefered_audio_pt_;
-      break;
-    } else {
-      if (prefered_pt_end != std::string::npos) {
-        prefered_pt_start = prefered_pt_end + 1;
-      } else {
-        break;
-      }
-    }
-  }
-
-  if (negotiated_audio_pt_ == rtp::PAYLOAD_TYPE::UNDEFINED) {
-    LOG_ERROR("Negotiate audio pt failed");
+  if (negotiated_audio_pt_ == rtp::UNDEFINED) {
+    LOG_ERROR("No common audio payload type");
     return false;
-  } else {
-    LOG_INFO("negotiated audio pt [{}]", (int)negotiated_audio_pt_);
-    return true;
   }
+
+  // A generic RED mapping does not guarantee consecutive 10 ms frames
+  // or support for the optional RR hint. Require our negotiated profile.
+  if (red && negotiated_audio_pt_ == rtp::OPUS) {
+    bool opus = false, mapping = false, format = false, ten_ms = false;
+    bool profile = false;
+    while (std::getline(section, line)) {
+      line = Trim(line);
+      opus |= line == "a=rtpmap:111 opus/48000/2";
+      mapping |= line == opus_red::kRtpMap;
+      format |= line == opus_red::kFormat;
+      profile |= line == opus_red::kProfile;
+      ten_ms |= line == "a=ptime:10";
+    }
+    audio_red_negotiated_ = opus && mapping && format && ten_ms && profile;
+  }
+  LOG_INFO("negotiated audio pt [{}] red={}", int(negotiated_audio_pt_),
+           audio_red_negotiated_.load());
+  return true;
 }
 
 bool IceTransport::NegotiateDataPayloadType(const std::string& remote_sdp) {
@@ -1996,6 +1998,7 @@ uint8_t IceTransport::CheckIsRtpPacket(const char* buffer, size_t size) {
                              payload_type != rtp::H265_RTX &&
                              payload_type != rtp::PAYLOAD_TYPE::AV1 &&
                              payload_type != rtp::PAYLOAD_TYPE::OPUS &&
+                             payload_type != opus_red::kPayloadType &&
                              payload_type != rtp::PAYLOAD_TYPE::RTX &&
                              payload_type != rtp::PAYLOAD_TYPE::RS_FEC &&
                              payload_type != rtp::PAYLOAD_TYPE::DATA &&
@@ -2011,6 +2014,7 @@ uint8_t IceTransport::CheckIsRtpPacket(const char* buffer, size_t size) {
       payload_type == rtp::H265 || payload_type == rtp::H265_RTX ||
       payload_type == rtp::PAYLOAD_TYPE::AV1 ||
       payload_type == rtp::PAYLOAD_TYPE::OPUS ||
+      (payload_type == opus_red::kPayloadType && audio_red_negotiated_) ||
       payload_type == rtp::PAYLOAD_TYPE::RTX ||
       payload_type == rtp::PAYLOAD_TYPE::RS_FEC ||
       payload_type == rtp::PAYLOAD_TYPE::DATA ||
@@ -2076,7 +2080,7 @@ uint8_t IceTransport::CheckIsAudioPacket(const char* buffer, size_t size) {
   }
 
   uint8_t pt = buffer[1] & 0x7F;
-  if (rtp::PAYLOAD_TYPE::OPUS == pt) {
+  if (pt == rtp::OPUS || (pt == opus_red::kPayloadType && audio_red_negotiated_)) {
     return pt;
   } else {
     return 0;
