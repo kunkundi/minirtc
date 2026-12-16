@@ -8,6 +8,15 @@ package("libyuv")
 
     add_deps("cmake~host", {host = true})
 
+    if is_plat("macosx") then
+        -- Include the deployment target in the package cache key.
+        local minver = get_config("target_minver")
+        if not minver or minver == "" then minver = os.getenv("MACOSX_DEPLOYMENT_TARGET") end
+        if not minver or minver == "" then minver = "13.0" end
+        add_configs("macos_deployment_target", {description = "Minimum macOS version",
+            default = minver, type = "string", readonly = true})
+    end
+
     on_install("windows", "linux", "macosx", "iphoneos", "android", "harmony", "cross", "bsd", "mingw", function (package)
         local configs = {"-DUNIT_TEST=OFF"}
         if package:is_plat("harmony") then
@@ -17,8 +26,7 @@ package("libyuv")
         table.insert(configs, "-DCMAKE_BUILD_TYPE=" .. (package:debug() and "Debug" or "Release"))
 
         if package:is_plat("macosx") then
-            -- Match CrossDesk's minimum supported macOS version for all objects.
-            table.insert(configs, "-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0")
+            table.insert(configs, "-DCMAKE_OSX_DEPLOYMENT_TARGET=" .. package:config("macos_deployment_target"))
         end
 
         if package:is_plat("iphoneos") then
