@@ -425,7 +425,7 @@ int IceTransport::InitIceTransmission(
             agent, stream_id, component_id, size, buffer, user_ptr);
       },
       [](gpointer user_ptr) {
-        static_cast<IceTransport*>(user_ptr)->OnDtlsHandshakeDone(user_ptr);
+        return static_cast<IceTransport*>(user_ptr)->OnDtlsHandshakeDone(user_ptr);
       },
       this);
 
@@ -454,10 +454,6 @@ void IceTransport::OnIceStateChange(NiceAgent* agent, guint stream_id,
     const IcePathAvailabilityChange availability_change =
         component_state_tracker_.Update(state);
 
-    if (state == NICE_COMPONENT_STATE_READY) {
-      ice_agent_->StartDtls(offer_peer_);
-    }
-
     if (availability_change ==
         IcePathAvailabilityChange::BecameAvailable) {
       ice_io_statistics_->Start();
@@ -475,6 +471,17 @@ void IceTransport::OnIceStateChange(NiceAgent* agent, guint stream_id,
                nice_component_state_to_string(state));
     }
 
+    if (state == NICE_COMPONENT_STATE_READY) {
+      if (ice_agent_->StartDtls(offer_peer_) != 0) return;
+      if (enable_srtp_) {
+        MaybeReportSecureReady();
+        return;
+      }
+    } else if (secure_ready_reported_ && component_state_tracker_.IsUsable()) {
+      // Background ICE checks must not move an established session back
+      // to Gathering/Connecting in the application.
+      return;
+    }
     on_ice_status_change_(nice_component_state_to_string(state),
                           remote_user_id_);
   }
@@ -672,23 +679,24 @@ void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
                                 user_data_);
 }
 
-void IceTransport::OnDtlsHandshakeDone(gpointer user_ptr) {
-  if (enable_srtp_) {
-    LOG_INFO("DTLS handshake done");
-    if (ice_transport_controller_) {
-      const int error =
-          ice_transport_controller_->OnDtlsHandshakeDone(user_ptr);
-      if (direct_policy_.enabled()) {
-        if (!ice_transport_controller_->IsSrtpActive()) {
-          if (direct_error_)
-            direct_error_(error ? static_cast<MiniRtcDirectError>(error)
-                                : MiniRtcDirectSrtpInstallFailed);
-          on_ice_status_change_("failed", remote_user_id_);
-        } else if (!secure_ready_reported_.exchange(true)) {
-          on_ice_status_change_("secure_ready", remote_user_id_);
-        }
-      }
-    }
+int IceTransport::OnDtlsHandshakeDone(gpointer user_ptr) {
+  if (!enable_srtp_) return 0;
+  if (!ice_transport_controller_) return MiniRtcDirectSrtpInstallFailed;
+  const int error = ice_transport_controller_->OnDtlsHandshakeDone(user_ptr);
+  if (error) return error;
+  if (!ice_transport_controller_->IsSrtpActive())
+    return MiniRtcDirectSrtpInstallFailed;
+  MaybeReportSecureReady();
+  return 0;
+}
+
+void IceTransport::MaybeReportSecureReady() {
+  // Managed ICE may finish DTLS while still CONNECTED, or become READY
+  // before the peer's final flight. Both orderings share this single gate.
+  if (!is_closed_ && component_state_tracker_.IsUsable() &&
+      ice_transport_controller_ && ice_transport_controller_->IsSrtpActive() &&
+      !secure_ready_reported_.exchange(true)) {
+    on_ice_status_change_("secure_ready", remote_user_id_);
   }
 }
 
@@ -729,6 +737,9 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
   const bool is_audio_or_data =
       CheckIsAudioPacket(buffer, size) || CheckIsDataPacket(buffer, size);
   if (enable_srtp_ && (audio_data_srtp_enabled_ || !is_audio_or_data)) {
+    // The peer can finish DTLS first. Its early packets have no local
+    // SRTP context yet and must never be interpreted as plaintext.
+    if (!ice_transport_controller_->IsSrtpActive()) return;
     const int result = ice_transport_controller_->DecryptIncomingPacket(
         reinterpret_cast<uint8_t*>(buffer), &len, &ssrc);
     if (result < 0) {
