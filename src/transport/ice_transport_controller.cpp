@@ -910,7 +910,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     context->capture_input_frame_total.fetch_add(1,
                                                  std::memory_order_relaxed);
     {
-      bool keyframe_pending = b_force_i_frame_.load();
+      bool keyframe_pending =
+          b_force_i_frame_.load() || context->awaiting_budget_keyframe;
       if (!keyframe_pending) {
         std::lock_guard<std::mutex> keyframe_lock(force_i_frame_streams_mutex_);
         keyframe_pending = force_i_frame_streams_.count(channel_name) != 0;
@@ -919,22 +920,25 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         context->video_rate_control.SetRates(media_config_.init_bitrate,
                                             media_config_.min_bitrate, 0);
       }
+      const bool allow_refresh_recovery =
+          media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
+          paced_sender_ && !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01;
       if (context->video_rate_control.DropFrame(
-              clock_->CurrentTimeUs(), admission_fps, keyframe_pending)) {
+              clock_->CurrentTimeUs(), admission_fps, keyframe_pending,
+              allow_refresh_recovery)) {
         return 0;
       }
     }
     if (media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
         paced_sender_) {
-      const auto expected_queue = paced_sender_->ExpectedQueueTime();
-      const auto oldest_wait = paced_sender_->OldestPacketWaitTime();
+      const auto backlog = paced_sender_->GetVideoBacklog();
       const bool expected_queue_full =
-          expected_queue >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
+          backlog.remaining >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
       const bool oldest_packet_expired =
-          oldest_wait >= TimeDelta::Millis(kDesktopPacerQueueLimitMs);
+          backlog.oldest >= TimeDelta::Millis(kDesktopPacerQueueLimitMs);
       context->video_send_diagnostics.OnAdmission(
           clock_->CurrentTimeMs(), expected_queue_full || oldest_packet_expired,
-          expected_queue.ms(), oldest_wait.ms());
+          backlog.remaining.ms(), backlog.oldest.ms());
       if (expected_queue_full || oldest_packet_expired) {
         // Remote desktop frames expire quickly. Stop admitting new frames
         // while the packet queue drains, and retain both sampled causes when
@@ -1082,6 +1086,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     context->encode_frame_queued = true;
     encode_queue->PostTask([weak_self, weak_context, encode_queue, channel_name,
                             force_i_frame, target_resolution, settings_generation,
+                            last_keyframe = context->last_keyframe_enqueue_us,
                             source_width = source_width, source_height = source_height,
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
                             sample_timings, timing_generation = context->encode_timing_generation,
@@ -1098,6 +1103,11 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         context->encode_frame_queued = false;
         if (self->video_send_paused_ ||
             context->video_settings_generation != settings_generation) return;
+        // The previous encode may have completed an IDR while this input
+        // was waiting. Its enqueue also satisfies a FIR already consumed by
+        // this input. New requests in force_i_frame_streams_ stay pending.
+        if (context->last_keyframe_enqueue_us != last_keyframe)
+          force_i_frame = false;
       }
       // The transport may have become unavailable after frame admission.
       // Restore the request consumed above so the next frame can resync.
@@ -1734,7 +1744,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     const auto [submit_avg, submit_p95] = context->encoder_submit_timing.Summary(since_ms);
     LOG_DEBUG(
         "Video frame health: channel={} encoded_fps={} low_windows={}/{} "
-        "capture_fps={} pacer_reject_percent={} "
+        "capture_fps={} admission_fps={} pacer_reject_percent={} "
         "encode_queue_drop_percent={} delay_avg_ms={} delay_p95_ms={} "
         "resolution={}x{} rate_dropped_total={} cwnd_dropped_total={} "
         "encoder_target_bps={} cwnd_drop_interval={} media_budget_bps={} "
@@ -1752,6 +1762,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         low_frame_rate_window_count,
         context->encoded_frame_rate_valid_window_count,
         context->measured_capture_input_frame_rate,
+        context->admission_frame_rate.value_or(media_config_.max_frame_rate),
         context->measured_pacer_rejection_percent,
         context->measured_encode_queue_drop_percent,
         context->average_encode_queue_delay_ms,
@@ -2331,23 +2342,31 @@ void IceTransportController::FullIntraRequestAllVideoStreams() {
 }
 
 void IceTransportController::FullIntraRequest(uint32_t media_ssrc) {
-  std::string channel_name;
-  if (media_ssrc != 0) {
-    std::shared_lock lock(stream_senders_mutex_);
-    for (const auto& [name, context] : stream_senders_) {
-      if (context && context->type == StreamType::kVideo &&
-          context->ssrc.value_or(0) == media_ssrc) {
-        channel_name = name;
-        break;
-      }
-    }
-  }
-
-  if (media_ssrc != 0 && channel_name.empty()) {
-    LOG_WARN("Ignoring FIR for unknown media SSRC {}", media_ssrc);
+  if (!media_ssrc) {
+    FullIntraRequestAllVideoStreams();
     return;
   }
-  FullIntraRequest(channel_name);
+
+  std::shared_lock lock(stream_senders_mutex_);
+  for (const auto& [name, context] : stream_senders_) {
+    if (!context || context->type != StreamType::kVideo ||
+        context->ssrc.value_or(0) != media_ssrc || name.empty()) continue;
+    // A retry can cross the first packets of a fresh IDR on the wire.
+    // Coalesce only during the minimum recovery window, while the pacer
+    // is still draining a keyframe. Never delay a local resync or the
+    // receiver's next retry if this picture actually fails.
+    if (context->last_keyframe_enqueue_us && paced_sender_) {
+      const int64_t age_us =
+          clock_->CurrentTimeUs() - *context->last_keyframe_enqueue_us;
+      if (age_us >= 0 &&
+          age_us < 1000 * video_recovery::SoftFrameRecoveryDeadlineMs(0) &&
+          paced_sender_->GetVideoBacklog().keyframe_ssrc == media_ssrc)
+        return;
+    }
+    FullIntraRequest(name);
+    return;
+  }
+  LOG_WARN("Ignoring FIR for unknown media SSRC {}", media_ssrc);
 }
 
 int IceTransportController::OnVideoEncoded(
@@ -2562,6 +2581,16 @@ int IceTransportController::OnVideoEncoded(
         context->awaiting_budget_keyframe = true;
         return result;
       }
+      context->last_keyframe_enqueue_us = clock_->CurrentTimeUs();
+      context->last_keyframe_allocation_bps =
+          context->fec_protection.media_bitrate_bps;
+      // An encoder can take several inputs to prepare a lower-rate stream.
+      // This new synchronization point satisfies FIRs received while it
+      // was being prepared. Do not immediately enqueue a second refresh.
+      {
+        std::lock_guard<std::mutex> keyframe_lock(force_i_frame_streams_mutex_);
+        force_i_frame_streams_.erase(channel_name);
+      }
       if (context->startup_keyframe_pending) {
         context->FinishStartupKeyframe();
       }
@@ -2605,6 +2634,9 @@ int IceTransportController::OnVideoEncoded(
     }
     context->video_rate_control.Fill(encoded_frame.Size(), keyframe,
                                      clock_->CurrentTimeMs());
+    context->last_frame_capture_us = encoded_frame.CapturedTimestamp();
+    context->last_frame_allocation_bps = context->fec_protection.media_bitrate_bps;
+    context->last_delta_bytes = keyframe ? 0 : encoded_frame.Size();
   }
 
   if (measure_encode_delay) {
@@ -3552,6 +3584,8 @@ int IceTransportController::UpdateVideoSettings(
       context->keyframe_size_budget_bytes = 0;
       context->keyframe_retry_after_ms = 0;
       context->recovery_keyframe_budget_bytes = 0;
+      context->last_keyframe_enqueue_us.reset();
+      context->last_keyframe_allocation_bps = 0;
       context->last_sent_keyframe.reset();
       context->regular_keyframe_size_budget_bytes = 0;
       context->resolution_upgrade_network_blocked = false;
@@ -4460,14 +4494,15 @@ void IceTransportController::UpdateFecProtection() {
         transport_feedback_adapter_.FecFeedback(now_ms, rtt_ms);
     fec_snapshot_ms_ = now_ms;
   }
-  const int64_t queue_ms = std::max(paced_sender_->ExpectedQueueTime().ms(),
-                                    paced_sender_->OldestPacketWaitTime().ms());
+  const auto [oldest, remaining, keyframe_ssrc] = paced_sender_->GetVideoBacklog();
+  const int64_t queue_ms = std::max(remaining, oldest).ms();
   const auto mode = video_fec_enabled_ ? fec_mode_.load() : FecMode::kOff;
   const bool log = fec_log_ms_ < 0 || now_ms - fec_log_ms_ >= 5000;
   bool publish = false;
   int64_t media_total = 0, fec_total = 0;
   int64_t rtx_limit = 0, rtx_reserved = 0;
   int probe_limit = video_bitrate_limit_bps_;
+  std::optional<std::pair<uint32_t, int64_t>> abandoned;
   {
     std::unique_lock lock(stream_senders_mutex_);
     const uint64_t version = ++fec_config_version_;
@@ -4522,6 +4557,7 @@ void IceTransportController::UpdateFecProtection() {
       network.rtt_ms = rtt_ms;
       network.queue_ms = queue_ms;
       network.transport_bps = target_bitrate_;
+      network.rtx_available = video_rtx_enabled_ && rtx != 0;
       network.congested =
           is_congested_.load() || !media_transport_ready_.load();
       auto feedback = fec_feedback_snapshots_.find(ssrc);
@@ -4537,6 +4573,46 @@ void IceTransportController::UpdateFecProtection() {
                                    protection_fraction);
         config.media_bitrate_bps = std::min<int64_t>(config.media_bitrate_bps,
             resolution_adapter_->MaxMediaBitrate(c->source_width, c->source_height));
+        // After a severe rate cut the old refresh and its first delta may
+        // still be queued. A delta taking over 1.5 s to transmit exceeds
+        // the receiver's assembly limit even if every packet gets through.
+        // Only use aggregate queue time for a single active display.
+        const bool heavy_loss = network.feedback.samples >= 40 &&
+                                network.feedback.loss_rate() >= 0.10;
+        // Discarding a partially delivered IDR incurs another IDR. With
+        // little loss let it finish if the receiver can still assemble it.
+        // Conversely, don't spend seconds sending an impossible refresh
+        // just because the allocation hasn't quite fallen by a factor of 3.
+        const bool keyframe = ssrc && keyframe_ssrc == ssrc;
+        const bool misses_deadline = keyframe && oldest + remaining >=
+            TimeDelta::Millis(video_recovery::kKeyframeAssemblyLimitMs);
+        // A small delta admitted behind an IDR can already have the new
+        // allocation. Compare the rate against the picture still draining.
+        const int64_t allocation = keyframe ? c->last_keyframe_allocation_bps
+                                            : c->last_frame_allocation_bps;
+        const bool rate_cut =
+            allocation >= (misses_deadline ? 2 : 3) * config.media_bitrate_bps &&
+            (!keyframe || heavy_loss || misses_deadline);
+        const bool oversized_delta = !keyframe &&
+            int64_t(c->last_delta_bytes) * 8000 >
+            target_bitrate_ * video_recovery::kDeltaAssemblyLimitMs;
+        if (new_snapshot && videos == 1 && ssrc && (!keyframe_ssrc || keyframe) &&
+            media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
+            c->last_frame_capture_us > 0 && config.media_bitrate_bps > 0 &&
+            (rate_cut || oversized_delta) &&
+            oldest >= TimeDelta::Millis(350) && remaining >=
+                TimeDelta::Millis(heavy_loss ? 700 : video_recovery::kDeltaAssemblyLimitMs)) {
+          abandoned = {ssrc, c->last_frame_capture_us};
+          c->discarded_keyframe_capture_us = std::max(
+              c->discarded_keyframe_capture_us, c->last_frame_capture_us);
+          c->awaiting_budget_keyframe = true;
+          c->last_frame_allocation_bps = 0;
+          c->last_keyframe_allocation_bps = 0;
+          c->last_delta_bytes = 0;
+          FullIntraRequest(item.first);
+          LOG_DEBUG("Video recovery after rate cut: stream={} queue_ms={} media_bps={}",
+                    item.first, queue_ms, config.media_bitrate_bps);
+        }
         media_total += config.media_bitrate_bps;
         fec_total += config.fec_bitrate_bps;
         rtx_reserved += config.rtx_bitrate_bps;
@@ -4563,12 +4639,13 @@ void IceTransportController::UpdateFecProtection() {
                 ? 0
                 : auxiliary->second
                       .sent_bps[static_cast<size_t>(FecPacketKind::kRtx)];
-        LOG_DEBUG("FEC control: stream={} mode={} reason={} samples={} loss={} "
+        LOG_DEBUG("FEC control: stream={} mode={} reason={} samples={} loss={} max_loss_run={} "
                  "rtt={} queue={} feedback_age={} ratio={} media_bps={} "
                  "fec_bps={} rtx_bps={} sent_media_bps={} sent_fec_bps={} "
                  "sent_rtx_bps={} protection_fraction={}",
                  item.first, int(mode), FecDecisionName(config.reason),
-                 network.feedback.samples, network.feedback.loss_rate(), rtt_ms,
+                 network.feedback.samples, network.feedback.loss_rate(),
+                 network.feedback.max_loss_run, rtt_ms,
                  queue_ms,
                  network.feedback.last_feedback_ms < 0
                      ? -1
@@ -4647,6 +4724,9 @@ void IceTransportController::UpdateFecProtection() {
     publish = !fec_update_queued_;
     fec_update_queued_ = true;
   }
+  if (abandoned)
+    paced_sender_->AbandonVideoFrame(
+        abandoned->first, webrtc::Timestamp::Micros(abandoned->second));
   if (probe_limit != applied_probe_limit_bps_) {
     controller_->SetMaxTotalAllocatedBitrate(DataRate::BitsPerSec(probe_limit));
     paced_sender_->SetProbeBitrateLimit(probe_limit);
@@ -4715,6 +4795,8 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
 
   std::vector<PendingBitrateTask> pending_tasks;
   const int64_t now_ms = clock_->CurrentTimeMs();
+  const auto backlog = paced_sender_ ? paced_sender_->GetVideoBacklog()
+                                     : PacedSender::VideoBacklog{};
   {
     std::unique_lock lock(stream_senders_mutex_);
 
@@ -4728,13 +4810,27 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
       if (media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
           media_config_.video_degradation_preference ==
               MiniRtcVideoDegradationPreferenceMaintainResolution &&
-          video_network_estimate_ && video_network_estimate_->loss_rate_ratio == 0 &&
+          video_network_estimate_ &&
           video_network_estimate_->round_trip_time <=
               TimeDelta::Millis(VideoAdaptationPolicy::kStaticContentMaxRttMs) &&
           !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 && paced_sender_ &&
-          paced_sender_->ExpectedQueueTime() < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
-          paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs)) {
-        delta_fps = context->video_rate_control.DeltaFrameRateForBudget(now_ms, media_bps);
+          backlog.remaining < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
+          backlog.oldest < TimeDelta::Millis(kDesktopPacerQueueLimitMs)) {
+        double loss = video_network_estimate_->loss_rate_ratio;
+        const auto it = fec_feedback_snapshots_.find(context->ssrc.value_or(0));
+        bool short_repairs = false;
+        if (it != fec_feedback_snapshots_.end() && it->second.samples >= 40) {
+          const auto& feedback = it->second;
+          loss = std::max(loss, feedback.loss_rate());
+          short_repairs = video_rtx_enabled_ && context->rtx_ssrc.value_or(0) &&
+              feedback.last_feedback_ms >= 0 && now_ms >= feedback.last_feedback_ms &&
+              now_ms - feedback.last_feedback_ms <= 500 && feedback.max_loss_run <= 3 &&
+              video_network_estimate_->round_trip_time > TimeDelta::Zero() &&
+              video_network_estimate_->round_trip_time <= TimeDelta::Millis(75) &&
+              backlog.remaining <= TimeDelta::Millis(20);
+        }
+        delta_fps = context->video_rate_control.DeltaFrameRateForBudget(
+            now_ms, VideoAdaptationPolicy::DeltaFrameBudget(media_bps, loss, short_repairs));
       }
       context->admission_frame_rate = resolution_adapter_->FrameRateForBudget(
           media_bps, context->source_width, context->source_height,

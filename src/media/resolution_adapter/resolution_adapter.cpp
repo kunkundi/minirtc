@@ -204,18 +204,21 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
   const int floor = std::min(video_frame_rate_,
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced
           ? VideoAdaptationPolicy::kBalancedFrameRate : 5);
-  // Only quality priority trades cadence for pixels. Let recent small desktop
-  // updates earn up to 30 fps without changing the motion or wire budgets.
-  const int delta_fps = std::min(affordable_delta_fps,
-                                 VideoAdaptationPolicy::kBalancedFrameRate);
+  // Small desktop changes can sustain up to 30 fps at low rates. Allow
+  // another step on faster links only with most of the motion budget in
+  // hand, so a scroll can fall back without a large burst.
+  const int delta_fps = std::min(affordable_delta_fps, 60);
   int accepted = floor;
   for (int rung : {5, 8, 10, 12, 15, 20, 24, 30, 45, 60, 75, 90, 120, 144}) {
     const int fps = std::min(rung, video_frame_rate_);
     if (fps > floor) {
       // Require the full budget to move up. Allow 10% jitter before moving down.
       const double threshold = fraction * ScreenMotionBudget(recommended_kbps, pixels, fps);
-      if (fps > delta_fps &&
-          media_bps < threshold * (fps <= previous_fps ? 0.9 : 1.0)) break;
+      const double required = threshold * (fps <= previous_fps ? 0.9 : 1.0);
+      if (media_bps < required &&
+          (fps > delta_fps || (fps > VideoAdaptationPolicy::kBalancedFrameRate &&
+                               media_bps < required * 2 / 3)))
+        break;
       accepted = fps;
     }
     if (fps == video_frame_rate_) break;

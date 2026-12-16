@@ -127,6 +127,26 @@ class EncoderBitrateAdjuster {
       if (now_ms - sample.time_ms < 1000) bytes += sample.bytes;
     return static_cast<int>(std::min<int64_t>(bytes * 8, 1000000000));
   }
+  // FrameDropper amortizes large pictures over multiple input frames.
+  // At 5 fps a pair of recovery IDRs can keep it dropping for seconds,
+  // even after the pacer drains. Admit a sparse update only if the last
+  // half second of deltas used less than 200 ms of the current allocation.
+  bool CanResumeAfterRefresh(int64_t now_ms, int media_bps) const {
+    if (media_bps <= 0 || samples_.empty() ||
+        now_ms - samples_.back().time_ms < 150)
+      return false;
+    size_t remaining = media_bps / 40;
+    for (auto it = samples_.rbegin(); it != samples_.rend(); ++it) {
+      const auto age_ms = now_ms - it->time_ms;
+      if (age_ms > 3000) break;
+      if (it->keyframe) return true;
+      if (age_ms >= 500) continue;
+      if (it->bytes >= remaining) return false;
+      remaining -= it->bytes;
+    }
+    return false;
+  }
+
   // A few changing digits on a 4K screen can cost much less than a moving
   // picture. Only extrapolate from recent deltas in the same prediction chain.
   int DeltaFrameRateForBudget(int64_t now_ms, int media_bps) const {
@@ -137,7 +157,7 @@ class EncoderBitrateAdjuster {
     // Reserve 20% of one second's allocation for size variation. Charge
     // refreshes once at their actual size, never as a recurring delta.
     size_t available_bytes = media_bps / 10;
-    size_t largest = 0;
+    size_t largest = 0, deltas = 0, recent = 0;
     int count = 0;
     for (auto it = samples_.rbegin(); it != samples_.rend(); ++it) {
       if (now_ms - it->time_ms >= 1000) break;
@@ -147,11 +167,22 @@ class EncoderBitrateAdjuster {
         continue;
       }
       largest = std::max(largest, it->bytes);
+      if (count < 3) recent += it->bytes;
+      deltas += it->bytes;
       ++count;
     }
-    // A single large change can withdraw the allowance on the next update.
     if (count < 3 || !largest) return 0;
-    return static_cast<int>(available_bytes / largest);
+    const int conservative = static_cast<int>(available_bytes / largest);
+    // A codec may refresh a region once per second. Projecting that peak
+    // onto every delta strands a mostly static screen at the minimum fps.
+    // Keep the peak guard for a new spike, a short sample or a full budget.
+    if (count < 5 || deltas >= available_bytes ||
+        samples_.back().bytes == largest)
+      return std::min(conservative, 30);
+    const size_t cost = std::max((deltas + count - 1) / count, (recent + 2) / 3);
+    // Grow at most 2x the observed count on the strength of an average.
+    return std::max(std::min(conservative, 30),
+                    std::min(2 * count, static_cast<int>(available_bytes / cost)));
   }
   size_t MaxFrameBytes(int64_t now_ms,
                       std::optional<bool> keyframe = std::nullopt) const {

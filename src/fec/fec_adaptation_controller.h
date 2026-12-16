@@ -21,6 +21,7 @@ enum class FecDecision {
   kStartup,
   kHealthy,
   kLoss,
+  kBurstLoss,
   kCongested,
   kStale,
   kInsufficientSamples
@@ -71,6 +72,7 @@ struct FecNetworkSnapshot {
   int64_t now_ms = 0, rtt_ms = 0, queue_ms = 0;
   int64_t transport_bps = 0;
   bool congested = false;
+  bool rtx_available = false;
 };
 
 struct FecProtectionConfig {

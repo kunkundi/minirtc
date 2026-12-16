@@ -288,6 +288,11 @@ class IceTransportController
     bool awaiting_budget_keyframe = false;
     int keyframe_budget_retry_count = 0;
     int64_t discarded_keyframe_capture_us = 0;
+    int64_t last_frame_capture_us = 0;
+    int64_t last_frame_allocation_bps = 0;
+    int64_t last_keyframe_allocation_bps = 0;
+    std::optional<int64_t> last_keyframe_enqueue_us;
+    size_t last_delta_bytes = 0;
     bool keyframe_limited_upgrade = false;
     int64_t keyframe_failed_pixels = 0;
     size_t keyframe_failed_bytes = 0;

@@ -16,6 +16,8 @@ const char *FecDecisionName(FecDecision reason) {
     return "healthy";
   case FecDecision::kLoss:
     return "loss";
+  case FecDecision::kBurstLoss:
+    return "burst_loss";
   case FecDecision::kCongested:
     return "congested";
   case FecDecision::kStale:
@@ -173,6 +175,14 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
     // A short RTT gives retransmission a chance, but never disables all
     // protection solely on RTT. There is no remote playout deadline feedback.
     reason = desired == 0 ? FecDecision::kHealthy : FecDecision::kLoss;
+    // rs-v1 repairs at most four erasures per block. When most losses are
+    // in a single long run and RTX can return quickly, keep some parity for
+    // isolated losses and leave more of the shared repair budget for NACKs.
+    if (n.rtx_available && n.rtt_ms > 0 && n.rtt_ms <= 75 &&
+        f.max_loss_run >= 8 && f.max_loss_run * 2 >= f.lost) {
+      desired = std::min(desired, 0.10);
+      reason = FecDecision::kBurstLoss;
+    }
   }
   const bool immediate = mode != FecMode::kAdaptive || !fresh ||
                          f.samples < 40 || reason == FecDecision::kCongested;

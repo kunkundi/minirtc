@@ -191,6 +191,27 @@ public:
            rtt_ms >= kStaticContentCriticalRttMs;
   }
 
+  // The media budget already excludes FEC and measured retransmissions.
+  // Reserve headroom for further repairs before estimating how many small
+  // screen updates fit. Charging loss to a fixed fps ceiling throttles even
+  // a few changing digits that consume a tiny fraction of the media rate.
+  static int DeltaFrameBudget(int media_bps, double loss_rate,
+                              bool short_repairs = false) {
+    constexpr double kFullRateLoss = 0.02;
+    constexpr double kNoBoostLoss = 0.15;
+    if (media_bps <= 0 || !(loss_rate >= 0 && loss_rate < 1))
+      return 0;
+    if (loss_rate <= kFullRateLoss) return media_bps;
+    // With a drained pacer and isolated losses a fast RTX can finish before
+    // the next update. Keep room for a second round of repairs, then taper
+    // to zero as losses approach the limit of the protection budget.
+    const double fraction = short_repairs
+        ? std::min(1.0 - 2 * (loss_rate - kFullRateLoss), (0.20 - loss_rate) / 0.10)
+        : (kNoBoostLoss - loss_rate) / (kNoBoostLoss - kFullRateLoss);
+    if (fraction <= 0) return 0;
+    return static_cast<int>(media_bps * fraction);
+  }
+
   static bool IsBandwidthMappingStable(int64_t now_ms,
                                        int64_t candidate_since_ms) {
     return candidate_since_ms > 0 && now_ms >= candidate_since_ms &&
