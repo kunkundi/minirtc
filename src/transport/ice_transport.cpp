@@ -19,6 +19,7 @@
 #include "ice_route.h"
 #include "lan_low_latency_policy.h"
 #include "log.h"
+#include "nice/punch.h"
 #include "rtp_extension_negotiation.h"
 #include "opus_red.h"
 #include "rtp_fec.h"
@@ -657,7 +658,9 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     // and outstanding exchanges from the previous path, even for P2P -> P2P.
     receiver_rtt_.Reset();
     ice_transport_controller_->ResetTransportClockOffset();
-    ice_transport_controller_->SetRelayPath(relay, host_direct);
+    const auto rtt_us =
+        nice_agent_get_selected_rtt_us(agent, stream_id, component_id);
+    ice_transport_controller_->SetRelayPath(relay, host_direct, rtt_us / 1000);
   }
   auto net_traffic_stats = MiniRtcEmptyNetTrafficStats();
   net_traffic_stats.srtp_active = ice_transport_controller_ &&

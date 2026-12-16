@@ -32,6 +32,7 @@
 #include "congestion_control_feedback.h"
 #include "data_channel_receive.h"
 #include "data_channel_send.h"
+#include "desktop_startup.h"
 #include "encoder_input_timing.h"
 #include "ice_agent.h"
 #include "media_channel.h"
@@ -150,7 +151,8 @@ class IceTransportController
   void FullIntraRequestAllVideoStreams();
 
   void UpdateNetworkAvaliablity(bool network_available);
-  void SetRelayPath(bool relay_path, bool host_direct_path = false);
+  void SetRelayPath(bool relay_path, bool host_direct_path = false,
+                    int64_t rtt_ms = 0);
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
 
@@ -281,10 +283,7 @@ class IceTransportController
     FecAdaptationController fec_controller;
     FecProtectionConfig fec_protection;
     int64_t fec_last_active_ms = -1;
-    bool startup_resolution_attempted = false;
-    bool startup_keyframe_pending = false;
-    int startup_keyframe_retry_count = 0;
-    int64_t startup_keyframe_started_ms = 0;
+    DesktopStartup startup;
     size_t regular_keyframe_size_budget_bytes = 0;
     size_t keyframe_size_budget_bytes = 0;
     int64_t next_keyframe_retry_log_ms = 0;
@@ -456,6 +455,8 @@ class IceTransportController
     }
 
     std::pair<int, int> FittedTarget(int max_pixels) const {
+      if (startup.limit.pixels)
+        max_pixels = std::min(max_pixels, startup.limit.pixels);
       auto size = FitVideoResolution(source_width, source_height,
                                      target_width.value_or(source_width),
                                      target_height.value_or(source_height), {}, max_pixels);
@@ -463,8 +464,21 @@ class IceTransportController
       return size;
     }
 
+    bool StartupExpired(int64_t now_ms) const {
+      return startup.pending &&
+             ((!startup.limit.pixels && resolution_upgrade_network_blocked) ||
+              now_ms - startup.started_ms >= DesktopStartup::kEncodeTimeoutMs);
+    }
+
+    void ResetStartup() {
+      if (startup.pending) FinishStartupKeyframe();
+      const bool attempted = startup.attempted;
+      startup = {};
+      startup.attempted = attempted;
+    }
+
     void FinishStartupKeyframe() {
-      startup_keyframe_pending = false;
+      startup.pending = false;
       keyframe_size_budget_bytes = regular_keyframe_size_budget_bytes;
     }
 
@@ -599,6 +613,7 @@ class IceTransportController
                           StreamType expected);
   bool IsStreamActive(const StreamContext& context, int64_t now_ms,
                       bool include_capture = true) const;
+  void HoldStartupProbes(int64_t duration_ms);
   bool PrepareStartupKeyframe(const std::shared_ptr<StreamContext>& context,
                               int64_t frame_bitrate, bool* force_keyframe);
   void NoteKeyframeBudgetFailure(const std::shared_ptr<StreamContext>& context,
@@ -659,6 +674,7 @@ class IceTransportController
   std::atomic<bool> ice_ready_{false};
   std::atomic<bool> dtls_ready_{false};
   std::atomic<bool> media_transport_ready_{false};
+  std::atomic<int64_t> startup_rtt_ms_{0};
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
   std::atomic<int> host_direct_path_state_{-1};
