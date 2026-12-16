@@ -34,6 +34,9 @@ package("libnice")
         "b10d6ccb0213a5a908b1d2bf8ba07fbee1ffc37cdc30586c29324d0a0f9355d3")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "ice_startup_0.1.24.patch"),
         "d9f505276e2e9c396b9f20809e23630ccfbb22df3d0a7a3186e6446529452975")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "relay_retry_0.1.24.patch"),
+        "4afbe1a6639ca00f482d7aceecca54e5a8ab2e022a170a8aea20c8d72074237f")
+    add_configs("relay_retry_revision", {description = "Bounded relay renomination and ICE RTT", default = "4afbe1a6639c", type = "string", readonly = true})
     add_configs("ice_startup_revision", {description = "Staged TURN gathering and early ICE checks", default = "d9f505276e2e", type = "string", readonly = true})
     add_configs("reconnect_path_revision", {description = "Direct ICE path hints", default = "b10d6ccb0213", type = "string", readonly = true})
     add_configs("direct_recheck_revision", {description = "Bounded direct ICE rechecks", default = "ca0dac76c65e", type = "string", readonly = true})

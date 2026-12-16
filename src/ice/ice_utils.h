@@ -17,6 +17,7 @@
 
 namespace minirtc {
 
+inline constexpr char kRelayRetryAttribute[] = "a=x-minirtc-relay-retry:1";
 inline constexpr char kRelayUpgradeAttribute[] = "a=x-minirtc-relay-upgrade:1";
 inline constexpr char kP2pEnhancementAttribute[] =
     "a=x-minirtc-p2p-enhancement:1";
@@ -61,6 +62,11 @@ inline bool SupportsUniqueIceAttribute(const std::string& sdp,
   return count == 1 && supported;
 }
 
+inline bool SupportsRelayRetry(const std::string& sdp) {
+  return SupportsUniqueIceAttribute(
+      sdp, "a=x-minirtc-relay-retry:", kRelayRetryAttribute);
+}
+
 inline bool SupportsUdpPunch(const std::string& sdp) {
   return SupportsUniqueIceAttribute(
       sdp, "a=x-minirtc-udp-punch:", kUdpPunchAttribute);
@@ -102,7 +108,9 @@ inline bool SupportsLateCheck(const std::string& sdp) {
 
 inline std::string PreserveUdpPunchCapability(const std::string& full,
                                               const std::string& extracted) {
-  if (full.find("a=x-minirtc-udp-punch:") == std::string::npos &&
+  if (full.find("a=x-minirtc-relay-retry:") == std::string::npos &&
+      extracted.find("a=x-minirtc-relay-retry:") == std::string::npos &&
+      full.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       full.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
@@ -115,12 +123,15 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
   std::string line, result;
   while (std::getline(lines, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
+    if (line.rfind("a=x-minirtc-relay-retry:", 0) != 0 &&
+        line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-stable-pair:", 0) != 0 &&
         line.rfind("a=x-minirtc-late-check:", 0) != 0)
       result += line + "\n";
   }
+  if (SupportsRelayRetry(full))
+    result += std::string(kRelayRetryAttribute) + "\n";
   if (SupportsUdpPunch(full)) result += std::string(kUdpPunchAttribute) + "\n";
   if (SupportsUdpPunchRetry(full))
     result += std::string(kUdpPunchRetryAttribute) + "\n";
