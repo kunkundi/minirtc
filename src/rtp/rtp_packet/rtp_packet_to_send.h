@@ -57,8 +57,11 @@ class RtpPacketToSend : public minirtc::RtpPacket {
   // Time in local time base as close as it can to frame capture time.
   webrtc::Timestamp capture_time() const { return capture_time_; }
   void set_capture_time(webrtc::Timestamp time) { capture_time_ = time; }
-  std::optional<webrtc::Timestamp> fec_deadline() const { return fec_deadline_; }
-  void set_fec_deadline(webrtc::Timestamp time) { fec_deadline_ = time; }
+  // Local deadline for FEC or for retransmitting the original media packet.
+  std::optional<webrtc::Timestamp> repair_deadline() const {
+    return repair_deadline_;
+  }
+  void set_repair_deadline(webrtc::Timestamp time) { repair_deadline_ = time; }
 
   void set_packet_type(webrtc::RtpPacketMediaType type);
 
@@ -186,7 +189,7 @@ class RtpPacketToSend : public minirtc::RtpPacket {
   bool is_red_ = false;
   bool send_as_ect1_ = false;
   std::optional<TimeDelta> time_in_send_queue_;
-  std::optional<webrtc::Timestamp> fec_deadline_;
+  std::optional<webrtc::Timestamp> repair_deadline_;
 
  private:
   std::string stream_name_;

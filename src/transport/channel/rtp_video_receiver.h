@@ -115,7 +115,7 @@ class RtpVideoReceiver : public ThreadBase {
                                  RtpPacket* media_packet);
   template <typename Packet>
   bool StoreFrameFragment(std::map<uint16_t, Packet>& fragments,
-                          const Packet& packet, bool is_keyframe);
+                          const Packet& packet, bool is_keyframe, bool is_end);
   bool GetFrameSequenceRange(uint32_t timestamp, const char* codec_name,
                              uint16_t* start_sequence_number,
                              uint16_t* end_sequence_number,
@@ -197,6 +197,7 @@ class RtpVideoReceiver : public ThreadBase {
     int64_t arrival_time = 0;
     bool is_keyframe = false;
     std::optional<uint16_t> last_sequence_number;
+    bool tail_received = false;
     bool recovery_escalated = false;
     bool soft_fir_requested = false;
     int64_t last_progress_time = 0;
@@ -302,7 +303,7 @@ class RtpVideoReceiver : public ThreadBase {
   uint8_t fraction_lost_ = 0;
   int32_t cumulative_lost_ = 0;
   uint32_t jitter_ = 0;
-  uint16_t extended_high_seq_num_ = 0;
+  uint32_t extended_high_seq_num_ = 0;
   uint32_t last_sr_ = 0;
 
   int32_t cumulative_loss_ = 0;
@@ -310,7 +311,7 @@ class RtpVideoReceiver : public ThreadBase {
   int32_t cumulative_loss_rtcp_offset_ = 0;
   std::optional<Timestamp> last_receive_time_;
   int last_payload_type_frequency_ = 0;
-  uint16_t last_extended_high_seq_num_ = 0;
+  uint32_t last_extended_high_seq_num_ = 0;
   uint32_t jitter_q4_ = 0;
   uint32_t last_received_timestamp_ = 0;
   std::mutex receiver_stats_mtx_;

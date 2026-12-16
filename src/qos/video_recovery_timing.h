@@ -14,6 +14,9 @@ namespace minirtc {
 namespace video_recovery {
 
 constexpr int64_t kDecodeOutputTimeoutMs = 2000;
+constexpr int64_t kRtxLifetimeMs = 1000;
+constexpr int64_t kDeltaAssemblyLimitMs = 1500;
+constexpr int64_t kKeyframeAssemblyLimitMs = 5000;
 
 // `successful_nack_count` is the number of successful NACK transmissions for
 // one missing packet.  Once an RTT sample exists, keep the early recovery
@@ -53,7 +56,7 @@ constexpr int64_t HardFrameRecoveryDeadlineMs(int64_t rtt_ms) {
   // RTT.  Reserve one more RTT plus processing margin for the final RTX to
   // return before abandoning the frame.  The previous 4x+80 deadline could
   // expire before that last recovery response arrived.
-  return std::clamp<int64_t>(5 * rtt_ms + 80, 350, 1000);
+  return std::clamp<int64_t>(5 * rtt_ms + 80, 350, kRtxLifetimeMs);
 }
 
 }  // namespace video_recovery

@@ -175,6 +175,9 @@ class PacingController {
       const;
   // Totals size of packets in the pacer queue.
   DataSize QueueSizeData() const;
+  bool HasKeyframePackets(uint32_t ssrc) const {
+    return packet_queue_.HasKeyframePackets(ssrc);
+  }
 
   // Current buffer level, i.e. max of media and padding debt.
   DataSize CurrentBufferLevel() const;
