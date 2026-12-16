@@ -3979,12 +3979,13 @@ void IceTransportController::OnSentPacket(
     const int probe_id = pacing_info.probe_cluster_id;
     const bool is_video =
         packet.packet_type() == webrtc::RtpPacketMediaType::kVideo;
+    const bool is_keyframe = packet.is_key_frame();
     const auto sent_packet = registration.sent_packet;
     task_queue_cc_->PostTask([this, packet_size, sent_time, probe_id, is_video,
-                              sent_packet] {
+                              is_keyframe, sent_packet] {
       if (controller_ && sent_packet && sent_packet->route_id == cc_route_id_) {
         controller_->OnSentPacket(packet_size, sent_time, probe_id, is_video,
-                                  sent_packet->data_in_flight);
+                                  sent_packet->data_in_flight, is_keyframe);
       }
     });
   }

@@ -34,10 +34,13 @@ struct TrendlineEstimatorSettings {
 
   // Cap the trendline slope based on the minimum delay seen
   // in the beginning_packets and end_packets respectively.
-  bool enable_cap = false;
+  // A wireless stall followed by a compressed burst can leave the smoothed
+  // delay rising after the queue has already drained. Check the raw delay
+  // floor too. Two recent groups keep a sustained ramp visible promptly.
+  bool enable_cap = true;
   unsigned beginning_packets = 7;
-  unsigned end_packets = 7;
-  double cap_uncertainty = 0.0;
+  unsigned end_packets = 2;
+  double cap_uncertainty = 0.01;
 
   // Size (in packets) of the window.
   unsigned window_size = kDefaultTrendlineWindowSize;

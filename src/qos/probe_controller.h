@@ -177,6 +177,7 @@ class ProbeController {
   int current_probe_start_id_ = 1;
   int last_probe_result_id_ = -1;
   double last_probe_received_fraction_ = 0;
+  DataSize direct_media_received_ = DataSize::Zero();
   bool relay_path_ = false;
   Timestamp initial_retry_deadline_ = Timestamp::MinusInfinity();
   DataRate initial_probe_rate_ = DataRate::Zero();

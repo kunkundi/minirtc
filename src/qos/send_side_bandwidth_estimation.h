@@ -117,9 +117,9 @@ class SendSideBandwidthEstimation {
   void SetAcknowledgedRate(std::optional<DataRate> acknowledged_rate,
                            Timestamp at_time);
   void UpdateLossBasedEstimator(const TransportPacketsFeedback& report,
-                                BandwidthUsage delay_detector_state,
-                                std::optional<DataRate> probe_bitrate,
-                                bool in_alr);
+                                bool clean_alr,
+                                std::optional<DataRate> validated_probe,
+                                bool in_alr, bool uncongested = false);
 
  private:
   friend class GoogCcStatePrinter;

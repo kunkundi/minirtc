@@ -129,10 +129,15 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateExponentialProbing(
 
   // When probing at 1.8 Mbps ( 6x 300), this represents a threshold of
   // 1.2 Mbps to continue probing.
-  std::vector<DataRate> probes = {config_.first_exponential_probe_scale *
-                                  start_bitrate_};
-  if (config_.second_exponential_probe_scale &&
-      config_.second_exponential_probe_scale > 0) {
+  const DataRate base =
+      require_video_ && !relay_path_ && estimated_bitrate_ > DataRate::Zero()
+          ? std::min(start_bitrate_, estimated_bitrate_)
+          : start_bitrate_;
+  std::vector<DataRate> probes = {config_.first_exponential_probe_scale * base};
+  // On direct video, measure the first step before committing another
+  // cluster. An AP can absorb two small back-to-back trains in its queue
+  // and report a peak rate which a full screen refresh cannot sustain.
+  if (relay_path_ && config_.second_exponential_probe_scale > 0) {
     probes.push_back(config_.second_exponential_probe_scale * start_bitrate_);
   }
   auto result = InitiateProbing(at_time, probes, true);
@@ -238,6 +243,9 @@ void ProbeController::RememberCongestedProbe(Timestamp at_time) {
 }
 
 Timestamp ProbeController::ProbeObservationStartTime() const {
+  if (!relay_path_ && (state_ == State::kWaitingForProbingResult ||
+                       (require_video_ && state_ == State::kProbingComplete)))
+    return time_last_probing_initiated_;
   return probe_episode_ && !probe_episode_->failed &&
           probe_episode_->adopted_at.IsFinite()
       ? probe_episode_->adopted_at : Timestamp::PlusInfinity();
@@ -246,6 +254,19 @@ Timestamp ProbeController::ProbeObservationStartTime() const {
 void ProbeController::OnProbeHealthFeedback(
     Timestamp at_time, Timestamp latest_send_time, DataRate bitrate,
     bool delay_overuse, bool in_alr, DataSize non_probe_received) {
+  if (!relay_path_) {
+    // Single-step recovery probes enter kProbingComplete immediately.
+    // Their ordinary media receipts still have to validate the result.
+    if (state_ == State::kWaitingForProbingResult ||
+        (require_video_ && state_ == State::kProbingComplete &&
+         at_time - time_last_probing_initiated_ <= TimeDelta::Seconds(3))) {
+      if (delay_overuse)
+        direct_media_received_ = DataSize::Zero();
+      else
+        direct_media_received_ += non_probe_received;
+    }
+    return;
+  }
   if (!HasProbeRiskPolicy() || !network_available_ || video_paused_ ||
       !probe_episode_ || probe_episode_->failed ||
       !probe_episode_->adopted_at.IsFinite()) return;
@@ -365,6 +386,23 @@ const char* ProbeController::ContinuationBlockReason(Timestamp at_time) const {
   if (IsRecoveringProbeRisk())
     return "recovery_single_step";
   if (const char* reason = ProbeResultBlockReason(at_time, true)) return reason;
+  if (!relay_path_) {
+    // Keep the first useful estimate. Only continue doubling with fresh
+    // feedback after the cluster's possible losses have settled.
+    const TimeDelta settle = std::max(
+        TimeDelta::Millis(300),
+        feedback_rtt_ + PacketLossTracker::GracePeriod(feedback_rtt_));
+    if (last_probe_received_fraction_ < 0.95) return "incomplete_feedback";
+    if (last_feedback_time_ < time_last_probing_initiated_ + settle)
+      return "settling";
+    if (settled_lost_) return "settled_loss";
+    // A train of padding on a sparse screen can measure a short-lived
+    // peak. Require ordinary traffic to have exercised a quarter of the
+    // estimate before immediately doubling again. Periodic ALR probes
+    // remain available when the screen is idle.
+    if (alr_start_time_ || direct_media_received_ < estimated_bitrate_ * settle * 0.25)
+      return "application_limited";
+  }
   // A sparse desktop does not exercise the newly measured rate. Keep periodic
   // ALR discovery, but do not turn one successful burst into a rapid chain.
   if (relay_path_ && relay_config_.continuation_observation_ms > 0 &&
@@ -388,8 +426,7 @@ std::vector<ProbeClusterConfig> ProbeController::ContinueProbing(
       ContinuationBlockReason(at_time))
     return {};
   // Re-evaluate using the current estimate after settling, never the peak
-  // reported by an earlier partial cluster. This is a bounded relay policy,
-  // not a substitute for WebRTC's optional network-state capacity estimator.
+  // reported by an earlier partial cluster.
   return InitiateProbing(
       at_time, {config_.further_exponential_probe_scale * estimated_bitrate_},
       true);
@@ -418,6 +455,11 @@ void ProbeController::SetAlrEndedTime(Timestamp alr_end_time) {
 
 std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
     Timestamp at_time) {
+  // A capped step can complete without chaining. A rate revision inside
+  // its observation window must not trigger a second, overlapping train.
+  if (require_video_ && !relay_path_ && next_probe_cluster_id_ > min_valid_probe_id_ &&
+      at_time - time_last_probing_initiated_ < ProbeResultWaitTime())
+    return {};
   // Called once we have returned to normal state after a large drop in
   // estimated bandwidth. The current response is to initiate a single probe
   // session (if not already probing) at the previous bitrate.
@@ -438,6 +480,15 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
     if (state_ == State::kProbingComplete) {
       DataRate suggested_probe =
           kProbeFractionAfterDrop * bitrate_before_last_large_drop_;
+      // A collapse from 16 to 1 Mbps would put over 200 ms of padding
+      // on a 1 Mbps path in a single 15 ms cluster. Limit direct video
+      // to one startup step, then require validated media feedback for
+      // further increases, just as on the first picture.
+      const DataRate step =
+          estimated_bitrate_ * config_.first_exponential_probe_scale;
+      const bool limited = require_video_ && !relay_path_ &&
+                           step > DataRate::Zero() && suggested_probe > step;
+      if (limited) suggested_probe = step;
       DataRate min_expected_probe_result =
           (1 - kProbeUncertainty) * suggested_probe;
       TimeDelta time_since_drop = at_time - time_of_last_large_drop_;
@@ -453,7 +504,7 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
         // policy instead of making each transient drop a lower ceiling.
         auto probes = InitiateProbing(
             at_time, std::vector<DataRate>{suggested_probe},
-            relay_path_ && relay_config_.probe_settle_ms > 0);
+            limited || (relay_path_ && relay_config_.probe_settle_ms > 0));
         if (!probes.empty()) last_bwe_drop_probing_time_ = at_time;
         return probes;
       }
@@ -578,17 +629,52 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
   }
   auto recovery = RecoverProbing(at_time);
   if (!recovery.empty()) return recovery;
+  const bool can_recover = direct_recovery && !relay_path_ && video_started_ &&
+      (max_total_allocated_bitrate_.IsZero() ||
+       estimated_bitrate_ < max_total_allocated_bitrate_);
+  const bool clean_direct = can_recover &&
+      bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited;
+  const auto age = at_time - time_last_probing_initiated_;
+  const bool measured = require_video_ && enable_periodic_alr_probing_ &&
+      age >= ProbeResultWaitTime() && !settled_lost_ &&
+      last_probe_result_id_ == next_probe_cluster_id_ - 1 &&
+      IsProbeResultValid(last_probe_result_id_) &&
+      last_probe_received_fraction_ >= 0.95;
+  // A desktop can enter ALR after a refresh or partway through recovery.
+  // Beyond the first result, require near-full delivery at the probed
+  // rate, a fresh second of media feedback and room for a meaningful step.
+  auto startup_ceiling = std::min(
+      max_bitrate_, start_bitrate_ * config_.second_exponential_probe_scale);
+  if (!max_total_allocated_bitrate_.IsZero())
+    startup_ceiling = std::min(startup_ceiling, max_total_allocated_bitrate_);
+  const bool confirmed_step = age >= TimeDelta::Seconds(1) &&
+      estimated_bitrate_ >= last_probe_target_ * 0.9 &&
+      estimated_bitrate_ <= startup_ceiling * 0.7 &&
+      direct_media_received_ >= estimated_bitrate_ * TimeDelta::Millis(100);
+  if (clean_direct && measured &&
+      (last_probe_result_id_ == min_valid_probe_id_ || confirmed_step) &&
+      settled_packets_ >= 40 && age <= TimeDelta::Seconds(3) &&
+      direct_media_received_ >= estimated_bitrate_ * TimeDelta::Millis(75) &&
+      estimated_bitrate_ >= start_bitrate_ &&
+      estimated_bitrate_ >= last_probe_target_ * 0.6 &&
+      estimated_bitrate_ < startup_ceiling) {
+    return InitiateProbing(
+        at_time, {std::min(startup_ceiling, estimated_bitrate_ * config_.alr_probe_scale)},
+        /*probe_further=*/false);
+  }
   // After a large cut even a few desktop frames can fill the reduced
   // budget. ALR probes then stop and additive recovery can take minutes.
-  // Test one step at the ordinary ALR interval on clean routed video only.
-  // As with ALR, only a measured result can raise the estimate.
-  const bool retry_direct =
-      direct_recovery && !relay_path_ && video_started_ &&
-      !alr_start_time_ && estimated_bitrate_ < start_bitrate_ &&
-      (max_total_allocated_bitrate_.IsZero() ||
-       estimated_bitrate_ < max_total_allocated_bitrate_) &&
-      at_time - time_last_probing_initiated_ >= config_.alr_probing_interval &&
-      bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited;
+  // Below the starting rate allow one measured step per clean interval.
+  // A failed cluster falls back to the normal ALR cadence. Loss-limited
+  // growth is still capped by InitiateProbing and requires kIncreasing.
+  const bool below_start = can_recover && estimated_bitrate_ < start_bitrate_ &&
+      (clean_direct || bandwidth_limited_cause_ ==
+                           BandwidthLimitedCause::kLossLimitedBweIncreasing);
+  const bool follow_up = measured && age < config_.alr_probing_interval &&
+      settled_packets_ >= 20 &&
+      estimated_bitrate_ >= last_probe_target_ * config_.further_probe_threshold;
+  const bool retry_direct = below_start &&
+      (follow_up || (!alr_start_time_ && age >= config_.alr_probing_interval));
   if (TimeForAlrProbe(at_time) || retry_direct) {
     return InitiateProbing(
         at_time,
@@ -640,6 +726,15 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
   DataRate max_probe_bitrate = max_bitrate_;
   if (max_total_allocated_bitrate_ > DataRate::Zero())
     max_probe_bitrate = std::min(max_probe_bitrate, max_total_allocated_bitrate_);
+  // A short burst can measure the AP's buffering rate even while sustained
+  // media is being lost. Do not chain exponential probes on such a path.
+  if (!relay_path_ && settled_packets_ >= 40 &&
+      settled_lost_ * 50 >= settled_packets_) {
+    if (settled_lost_ * 10 >= settled_packets_) return {};
+    max_probe_bitrate = std::min(
+        max_probe_bitrate, estimated_bitrate_ * config_.loss_limited_probe_scale);
+    probe_further = false;
+  }
   if (relay_path_ && (now < failed_probe_ceiling_expires_ || recovering))
     max_probe_bitrate = std::min(
         max_probe_bitrate, std::max(estimated_bitrate_, recovery_ceiling));
@@ -673,6 +768,7 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
     probe_episode_->first_id = next_probe_cluster_id_;
   }
   current_probe_start_id_ = next_probe_cluster_id_;
+  direct_media_received_ = DataSize::Zero();
   last_probe_received_fraction_ = 0;
   std::vector<ProbeClusterConfig> pending_probes;
   for (DataRate bitrate : bitrates_to_probe) {

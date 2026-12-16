@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "api/transport/network_types.h"
@@ -130,7 +131,7 @@ void LossBasedBweV2::SetMinMaxBitrate(DataRate min_bitrate,
 
 void LossBasedBweV2::UpdateBandwidthEstimate(
     const std::vector<PacketResult>& packet_results,
-    DataRate delay_based_estimate, bool in_alr) {
+    DataRate delay_based_estimate, bool in_alr, bool uncongested) {
   delay_based_estimate_ = delay_based_estimate;
 
   if (packet_results.empty()) {
@@ -138,7 +139,7 @@ void LossBasedBweV2::UpdateBandwidthEstimate(
     return;
   }
 
-  if (!PushBackObservation(packet_results)) {
+  if (!PushBackObservation(packet_results, uncongested)) {
     return;
   }
 
@@ -226,15 +227,34 @@ void LossBasedBweV2::UpdateBandwidthEstimate(
     }
   }
 
+  DataRate lower_bound = GetInstantLowerBound();
+  if (IsInLossLimitedState()) {
+    const auto& latest =
+        observations_[(num_observations_ - 1) % config_.observation_window_size];
+    const DataRate previous = loss_based_result_.bandwidth_estimate;
+    if (latest.num_lost_packets > 0 &&
+        average_reported_loss_ratio_ > config_.instant_upper_bound_loss_offset) {
+      // ACKs for a queued IDR and its repairs can arrive in a compressed
+      // batch. Do not let that floor bypass the ramp-up limit during loss.
+      lower_bound = std::min(lower_bound, previous * config_.max_increase_factor);
+    } else if (latest.num_lost_packets == 0 &&
+               (in_alr || average_reported_loss_ratio_ >
+                              config_.instant_upper_bound_loss_offset)) {
+      // An old lossy refresh can dominate the byte-weighted window for
+      // seconds after the queue drains. A clean observation at the new rate is
+      // not evidence for another cut. Still obey a lower delay estimate.
+      lower_bound = std::max(lower_bound, std::min(previous, delay_based_estimate_));
+    }
+  }
   DataRate bounded_bandwidth_estimate = DataRate::PlusInfinity();
   if (IsValid(delay_based_estimate_)) {
     bounded_bandwidth_estimate =
-        std::max(GetInstantLowerBound(),
+        std::max(lower_bound,
                  std::min({best_candidate.loss_limited_bandwidth,
                            GetInstantUpperBound(), delay_based_estimate_}));
   } else {
     bounded_bandwidth_estimate = std::max(
-        GetInstantLowerBound(), std::min(best_candidate.loss_limited_bandwidth,
+        lower_bound, std::min(best_candidate.loss_limited_bandwidth,
                                          GetInstantUpperBound()));
   }
   if (config_.bound_best_candidate &&
@@ -249,7 +269,7 @@ void LossBasedBweV2::UpdateBandwidthEstimate(
     if (config_.lower_bound_by_acked_rate_factor > 0.0) {
       current_best_estimate_.loss_limited_bandwidth =
           std::max(current_best_estimate_.loss_limited_bandwidth,
-                   GetInstantLowerBound());
+                   lower_bound);
     }
   }
 
@@ -259,7 +279,7 @@ void LossBasedBweV2::UpdateBandwidthEstimate(
     // Ensure that acked rate is the lower bound of HOLD rate.
     if (config_.lower_bound_by_acked_rate_factor > 0.0) {
       last_hold_info_.rate =
-          std::max(GetInstantLowerBound(), last_hold_info_.rate);
+          std::max(lower_bound, last_hold_info_.rate);
     }
     // BWE is not allowed to increase above the HOLD rate. The purpose of
     // HOLD is to not immediately ramp up BWE to a rate that may cause loss.
@@ -320,6 +340,35 @@ void LossBasedBweV2::UpdateBandwidthEstimate(
                      config_.max_increase_factor);
     recovering_after_loss_timestamp_ = last_send_time_most_recent_observation_;
   }
+}
+
+void LossBasedBweV2::OnCleanAlrFeedback(
+    std::optional<DataRate> validated_probe) {
+  // A sparse screen may never fill a padding window. Repeatedly entering
+  // HOLD then doubles the wait up to 60 seconds even after loss stops.
+  // Require a whole window of clean observations, including any pending
+  // losses, before switching to periodic, single-step measurements.
+  if (!IsReady() || !IsInLossLimitedState() ||
+      (!validated_probe && last_hold_info_.duration <= kInitHoldDuration * 2) ||
+      num_observations_ < config_.observation_window_size ||
+      !partial_observation_.lost_packets.empty() ||
+      std::any_of(observations_.begin(), observations_.end(),
+                  [](const Observation& o) { return o.num_lost_packets > 0; }))
+    return;
+  auto& rate = loss_based_result_.bandwidth_estimate;
+  if (validated_probe && *validated_probe > rate) {
+    // A probe can raise the loss estimate by only one normal ramp-up step.
+    // Retain the observation history so fresh loss still takes effect.
+    rate = std::min({*validated_probe, rate * config_.max_increase_factor,
+                     max_bitrate_});
+    current_best_estimate_.loss_limited_bandwidth = rate;
+    last_hold_info_ = {Timestamp::MinusInfinity(), kInitHoldDuration,
+                       DataRate::PlusInfinity()};
+    last_padding_info_ = PaddingInfo();
+  } else if (!acknowledged_bitrate_ || *acknowledged_bitrate_ >= rate * 0.75) {
+    return;
+  }
+  loss_based_result_.state = LossBasedState::kIncreasing;
 }
 
 bool LossBasedBweV2::IsEstimateIncreasingWhenLossLimited(
@@ -556,7 +605,7 @@ double LossBasedBweV2::GetInherentLossUpperBound(DataRate bandwidth) const {
   }
 
   double inherent_loss_upper_bound =
-      config_.inherent_loss_upper_bound_offset +
+      config_.inherent_loss_upper_bound_offset + random_loss_allowance_ +
       config_.inherent_loss_upper_bound_bandwidth_balance / bandwidth;
   return std::min(inherent_loss_upper_bound, 1.0);
 }
@@ -645,12 +694,48 @@ DataRate LossBasedBweV2::GetInstantUpperBound() const {
   return cached_instant_upper_bound_.value_or(max_bitrate_);
 }
 
+double LossBasedBweV2::EstimateRandomLossAllowance() const {
+  // A rate-independent packet loss floor can dominate the byte-weighted
+  // limit on a sparse screen. Require several consecutive low-delay windows
+  // with dispersed loss. A queue, long feedback gap or burst cancels it.
+  int packets = 0, lost = 0, adjacent = 0, lossy_windows = 0;
+  for (int age = 0; age < std::min(num_observations_, 8); ++age) {
+    const auto& obs = observations_[(num_observations_ - age - 1) %
+                                   config_.observation_window_size];
+    if (!obs.uncongested) break;
+    packets += obs.num_packets;
+    lost += obs.num_lost_packets;
+    adjacent += obs.adjacent_losses;
+    if (obs.num_lost_packets) ++lossy_windows;
+  }
+  if (lossy_windows < 4 || packets < 100 || adjacent * 4 > lost)
+    return 0.0;
+  const double p = static_cast<double>(lost) / packets;
+  // A shallow bottleneck can lose every Nth packet with almost no RTT
+  // growth. Independent loss should also yield some adjacent losses when
+  // there are enough samples to expect several pairs.
+  if (p > 0.18 || (lost * p >= 4 && adjacent < lost * p * 0.25)) return 0.0;
+  // Use only half of a conservative lower bound. The delay estimate,
+  // acknowledged rate and loss-limited ramp-up still constrain the result.
+  const double lower = p - 2.0 * std::sqrt(p * (1.0 - p) / packets);
+  const double excess = std::max(
+      0.0, average_reported_loss_ratio_ - config_.instant_upper_bound_loss_offset);
+  return std::clamp(0.5 * lower, 0.0, std::min(0.04, 0.5 * excess));
+}
+
 void LossBasedBweV2::CalculateInstantUpperBound() {
   DataRate instant_limit = max_bitrate_;
-  if (average_reported_loss_ratio_ > config_.instant_upper_bound_loss_offset) {
-    instant_limit = config_.instant_upper_bound_bandwidth_balance /
-                    (average_reported_loss_ratio_ -
-                     config_.instant_upper_bound_loss_offset);
+  const double offset =
+      config_.instant_upper_bound_loss_offset + random_loss_allowance_;
+  const double excess = average_reported_loss_ratio_ - offset;
+  const auto balance = config_.instant_upper_bound_bandwidth_balance;
+  // Avoid converting a near-zero excess into an out-of-range integer
+  // rate, including before a finite application limit has been set.
+  const double ceiling = max_bitrate_.IsFinite()
+                             ? max_bitrate_.bps<double>()
+                             : static_cast<double>(std::numeric_limits<int64_t>::max());
+  if (excess > 0 && ceiling * excess > balance.bps<double>()) {
+    instant_limit = balance / excess;
   }
 
   cached_instant_upper_bound_ = instant_limit;
@@ -697,8 +782,26 @@ void LossBasedBweV2::NewtonsMethodUpdate(
   }
 }
 
+void LossBasedBweV2::CorrectPreviousLoss(int64_t sequence) {
+  // An overlapping feedback report can fill a gap just after a window
+  // closes. Correct that window before fitting the next one. Its packet
+  // count and total bytes already include the original transmission.
+  const auto it = previous_losses_.find(sequence);
+  if (it == previous_losses_.end()) return;
+  auto& previous = observations_[(num_observations_ - 1) % config_.observation_window_size];
+  if (sequence > 0 && previous_losses_.count(sequence - 1))
+    --previous.adjacent_losses;
+  if (sequence >= 0 && sequence < std::numeric_limits<int64_t>::max() &&
+      previous_losses_.count(sequence + 1))
+    --previous.adjacent_losses;
+  --previous.num_lost_packets;
+  ++previous.num_received_packets;
+  previous.lost_size -= it->second;
+  previous_losses_.erase(it);
+}
+
 bool LossBasedBweV2::PushBackObservation(
-    const std::vector<PacketResult>& packet_results) {
+    const std::vector<PacketResult>& packet_results, bool uncongested) {
   if (packet_results.empty()) {
     return false;
   }
@@ -707,9 +810,10 @@ bool LossBasedBweV2::PushBackObservation(
   Timestamp first_send_time = Timestamp::PlusInfinity();
   for (const PacketResult& packet : packet_results) {
     if (packet.IsReceived()) {
-      partial_observation_.lost_packets.erase(
-          packet.sent_packet.sequence_number);
-    } else {
+      if (!partial_observation_.lost_packets.erase(packet.sent_packet.sequence_number) &&
+          packet.previously_reported_lost)
+        CorrectPreviousLoss(packet.sent_packet.sequence_number);
+    } else if (!packet.previously_reported_lost) {
       partial_observation_.lost_packets.emplace(
           packet.sent_packet.sequence_number, packet.sent_packet.size);
     }
@@ -721,6 +825,9 @@ bool LossBasedBweV2::PushBackObservation(
     first_send_time = std::min(first_send_time, packet.sent_packet.send_time);
   }
 
+  // An all-correction report has no new send interval.
+  if (!last_send_time.IsFinite()) return false;
+  partial_observation_.uncongested &= uncongested;
   // This is the first packet report we have received.
   if (!IsValid(last_send_time_most_recent_observation_)) {
     last_send_time_most_recent_observation_ = first_send_time;
@@ -739,6 +846,8 @@ bool LossBasedBweV2::PushBackObservation(
   last_send_time_most_recent_observation_ = last_send_time;
 
   Observation observation;
+  observation.uncongested = partial_observation_.uncongested &&
+                            observation_duration <= TimeDelta::Millis(500);
   observation.num_packets = partial_observation_.num_packets;
   observation.num_lost_packets = partial_observation_.lost_packets.size();
   observation.num_received_packets =
@@ -747,13 +856,17 @@ bool LossBasedBweV2::PushBackObservation(
       GetSendingRate(partial_observation_.size / observation_duration);
   for (auto const& [key, packet_size] : partial_observation_.lost_packets) {
     observation.lost_size += packet_size;
+    if (key > 0 && partial_observation_.lost_packets.count(key - 1))
+      ++observation.adjacent_losses;
   }
   observation.size = partial_observation_.size;
   observation.id = num_observations_++;
   observations_[observation.id % config_.observation_window_size] = observation;
 
+  previous_losses_ = std::move(partial_observation_.lost_packets);
   partial_observation_ = PartialObservation();
   UpdateAverageReportedLossRatio();
+  random_loss_allowance_ = EstimateRandomLossAllowance();
   CalculateInstantUpperBound();
   return true;
 }

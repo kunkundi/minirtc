@@ -11,6 +11,7 @@
 #include "api/transport/network_types.h"
 #include "bitrate_limits.h"
 #include "delay_based_bwe.h"
+#include "delivery_rate_limiter.h"
 #include "lan_low_latency_policy.h"
 #include "packet_loss_tracker.h"
 #include "probe_bitrate_estimator.h"
@@ -41,12 +42,14 @@ class CongestionControl {
   void OnSentPacket(size_t bytes_sent, Timestamp at_time,
                     int probe_cluster_id = PacedPacketInfo::kNotAProbe,
                     bool is_video = false,
-                    DataSize data_in_flight = DataSize::Zero());
+                    DataSize data_in_flight = DataSize::Zero(),
+                    bool is_keyframe = false);
 
   void OnProbeCompleted(int cluster_id, int sent_packets, Timestamp at_time);
   void OnProbeAborted(int cluster_id, Timestamp at_time, const char* reason);
   void OnVideoSendPaused(bool paused, Timestamp at_time);
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
+  PacerConfig GetPacingRates(Timestamp at_time) const;
 
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,
                                     bool route_changed = false,
@@ -63,12 +66,13 @@ class CongestionControl {
   void ClampConstraints();
   std::vector<ProbeClusterConfig> ResetConstraints(
       TargetRateConstraints new_constraints);
-  PacerConfig GetPacingRates(Timestamp at_time) const;
+  void UpdateStartupPacing(Timestamp at_time, NetworkControlUpdate* update);
   void UpdatePacketLoss(Timestamp at_time);
   void ResetDirectFeedback();
 
  private:
   const RelayQosConfig relay_config_;
+  const bool wait_for_video_;
   const std::unique_ptr<ProbeController> probe_controller_;
 
   std::unique_ptr<SendSideBandwidthEstimation> bandwidth_estimation_;
@@ -105,12 +109,19 @@ class CongestionControl {
   LossBasedState last_loss_base_state_ = LossBasedState::kDelayBasedEstimate;
 
   uint8_t last_estimated_fraction_loss_ = 0;
+  Timestamp burst_hold_until_ = Timestamp::MinusInfinity();
+  Timestamp alr_queue_until_ = Timestamp::MinusInfinity();
+  DeliveryRateLimiter delivery_limiter_;
+  DataRate alr_pacing_limit_ = DataRate::PlusInfinity();
+  bool burst_hold_active_ = false;
   TimeDelta last_estimated_round_trip_time_ = TimeDelta::PlusInfinity();
   Timestamp last_feedback_time_ = Timestamp::MinusInfinity();
   TimeDelta last_wire_rtt_ = TimeDelta::PlusInfinity();
   TimeDelta direct_min_rtt_ = TimeDelta::PlusInfinity();
   Timestamp clean_direct_since_ = Timestamp::MinusInfinity();
   Timestamp last_video_send_ = Timestamp::MinusInfinity();
+  Timestamp first_video_send_ = Timestamp::MinusInfinity();
+  std::optional<DataRate> startup_pacing_limit_;
 
   bool previously_in_alr_ = false;
   bool last_reported_in_alr_ = false;

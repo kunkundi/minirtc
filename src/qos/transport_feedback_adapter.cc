@@ -113,6 +113,9 @@ int64_t TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_sen
   feedback.sent.size = DataSize::Bytes(packet_to_send.size() + overhead_bytes);
   feedback.sent.audio =
       packet_to_send.packet_type() == RtpPacketMediaType::kAudio;
+  feedback.sent.probe_padding =
+      packet_to_send.packet_type() == RtpPacketMediaType::kPadding &&
+      pacing_info.probe_cluster_id != PacedPacketInfo::kNotAProbe;
   feedback.network_route = network_route_;
   feedback.sent.pacing_info = pacing_info;
   feedback.ssrc = packet_to_send.Ssrc();

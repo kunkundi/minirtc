@@ -119,6 +119,9 @@ struct SentPacket {
   PacedPacketInfo pacing_info;
   // True if the packet is an audio packet, false for video, padding, RTX etc.
   bool audio = false;
+  // Locally generated padding used only to measure a probe cluster. Media
+  // carried by the same cluster still contributes to sustained loss.
+  bool probe_padding = false;
   // Transport independent sequence number, any tracked packet should have a
   // sequence number that is unique over the whole call and increasing by 1 for
   // each packet.

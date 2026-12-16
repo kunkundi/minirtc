@@ -265,10 +265,14 @@ void SendSideBandwidthEstimation::SetAcknowledgedRate(
 
 void SendSideBandwidthEstimation::UpdateLossBasedEstimator(
     const TransportPacketsFeedback& report,
-    BandwidthUsage /*delay_detector_state*/,
-    std::optional<DataRate> /*probe_bitrate*/, bool in_alr) {
-  loss_based_bwe_->UpdateBandwidthEstimate(report.packet_feedbacks,
-                                           delay_based_limit_, in_alr);
+    bool clean_alr, std::optional<DataRate> validated_probe, bool in_alr,
+    bool uncongested) {
+  if (!report.packet_feedbacks.empty())
+    loss_based_bwe_->UpdateBandwidthEstimate(report.packet_feedbacks,
+                                             delay_based_limit_, in_alr,
+                                             uncongested);
+  if (clean_alr || validated_probe)
+    loss_based_bwe_->OnCleanAlrFeedback(validated_probe);
   UpdateEstimate(report.feedback_time);
 }
 
