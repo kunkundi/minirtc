@@ -100,8 +100,8 @@ int NvidiaVideoEncoder::Init(const MediaCodecConfig& config) {
   return InitBackend(config, false);
 }
 
-bool NvidiaVideoEncoder::IsDesktopHevc() const {
-  return codec_ == VideoCodecType::H265 &&
+bool NvidiaVideoEncoder::UsesDesktopFrameBudget() const {
+  return (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265) &&
          initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
 }
 
@@ -117,15 +117,12 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
   max_delta_qp_ = kMotionDeltaQp;
   last_input_ms_ = -1;
   idle_signature_.reset();
-  // Always the fastest preset with the ultra-low-latency tuning. The preset is
-  // not a latency/quality dial we can afford to move: P7 (the tier that a
-  // resolution-preferring degradation setting used to select) is tuned for
-  // offline transcoding and measured 19 ms inside EncodeFrame for a single 4K
-  // frame on an RTX 3070, against a 16.7 ms budget at 60 fps, which cost a
-  // quarter of the captured frames at encode-queue admission. Quality is traded
-  // through bitrate and QP instead, which is the knob that matches the real
-  // constraint, and screen content gains little from the slower tiers anyway.
-  preset_guid_ = NV_ENC_PRESET_P1_GUID;
+  // P2 preserves more scrolling text at a given AVC bitrate. Keep P1 for
+  // high refresh rates, where even a small increase in encode time can
+  // cause the capture queue to drop frames.
+  const bool use_p2 = codec_ == VideoCodecType::H264 &&
+                      config.UseDesktopRealtimeRateControl() && max_fps_ <= 60;
+  preset_guid_ = use_p2 ? NV_ENC_PRESET_P2_GUID : NV_ENC_PRESET_P1_GUID;
   tuning_info_ = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
   try {
@@ -149,7 +146,8 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       if (cuDeviceGet_ld(&cuda_device_, index_of_gpu_) != CUDA_SUCCESS) return -1;
       char device_name[80]{};
       cuDeviceGetName_ld(device_name, sizeof(device_name), cuda_device_);
-      LOG_INFO("{} using [{}], preset P1, ultra-low latency", GetEncoderName(), device_name);
+      LOG_INFO("{} using [{}], preset {}, ultra-low latency", GetEncoderName(),
+               device_name, use_p2 ? "P2" : "P1");
       if (cuCtxCreate_ld(&cuda_context_, 0, cuda_device_) != CUDA_SUCCESS) return -1;
 
       encoder_ = new NvEncoderCuda(cuda_context_, frame_width_, frame_height_,
@@ -214,9 +212,9 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     if (desktop) {
       encodeConfig.rcParams.multiPass = single_pass ? NV_ENC_MULTI_PASS_DISABLED
                                                    : NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
-      LOG_INFO("{}: {} for desktop {}x{} at {} fps", GetEncoderName(),
+      LOG_INFO("{}: {} for desktop {}x{} at {} fps, preset {}", GetEncoderName(),
                single_pass ? "single-pass CBR" : "two-pass CBR (quarter resolution)",
-               frame_width_, frame_height_, max_fps_);
+               frame_width_, frame_height_, max_fps_, use_p2 ? "P2" : "P1");
     }
     encodeConfig.rcParams.enableAQ = single_pass ? 0 : 1;
     encodeConfig.rcParams.aqStrength = single_pass ? 0 : 8;
@@ -235,11 +233,11 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     encodeConfig.rcParams.vbvBufferSize = 0;
     encodeConfig.rcParams.maxBitRate = average_bitrate_;
     encodeConfig.rcParams.vbvInitialDelay = 0;
-    if (IsDesktopHevc()) {
+    if (UsesDesktopFrameBudget()) {
       // At 4K the normal 35/37 caps force even CBR to spend hundreds of
       // milliseconds on a single refresh or scroll. Allow transient higher
       // QP, retaining a quality bound while subsequent deltas refine text.
-      encodeConfig.rcParams.maxQP.qpIntra = 45;
+      encodeConfig.rcParams.maxQP.qpIntra = codec_ == VideoCodecType::H264 ? 44 : 45;
       encodeConfig.rcParams.maxQP.qpInterP = max_delta_qp_;
       ConfigureDesktopBuffer(encodeConfig.rcParams);
     }
@@ -409,7 +407,7 @@ int NvidiaVideoEncoder::EncodeHardware(
   }
 
   const bool key_frame = next_frame_is_key_ || seq_ % key_frame_interval_ == 0;
-  if (IsDesktopHevc()) UpdateDesktopDetail(raw_frame, key_frame);
+  if (UsesDesktopFrameBudget()) UpdateDesktopDetail(raw_frame, key_frame);
   const VideoFrameType frame_type =
       key_frame ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta;
 
@@ -581,7 +579,7 @@ int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
   init_params.frameRateNum = fps;
   encode_config.rcParams.averageBitRate = bitrate;
   encode_config.rcParams.maxBitRate = bitrate;
-  if (IsDesktopHevc()) {
+  if (UsesDesktopFrameBudget()) {
     encode_config.rcParams.maxQP.qpInterP = max_delta_qp;
     ConfigureDesktopBuffer(encode_config.rcParams);
   }
@@ -600,16 +598,16 @@ int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
 }
 
 bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates() const {
-  return fallback_ ? fallback_->SupportsInputFrameRateUpdates() : IsDesktopHevc();
+  return fallback_ ? fallback_->SupportsInputFrameRateUpdates() : UsesDesktopFrameBudget();
 }
 
 bool NvidiaVideoEncoder::PrefersAdmissionFrameRate() const {
-  return fallback_ ? fallback_->PrefersAdmissionFrameRate() : IsDesktopHevc();
+  return fallback_ ? fallback_->PrefersAdmissionFrameRate() : UsesDesktopFrameBudget();
 }
 
 int NvidiaVideoEncoder::SetInputFrameRate(int fps) {
   if (fallback_) return fallback_->SetInputFrameRate(fps);
-  if (!encoder_ || !IsDesktopHevc() || fps <= 0) return -1;
+  if (!encoder_ || !UsesDesktopFrameBudget() || fps <= 0) return -1;
   // A temporary admission dip must not give a single picture the budget
   // of a long idle interval when motion resumes.
   const uint32_t rate = std::min(initial_config_.max_frame_rate, std::max(30, fps));
@@ -617,10 +615,14 @@ int NvidiaVideoEncoder::SetInputFrameRate(int fps) {
 }
 
 int NvidiaVideoEncoder::DesktopDeltaFrameRate(int media_bps) const {
-  if (codec_ != VideoCodecType::H265 || std::atomic_load(&fallback_)) return 0;
-  // A screen delta can reuse most of the previous picture. At 1.2 Mbps,
-  // allow 30 updates/s (5 kB each), scaling down with the allocation.
-  return std::min(30, media_bps / 40000);
+  // The transport checks screen content and path health before calling.
+  // Read only immutable codec state and the published fallback here.
+  if (std::atomic_load(&fallback_)) return 0;
+  // Reserve more bits for scrolling text in AVC. At 30 updates/s the
+  // nominal delta budgets are 1.8 Mbps for AVC and 1.2 Mbps for HEVC.
+  if (codec_ == VideoCodecType::H264) return std::min(30, media_bps / 60000);
+  if (codec_ == VideoCodecType::H265) return std::min(30, media_bps / 40000);
+  return 0;
 }
 
 #ifdef _WIN32

@@ -101,7 +101,7 @@ class NvidiaVideoEncoder : public MediaCodec {
                      const std::function<int(const EncodedFrame&)>& callback);
   int InitBackend(const MediaCodecConfig& config, bool use_directx);
   int ReconfigureRate(uint32_t bitrate, uint32_t fps, uint32_t max_delta_qp);
-  bool IsDesktopHevc() const;
+  bool UsesDesktopFrameBudget() const;
   void UpdateDesktopDetail(const RawFrame& frame, bool key_frame);
   MediaCodecConfig CurrentConfig(unsigned width, unsigned height) const;
   void ReleaseEncoderResources();

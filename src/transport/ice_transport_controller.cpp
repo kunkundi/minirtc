@@ -1403,11 +1403,12 @@ bool IceTransportController::PrepareStartupKeyframe(
     if (resolution_adapter_->GetStartupResolution(context->source_width,
                                                   context->source_height,
                                                   &width, &height) == 0) {
-      // Continuous scrolling can keep a 720p startup stream below the QP
-      // threshold for an upgrade. On direct LAN, start up to 1080p if the
-      // balanced HEVC budget permits it. Weak-path limits take precedence
-      // above, and the first IDR still has to fit the recovery budget.
-      if (high_detail && host_direct_path_state_.load() == 1) {
+      // Continuous scrolling can stall a 720p stream's first upgrade. The
+      // first capture precedes encoder creation, so use the negotiated AVC
+      // hardware preference and its normal resolution and IDR budgets.
+      const bool high_detail_avc = video_codec_type_ == VideoCodecType::H264 &&
+          video_codec_hardware_ && video_quality_ == MiniRtcVideoQualityHigh;
+      if ((high_detail || high_detail_avc) && host_direct_path_state_.load() == 1) {
         int mapped_width = 0, mapped_height = 0;
         if (resolution_adapter_->GetResolution(
                 static_cast<int>(frame_bitrate), context->source_width,
@@ -2050,9 +2051,19 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         context->resolution_upgrade_probe_sample_count, probe_duration_ms);
     const int probe_capture_rate = VideoAdaptationPolicy::FrameRateForWindow(
         probe_capture_samples, probe_duration_ms);
-    const int required_fps = VideoAdaptationPolicy::RequiredUpgradeFrameRate(
+    int required_fps = VideoAdaptationPolicy::RequiredUpgradeFrameRate(
         minimum_upgrade_frame_rate, balanced_screen_content, probe_capture_samples,
         probe_duration_ms);
+    // The capture counter advances before the encoder finishes. At the
+    // balanced floor, allow the same single in-flight frame as sparse
+    // input instead of forcing a second resize IDR on a healthy LAN.
+    if (balanced && h264_screen && host_direct_path_state_.load() == 1 &&
+        probe_capture_rate == minimum_upgrade_frame_rate &&
+        probe_capture_samples == context->resolution_upgrade_probe_sample_count + 1 &&
+        !frame_health.pacer_rejection_high && !frame_health.encode_queue_drop_high &&
+        context->p95_encode_queue_delay_ms < frame_budget_ms) {
+      required_fps = std::max(1, required_fps - 1);
+    }
     const bool probe_backlogged =
         (h264_screen && (sustained_high_pacer_rejection || sustained_high_encode_queue_drop)) ||
         (required_fps < minimum_upgrade_frame_rate && sustained_encode_backlog) ||
@@ -2300,7 +2311,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     // Avoid a resize IDR (and a second one on rollback) for a small
     // bandwidth fluctuation. Keep native and previously delivered sizes
     // eligible even when the last step is small.
-    if (resolution_adapter_->IsHighDetailBalancedHevc() && !keyframe_recovery &&
+    if ((resolution_adapter_->IsHighDetailBalancedHevc() ||
+         (balanced && h264_screen && video_quality_ == MiniRtcVideoQualityHigh)) &&
+        !keyframe_recovery &&
         host_direct_path_state_.load() == 1 &&
         (nw != context->source_width || nh != context->source_height) &&
         !VideoAdaptationPolicy::IsMeaningfulBandwidthDownscale(
