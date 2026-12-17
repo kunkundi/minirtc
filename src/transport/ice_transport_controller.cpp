@@ -1403,6 +1403,20 @@ bool IceTransportController::PrepareStartupKeyframe(
     if (resolution_adapter_->GetStartupResolution(context->source_width,
                                                   context->source_height,
                                                   &width, &height) == 0) {
+      // Continuous scrolling can keep a 720p startup stream below the QP
+      // threshold for an upgrade. On direct LAN, start up to 1080p if the
+      // balanced HEVC budget permits it. Weak-path limits take precedence
+      // above, and the first IDR still has to fit the recovery budget.
+      if (high_detail && host_direct_path_state_.load() == 1) {
+        int mapped_width = 0, mapped_height = 0;
+        if (resolution_adapter_->GetResolution(
+                static_cast<int>(frame_bitrate), context->source_width,
+                context->source_height, &mapped_width, &mapped_height) == 0 &&
+            mapped_width > width && mapped_height > height) {
+          std::tie(width, height) = FitVideoResolution(
+              mapped_width, mapped_height, 0, 0, context->encoder_limits, 1920 * 1080);
+        }
+      }
       // Preserve a working HEVC encoder on a live switch.
       if (!high_detail || !context->video_settings_generation ||
           !IsStreamActive(*context, now_ms, /*include_capture=*/false) ||
@@ -2281,6 +2295,16 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       std::tie(nw, nh) = FitVideoResolution(nw, nh, bw * 2, bh * 2);
     }
     if (nw * nh <= bw * bh) {
+      return;
+    }
+    // Avoid a resize IDR (and a second one on rollback) for a small
+    // bandwidth fluctuation. Keep native and previously delivered sizes
+    // eligible even when the last step is small.
+    if (resolution_adapter_->IsHighDetailBalancedHevc() && !keyframe_recovery &&
+        host_direct_path_state_.load() == 1 &&
+        (nw != context->source_width || nh != context->source_height) &&
+        !VideoAdaptationPolicy::IsMeaningfulBandwidthDownscale(
+            int64_t(nw) * nh, int64_t(bw) * bh)) {
       return;
     }
     if (!context->encoded_frame_rate_ready ||
@@ -5085,8 +5109,13 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
               video_network_estimate_->round_trip_time <= TimeDelta::Millis(75) &&
               backlog.remaining <= TimeDelta::Millis(20);
         }
-        delta_fps = context->video_rate_control.DeltaFrameRateForBudget(
-            now_ms, VideoAdaptationPolicy::DeltaFrameBudget(media_bps, loss, short_repairs));
+        const int delta_budget =
+            VideoAdaptationPolicy::DeltaFrameBudget(media_bps, loss, short_repairs);
+        delta_fps = context->video_rate_control.DeltaFrameRateForBudget(now_ms, delta_budget);
+        if (context->codec && host_direct_path_state_.load() == 1 &&
+            video_network_estimate_->round_trip_time <= TimeDelta::Millis(75)) {
+          delta_fps = std::max(delta_fps, context->codec->DesktopDeltaFrameRate(delta_budget));
+        }
       }
       context->admission_frame_rate = resolution_adapter_->FrameRateForBudget(
           media_bps, context->source_width, context->source_height,

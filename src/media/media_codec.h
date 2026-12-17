@@ -190,6 +190,11 @@ class MediaCodec {
   virtual bool PrefersAdmissionFrameRate() const { return false; }
   virtual int SetInputFrameRate(int frame_rate) { return -1; }
 
+  // Optional cadence for desktop deltas when a codec can constrain bursts.
+  // Queried on the transport thread concurrently with Encode(). Zero leaves
+  // the resolution adapter's normal estimate in control.
+  virtual int DesktopDeltaFrameRate(int media_bps) const { return 0; }
+
   virtual bool SupportsDynamicEncodingSpeedPriority() const { return false; }
 
   virtual bool SupportsNativeFrameInput(

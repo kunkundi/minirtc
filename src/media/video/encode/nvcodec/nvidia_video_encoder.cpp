@@ -1,5 +1,6 @@
 #include "nvidia_video_encoder.h"
 
+#include <algorithm>
 #include <chrono>
 
 #include "log.h"
@@ -12,6 +13,36 @@
 // #define SAVE_ENCODED_H264_STREAM
 
 namespace minirtc {
+namespace {
+
+void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc) {
+  // Keep the VBV near the desktop refresh allowance (180 ms), including
+  // after a bandwidth cut. NVENC expresses both values in bits.
+  rc.vbvBufferSize = std::max(1u, rc.averageBitRate / 6);
+  rc.vbvInitialDelay = rc.vbvBufferSize;
+}
+
+// Only sampled at idle cadence. A change vetoes refinement before the first
+// scroll after a pause. Never read back a GPU surface for this hint.
+uint64_t IdleSignature(const RawFrame& frame) {
+  const uint8_t* y = frame.Buffer();
+  size_t stride = frame.Width();
+  if (const auto* native = frame.NativeFrame()) {
+    if (native->type != MiniRtcNativeVideoFrameCpuNv12)
+      return reinterpret_cast<uintptr_t>(native->owner);
+    y = native->payload.cpu_nv12.y_plane;
+    stride = native->payload.cpu_nv12.y_stride;
+  }
+  uint64_t hash = 0;
+  for (int row = 0; row < 18; ++row) {
+    const auto* line = y + (row * frame.Height() / 18) * stride;
+    for (int col = 0; col < 32; ++col)
+      hash = hash * 131 + line[col * frame.Width() / 32];
+  }
+  return hash;
+}
+
+}  // namespace
 
 NvidiaVideoEncoder::NvidiaVideoEncoder(std::shared_ptr<SystemClock> clock,
                                      VideoCodecType codec)
@@ -69,6 +100,11 @@ int NvidiaVideoEncoder::Init(const MediaCodecConfig& config) {
   return InitBackend(config, false);
 }
 
+bool NvidiaVideoEncoder::IsDesktopHevc() const {
+  return codec_ == VideoCodecType::H265 &&
+         initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
+}
+
 int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
                                     [[maybe_unused]] bool use_directx) {
   frame_width_ = config.init_width;
@@ -78,6 +114,9 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
   average_bitrate_ = ClampEncoderTargetBitrate(
       config.average_bitrate, static_cast<int>(max_bitrate_));
   max_fps_ = config.max_frame_rate;
+  max_delta_qp_ = kMotionDeltaQp;
+  last_input_ms_ = -1;
+  idle_signature_.reset();
   // Always the fastest preset with the ultra-low-latency tuning. The preset is
   // not a latency/quality dial we can afford to move: P7 (the tier that a
   // resolution-preferring degradation setting used to select) is tuned for
@@ -193,11 +232,17 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     encodeConfig.rcParams.maxQP.qpInterB = 40;
 
     encodeConfig.rcParams.averageBitRate = average_bitrate_;
-    // use the default VBV buffer size
     encodeConfig.rcParams.vbvBufferSize = 0;
     encodeConfig.rcParams.maxBitRate = average_bitrate_;
-    // use the default VBV initial delay
     encodeConfig.rcParams.vbvInitialDelay = 0;
+    if (IsDesktopHevc()) {
+      // At 4K the normal 35/37 caps force even CBR to spend hundreds of
+      // milliseconds on a single refresh or scroll. Allow transient higher
+      // QP, retaining a quality bound while subsequent deltas refine text.
+      encodeConfig.rcParams.maxQP.qpIntra = 45;
+      encodeConfig.rcParams.maxQP.qpInterP = max_delta_qp_;
+      ConfigureDesktopBuffer(encodeConfig.rcParams);
+    }
     encodeConfig.rcParams.enableLookahead = 0;
     if (codec_ == VideoCodecType::AV1) {
       // Bound the sequence's advertised maximum dimensions and level to this
@@ -364,6 +409,7 @@ int NvidiaVideoEncoder::EncodeHardware(
   }
 
   const bool key_frame = next_frame_is_key_ || seq_ % key_frame_interval_ == 0;
+  if (IsDesktopHevc()) UpdateDesktopDetail(raw_frame, key_frame);
   const VideoFrameType frame_type =
       key_frame ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta;
 
@@ -496,8 +542,34 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
     LOG_WARN("NVENC target bitrate clamped: requested={} max={}", bitrate,
              max_bitrate_);
   }
-  average_bitrate_ = target_bitrate;
+  return ReconfigureRate(target_bitrate, max_fps_, max_delta_qp_);
+}
 
+void NvidiaVideoEncoder::UpdateDesktopDetail(const RawFrame& frame, bool key_frame) {
+  // A static screen gets only one repeat per second. Refine it in small
+  // steps so the delta stays within the receiver's repair window. Resume
+  // normal rate control immediately on motion, a refresh or a budget cut.
+  const int64_t now_ms = clock_->CurrentTimeMs();
+  uint32_t qp = kMotionDeltaQp;
+  if (!key_frame && last_input_ms_ >= 0 && now_ms - last_input_ms_ >= 500 &&
+      average_bitrate_ >= MINIRTC_MIN_BITRATE && !encoded_packets_.empty()) {
+    const uint64_t signature = IdleSignature(frame);
+    if (idle_signature_ == signature) {
+      qp = max_delta_qp_;
+      // Allow another step after spending at most 1/15 s of media.
+      if (encoded_packets_.back().size() <= average_bitrate_ / (8 * 15))
+        qp = std::max(36u, qp - 2);
+    }
+    idle_signature_ = signature;
+  } else {
+    idle_signature_.reset();
+  }
+  last_input_ms_ = now_ms;
+  if (qp != max_delta_qp_) ReconfigureRate(average_bitrate_, max_fps_, qp);
+}
+
+int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
+                                        uint32_t max_delta_qp) {
   NV_ENC_RECONFIGURE_PARAMS reconfig_params;
   memset(&reconfig_params, 0, sizeof(reconfig_params));
   reconfig_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
@@ -506,26 +578,52 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
   init_params.encodeConfig = &encode_config;
   encoder_->GetInitializeParams(&init_params);
   init_params.frameRateDen = 1;
-  init_params.frameRateNum = init_params.frameRateDen * max_fps_;
-  init_params.encodeConfig->rcParams.averageBitRate = target_bitrate;
-  init_params.encodeConfig->rcParams.maxBitRate = target_bitrate;
+  init_params.frameRateNum = fps;
+  encode_config.rcParams.averageBitRate = bitrate;
+  encode_config.rcParams.maxBitRate = bitrate;
+  if (IsDesktopHevc()) {
+    encode_config.rcParams.maxQP.qpInterP = max_delta_qp;
+    ConfigureDesktopBuffer(encode_config.rcParams);
+  }
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.forceIDR = 0;
   try {
-    return encoder_->Reconfigure(&reconfig_params) ? 0 : -1;
+    if (!encoder_->Reconfigure(&reconfig_params)) return -1;
+    average_bitrate_ = bitrate;
+    max_fps_ = fps;
+    max_delta_qp_ = max_delta_qp;
+    return 0;
   } catch (const NVENCException& error) {
-    LOG_WARN("NVENC bitrate reconfiguration failed: {}", error.what());
+    LOG_WARN("NVENC rate reconfiguration failed: {}", error.what());
     return -1;
   }
 }
 
-#ifdef _WIN32
 bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates() const {
-  return fallback_ && fallback_->SupportsInputFrameRateUpdates();
+  return fallback_ ? fallback_->SupportsInputFrameRateUpdates() : IsDesktopHevc();
 }
+
+bool NvidiaVideoEncoder::PrefersAdmissionFrameRate() const {
+  return fallback_ ? fallback_->PrefersAdmissionFrameRate() : IsDesktopHevc();
+}
+
 int NvidiaVideoEncoder::SetInputFrameRate(int fps) {
-  return fallback_ ? fallback_->SetInputFrameRate(fps) : -1;
+  if (fallback_) return fallback_->SetInputFrameRate(fps);
+  if (!encoder_ || !IsDesktopHevc() || fps <= 0) return -1;
+  // A temporary admission dip must not give a single picture the budget
+  // of a long idle interval when motion resumes.
+  const uint32_t rate = std::min(initial_config_.max_frame_rate, std::max(30, fps));
+  return rate == max_fps_ ? 0 : ReconfigureRate(average_bitrate_, rate, max_delta_qp_);
 }
+
+int NvidiaVideoEncoder::DesktopDeltaFrameRate(int media_bps) const {
+  if (codec_ != VideoCodecType::H265 || std::atomic_load(&fallback_)) return 0;
+  // A screen delta can reuse most of the previous picture. At 1.2 Mbps,
+  // allow 30 updates/s (5 kB each), scaling down with the allocation.
+  return std::min(30, media_bps / 40000);
+}
+
+#ifdef _WIN32
 int NvidiaVideoEncoder::SetTargetFrameRate(int fps) {
   return fallback_ ? fallback_->SetTargetFrameRate(fps) : -1;
 }

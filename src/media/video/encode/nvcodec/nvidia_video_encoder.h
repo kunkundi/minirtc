@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "NvEncoderCuda.h"
 #include "av1_temporal_unit.h"
@@ -36,11 +37,13 @@ class NvidiaVideoEncoder : public MediaCodec {
     auto fallback = std::atomic_load(&fallback_);
     return fallback && fallback->HasPersistentHevcTimeout();
   }
-  bool SupportsInputFrameRateUpdates() const override;
-  int SetInputFrameRate(int fps) override;
   int SetTargetFrameRate(int fps) override;
 #endif
 
+  bool SupportsInputFrameRateUpdates() const override;
+  bool PrefersAdmissionFrameRate() const override;
+  int SetInputFrameRate(int fps) override;
+  int DesktopDeltaFrameRate(int media_bps) const override;
   int SetTargetBitrate(int bitrate) override;
 
   bool SupportsNativeFrameInput(
@@ -97,6 +100,9 @@ class NvidiaVideoEncoder : public MediaCodec {
   int EncodeHardware(const RawFrame& frame,
                      const std::function<int(const EncodedFrame&)>& callback);
   int InitBackend(const MediaCodecConfig& config, bool use_directx);
+  int ReconfigureRate(uint32_t bitrate, uint32_t fps, uint32_t max_delta_qp);
+  bool IsDesktopHevc() const;
+  void UpdateDesktopDetail(const RawFrame& frame, bool key_frame);
   MediaCodecConfig CurrentConfig(unsigned width, unsigned height) const;
   void ReleaseEncoderResources();
   int ResetEncodeResolution(unsigned int width, unsigned int height);
@@ -135,6 +141,10 @@ class NvidiaVideoEncoder : public MediaCodec {
   uint32_t average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
   uint32_t max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   uint32_t max_fps_ = 60;
+  static constexpr uint32_t kMotionDeltaQp = 46;
+  uint32_t max_delta_qp_ = kMotionDeltaQp;
+  int64_t last_input_ms_ = -1;
+  std::optional<uint64_t> idle_signature_;
   MediaCodecConfig initial_config_;
   NvEncoder* encoder_ = nullptr;
   std::shared_ptr<MediaCodec> fallback_;  // Published to the stats thread.

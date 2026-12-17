@@ -127,6 +127,14 @@ class WindowsCaptureEncoder final : public MediaCodec {
     auto active = Active();
     return active && active->SupportsInputFrameRateUpdates();
   }
+  bool PrefersAdmissionFrameRate() const override {
+    auto active = Active();
+    return active && active->PrefersAdmissionFrameRate();
+  }
+  int DesktopDeltaFrameRate(int media_bps) const override {
+    auto active = Active();
+    return active ? active->DesktopDeltaFrameRate(media_bps) : 0;
+  }
   bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override {
     auto active = Active();
     return active && active->SupportsNativeFrameInput(type);
