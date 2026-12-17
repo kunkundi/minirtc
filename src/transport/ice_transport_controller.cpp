@@ -103,8 +103,12 @@ IceTransportController::IceTransportController(
   media_config_.video_content_type = video_content_type;
   if (video_content_type == MiniRtcVideoContentTypeScreenContent)
     media_config_.max_bitrate = kMaxScreenEncoderBitrateBps;
+  // One auto policy: the three legacy preference values no longer select
+  // different algorithms. Treat every connection as WebRTC-style Balanced
+  // (adapt resolution and frame rate together) for a clear and fluid stream.
+  (void)video_degradation_preference;
   media_config_.video_degradation_preference =
-      video_degradation_preference;
+      MiniRtcVideoDegradationPreferenceBalanced;
 }
 
 IceTransportController::~IceTransportController() {
@@ -3625,6 +3629,9 @@ int IceTransportController::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {
   if (!is_running_.load() || !task_queue_encode_) return -1;
+  // Legacy control messages still carry a preference. Collapse it to the
+  // single Balanced auto policy so every client gets the same behavior.
+  preference = MiniRtcVideoDegradationPreferenceBalanced;
   {
     std::shared_lock lock(stream_senders_mutex_);
     // Bandwidth/audio-only subscriptions do not need an encode-queue round

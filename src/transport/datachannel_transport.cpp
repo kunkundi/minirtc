@@ -73,7 +73,9 @@ void DataChannelTransport::SetVideoConfig(
   video_frame_rate_limit_ = media_config_.max_frame_rate;
   media_config_.video_content_type = video_content_type;
   media_config_.desktop_realtime_rate_control = desktop_realtime_rate_control;
-  media_config_.video_degradation_preference = video_degradation_preference;
+  (void)video_degradation_preference;
+  media_config_.video_degradation_preference =
+      MiniRtcVideoDegradationPreferenceBalanced;
   media_config_.max_bitrate = video_content_type == MiniRtcVideoContentTypeScreenContent
       ? kMaxScreenEncoderBitrateBps : kDefaultMaxEncoderBitrateBps;
   media_config_.init_bitrate = media_config_.average_bitrate =
@@ -95,9 +97,9 @@ int DataChannelTransport::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {
   if (quality < MiniRtcVideoQualityLow || quality > MiniRtcVideoQualityHigh ||
-      !minirtc::IsLiveVideoFrameRate(frame_rate) ||
-      preference > MiniRtcVideoDegradationPreferenceBalanced)
+      !minirtc::IsLiveVideoFrameRate(frame_rate))
     return -1;
+  preference = MiniRtcVideoDegradationPreferenceBalanced;
   std::future<int> result;
   {
     std::lock_guard settings_lock(video_settings_mutex_);
