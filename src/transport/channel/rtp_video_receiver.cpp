@@ -114,6 +114,9 @@ RtpVideoReceiver::RtpVideoReceiver(std::shared_ptr<SystemClock> clock,
 RtpVideoReceiver::~RtpVideoReceiver() {
   StopRtcp();
   Stop();
+  // Join the standalone worker that captures this before tearing down
+  // receiver state. Other screens retain their shared feedback worker.
+  feedback_.reset();
   MaybeLogRecoveryStats(true);
 
   SSRCManager::Instance().DeleteSsrc(ssrc_);
