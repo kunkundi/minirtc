@@ -141,6 +141,7 @@ class NvidiaVideoEncoder : public MediaCodec {
   uint32_t average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
   uint32_t max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   uint32_t max_fps_ = 60;
+  uint32_t admission_fps_ = 60;
   static constexpr uint32_t kMotionDeltaQp = 46;
   uint32_t max_delta_qp_ = kMotionDeltaQp;
   int64_t last_input_ms_ = -1;

@@ -113,7 +113,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
   max_bitrate_ = config.max_bitrate;
   average_bitrate_ = ClampEncoderTargetBitrate(
       config.average_bitrate, static_cast<int>(max_bitrate_));
-  max_fps_ = config.max_frame_rate;
+  admission_fps_ = max_fps_ = config.max_frame_rate;
   max_delta_qp_ = kMotionDeltaQp;
   last_input_ms_ = -1;
   idle_signature_.reset();
@@ -544,13 +544,30 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
 }
 
 void NvidiaVideoEncoder::UpdateDesktopDetail(const RawFrame& frame, bool key_frame) {
-  // A static screen gets only one repeat per second. Refine it in small
-  // steps so the delta stays within the receiver's repair window. Resume
-  // normal rate control immediately on motion, a refresh or a budget cut.
   const int64_t now_ms = clock_->CurrentTimeMs();
+  const int64_t interval_ms = now_ms - last_input_ms_;
+  const bool can_refine = !key_frame && last_input_ms_ >= 0 &&
+      average_bitrate_ >= MINIRTC_MIN_BITRATE && !encoded_packets_.empty();
+  uint32_t fps = admission_fps_;
   uint32_t qp = kMotionDeltaQp;
-  if (!key_frame && last_input_ms_ >= 0 && now_ms - last_input_ms_ >= 500 &&
-      average_bitrate_ >= MINIRTC_MIN_BITRATE && !encoded_packets_.empty()) {
+  if (can_refine && codec_ == VideoCodecType::H264 &&
+      initial_config_.video_degradation_preference ==
+          MiniRtcVideoDegradationPreferenceMaintainResolution &&
+      interval_ms >= 65) {
+    // A console can update at 8-15 Hz without ever becoming idle. Budget
+    // at most 100 ms of media per update, in two steps to absorb jitter.
+    // This changes NVENC's bit allocation, not capture or frame admission.
+    const uint32_t budget_fps = interval_ms >= 100 ? 10 : 15;
+    fps = std::min(fps, budget_fps);
+    // Help coarse text recover after a small delta. Release the cap once
+    // detail returns so the next large change can still compress freely.
+    if (!encoded_packet_qps_.empty() && encoded_packet_qps_.back() >= 40 &&
+        encoded_packets_.back().size() <= average_bitrate_ / (8 * budget_fps))
+      qp = 40;
+  }
+  if (can_refine && interval_ms >= 500) {
+    // A static screen gets only one repeat per second. Verify it is
+    // unchanged before spending more bits on the next repeat.
     const uint64_t signature = IdleSignature(frame);
     if (idle_signature_ == signature) {
       qp = max_delta_qp_;
@@ -563,7 +580,8 @@ void NvidiaVideoEncoder::UpdateDesktopDetail(const RawFrame& frame, bool key_fra
     idle_signature_.reset();
   }
   last_input_ms_ = now_ms;
-  if (qp != max_delta_qp_) ReconfigureRate(average_bitrate_, max_fps_, qp);
+  if (fps != max_fps_ || qp != max_delta_qp_)
+    ReconfigureRate(average_bitrate_, fps, qp);
 }
 
 int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
@@ -611,7 +629,11 @@ int NvidiaVideoEncoder::SetInputFrameRate(int fps) {
   // A temporary admission dip must not give a single picture the budget
   // of a long idle interval when motion resumes.
   const uint32_t rate = std::min(initial_config_.max_frame_rate, std::max(30, fps));
-  return rate == max_fps_ ? 0 : ReconfigureRate(average_bitrate_, rate, max_delta_qp_);
+  if (rate == admission_fps_) return 0;
+  if (rate != max_fps_ && ReconfigureRate(average_bitrate_, rate, max_delta_qp_) != 0)
+    return -1;
+  admission_fps_ = rate;
+  return 0;
 }
 
 int NvidiaVideoEncoder::DesktopDeltaFrameRate(int media_bps) const {
