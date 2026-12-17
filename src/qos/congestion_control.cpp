@@ -937,11 +937,11 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
 
   const auto stable_target_rate = std::min(
       bandwidth_estimation_->GetEstimatedLinkCapacity(), pushback_target_rate);
-  const bool fresh_lan_feedback =
+  const bool fresh_feedback =
       last_feedback_time_.IsFinite() && at_time >= last_feedback_time_ &&
       at_time - last_feedback_time_ <= LanLowLatencyPolicy::kMaxFeedbackAge;
   const TimeDelta lan_wire_rtt =
-      fresh_lan_feedback ? last_wire_rtt_ : TimeDelta::PlusInfinity();
+      fresh_feedback ? last_wire_rtt_ : TimeDelta::PlusInfinity();
   LanLowLatencyPolicy::Input lan_input;
   lan_input.at_time = at_time;
   lan_input.relay_path = relay_path_;
@@ -965,12 +965,24 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   const char* lan_transition_reason = nullptr;
   const bool lan_direct_changed =
       lan_low_latency_policy_.Evaluate(lan_input, &lan_transition_reason);
-  if (lan_direct_changed && lan_low_latency_policy_.active() &&
-      wait_for_video_ && last_video_send_.IsFinite())
-    delivery_limiter_.OnRefresh(at_time);
+  // Entering LAN mode already requires settled, low-delay feedback. A
+  // refresh armed by ALR or a keyframe must not undo that qualification.
+  DataRate refresh_floor = DataRate::Zero();
+  if (lan_low_latency_policy_.active()) {
+    refresh_floor = DataRate::PlusInfinity();
+  } else if (!relay_path_ && fresh_feedback && !hold && !fraction_loss &&
+             !recent.lost && recent.packets >= 20 &&
+             clean_direct_since_.IsFinite() &&
+             at_time - clean_direct_since_ >= kDirectRecoveryWindow &&
+             last_wire_rtt_ <= direct_min_rtt_ + kLowQueueDelay &&
+             loss_based_state == LossBasedState::kDelayBasedEstimate) {
+    // For a clean direct path use its sustained capacity, not a probe peak.
+    refresh_floor = stable_target_rate * 1.25;
+  }
   alr_pacing_limit_ = std::min(
       alr_pacing_limit_,
-      delivery_limiter_.PacingLimit(at_time, loss_based_target_rate));
+      delivery_limiter_.PacingLimit(at_time, loss_based_target_rate,
+                                    refresh_floor));
   // An AP can absorb the padding probe but not an IDR paced at 2.5x its
   // measured rate. Keep a small margin until media feedback confirms an
   // empty queue, or the first loss window has had time to settle.

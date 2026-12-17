@@ -34,11 +34,17 @@ class DeliveryRateLimiter {
     return now < pushback_until_ ? pushback_ : DataRate::PlusInfinity();
   }
 
-  DataRate PacingLimit(Timestamp now, DataRate target) const {
+  DataRate PacingLimit(Timestamp now, DataRate target,
+                       DataRate refresh_floor = DataRate::Zero()) const {
     auto limit = PushbackLimit(now);
     if (now < refresh_until_) {
-      limit =
-          std::min(limit, now < sample_until_ ? sample_ : InitialLimit(target));
+      // A drained, application-limited train measures demand, not capacity.
+      // Preserve limits from growing queues and constrained recovery.
+      const bool sampled = now < sample_until_;
+      auto refresh = sampled ? sample_ : InitialLimit(target);
+      if (!sampled || sample_drained_)
+        refresh = std::max(refresh, refresh_floor);
+      limit = std::min(limit, refresh);
     }
     return limit;
   }
@@ -229,6 +235,7 @@ class DeliveryRateLimiter {
       before_step_ = DataRate::PlusInfinity();
     }
     sample_ = std::max(minimum, limit);
+    sample_drained_ = drained && !train->growing && !constrained;
     sample_until_ = now + TimeDelta::Millis(400);
     if (sample_ < target * 1.2)
       refresh_until_ = std::max(refresh_until_, sample_until_);
@@ -382,6 +389,7 @@ class DeliveryRateLimiter {
   Timestamp sample_until_ = Timestamp::MinusInfinity();
   Timestamp pushback_until_ = Timestamp::MinusInfinity();
   DataRate sample_ = DataRate::PlusInfinity();
+  bool sample_drained_ = false;
   DataRate pushback_ = DataRate::PlusInfinity();
   Timestamp next_step_ = Timestamp::MinusInfinity();
   TimeDelta rollback_queue_ = TimeDelta::PlusInfinity();
