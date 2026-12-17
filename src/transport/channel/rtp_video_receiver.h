@@ -146,7 +146,7 @@ class RtpVideoReceiver : public ThreadBase {
   void RequestKeyFrame();
 
  private:
-  void InsertMediaPacket(RtpPacket& packet, bool fec_recovered = false);
+  void InsertMediaPacket(RtpPacket& packet, NackRequester::PacketSource source);
   void ProcessH265RtpPacket(RtpPacket& packet);
   bool CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1);
 
@@ -156,8 +156,8 @@ class RtpVideoReceiver : public ThreadBase {
                                  bool is_end);
   bool PopCompleteFrame(uint16_t start_seq, uint16_t end_seq,
                         uint32_t packet_count, uint32_t timestamp);
-  bool RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
-                                 RtpPacket* media_packet);
+  bool RestoreMediaPacketFromRtx(RtpPacket& rtx_packet, RtpPacket& media_packet,
+                                 bool& fec_source);
   template <typename Packet>
   bool StoreFrameFragment(std::map<uint16_t, Packet>& fragments,
                           const Packet& packet, bool is_keyframe, bool is_end);

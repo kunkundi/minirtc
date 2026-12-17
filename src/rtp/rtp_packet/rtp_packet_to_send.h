@@ -52,7 +52,7 @@ class RtpPacketToSend : public minirtc::RtpPacket {
 
   ~RtpPacketToSend();
 
-  bool BuildRtxPacket();
+  bool BuildRtxPacket(std::optional<uint8_t> fec_abs_send_time_id = std::nullopt);
 
   // Time in local time base as close as it can to frame capture time.
   webrtc::Timestamp capture_time() const { return capture_time_; }

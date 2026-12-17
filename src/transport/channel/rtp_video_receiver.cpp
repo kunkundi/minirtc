@@ -10,6 +10,7 @@
 #include "log.h"
 #include "nack.h"
 #include "rtcp_sender.h"
+#include "rtp_header_extension.h"
 #include "video_recovery_timing.h"
 
 // #define SAVE_RTP_RECV_STREAM
@@ -143,10 +144,12 @@ RtpVideoReceiver::~RtpVideoReceiver() {
 }
 
 bool RtpVideoReceiver::RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
-                                                 RtpPacket* media_packet) {
+                                                 RtpPacket& media_packet,
+                                                 bool& fec_source) {
+  fec_source = false;
   const uint32_t media_ssrc = remote_ssrc_.load();
-  if (!media_packet || rtx_packet.PayloadType() != rtx_pt_ ||
-      rtx_packet.PayloadSize() < 2 || rtx_packet.HeaderSize() < kFixedHeaderSize ||
+  if (rtx_packet.PayloadType() != rtx_pt_ ||
+      rtx_packet.PayloadSize() <= 2 || rtx_packet.HeaderSize() < kFixedHeaderSize ||
       media_ssrc == 0 || media_payload_type_ == rtp::PAYLOAD_TYPE::UNDEFINED ||
       media_payload_type_ == rtx_pt_) {
     return false;
@@ -165,12 +168,8 @@ bool RtpVideoReceiver::RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
                       rtx_buffer.data() + header_size);
   media_buffer.insert(media_buffer.end(), rtx_payload + 2,
                       rtx_payload + rtx_packet.PayloadSize());
-  if (padding_size > 0) {
-    media_buffer.insert(media_buffer.end(),
-                        rtx_buffer.data() + rtx_packet.Size() - padding_size,
-                        rtx_buffer.data() + rtx_packet.Size());
-  }
-
+  // Padding belongs to the retransmission, not the protected media.
+  media_buffer[0] &= ~0x20;
   media_buffer[1] = static_cast<uint8_t>(
       (media_buffer[1] & 0x80) | static_cast<uint8_t>(media_payload_type_));
   media_buffer[2] = static_cast<uint8_t>(original_sequence_number >> 8);
@@ -180,7 +179,19 @@ bool RtpVideoReceiver::RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
   media_buffer[10] = static_cast<uint8_t>(media_ssrc >> 8);
   media_buffer[11] = static_cast<uint8_t>(media_ssrc);
 
-  return media_packet->Build(media_buffer.data(), media_buffer.size());
+  if (!media_packet.Build(media_buffer.data(), media_buffer.size())) return false;
+
+  // Legacy RTX with a rewritten AST can still repair its own packet, but
+  // must not supply a different source symbol to the RS decoder.
+  if (abs_send_time_ext_id_) {
+    const auto stamp = rtp::RtxOriginalSendTime(
+        rtx_buffer.data() + rtx_packet.Size() - padding_size, padding_size);
+    if (stamp)
+      fec_source = media_packet.UpdateAbsoluteSendTimestamp(*abs_send_time_ext_id_, *stamp);
+  } else {
+    fec_source = !rtx_packet.HasExtension() && !rtx_packet.HasPadding();
+  }
+  return true;
 }
 
 template <typename Packet>
@@ -312,25 +323,38 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
     io_statistics_->UpdateVideoInboundBytes(static_cast<uint32_t>(packet.Size()));
     io_statistics_->IncrementVideoInboundRtpPacketCount();
   }
-  const bool repair = packet.PayloadType() == rtp::PAYLOAD_TYPE::RS_FEC;
-  const bool obsolete_repair = repair && IsFrameTimestampObsolete(packet.Timestamp());
+  using Source = NackRequester::PacketSource;
+  const bool repair = packet.PayloadType() == rtp::RS_FEC;
+  const bool rtx = packet.PayloadType() == rtx_pt_;
+  const uint32_t auxiliary_ssrc = rtx_ssrc_.load();
+  if ((repair || rtx) && (!auxiliary_ssrc || packet.Ssrc() != auxiliary_ssrc)) {
+    if (rtx) LOG_WARN("Dropping unnegotiated RTX packet from SSRC {}", packet.Ssrc());
+    return;
+  }
+
+  RtpPacket restored_rtx;
+  bool fec_source = packet.PayloadType() == media_payload_type_ &&
+                    packet.Ssrc() == remote_ssrc_.load();
+  const bool valid_media =
+      !rtx || RestoreMediaPacketFromRtx(packet, restored_rtx, fec_source);
+  if (!valid_media)
+    LOG_WARN("Failed to restore media packet from RTX SSRC {}", packet.Ssrc());
+  auto& media = rtx ? restored_rtx : packet;
+  const bool obsolete =
+      (repair || rtx) && IsFrameTimestampObsolete(packet.Timestamp());
   FecSymbols recovered;
   {
     std::lock_guard<std::mutex> lock(fec_mtx_);
-    if (repair && (!fec_receiver_ || packet.Ssrc() != rtx_ssrc_.load())) return;
-    if (fec_receiver_ && !obsolete_repair &&
-        (repair || (packet.PayloadType() == media_payload_type_ &&
-                    packet.Ssrc() == remote_ssrc_.load()))) {
+    if (repair && !fec_receiver_) return;
+    if (fec_receiver_ && !obsolete && (repair || fec_source)) {
       recovered = fec_receiver_->AddPacket(
-          packet.Buffer().data(), packet.Size(), clock_->CurrentTime().ms());
+          media.Buffer().data(), media.Size(), clock_->CurrentTime().ms());
     }
   }
   // FEC, RTX and padding share the auxiliary sequence space. Report actual
   // arrivals, including late repairs, so successful RTX is not misreported as
   // loss between two repair packets. Reconstructed media is never fed to BWE.
-  const bool actual_rtx = packet.PayloadType() == rtx_pt_ &&
-                          rtx_ssrc_.load() != 0 && packet.Ssrc() == rtx_ssrc_.load();
-  if (repair || actual_rtx) {
+  if (repair || rtx) {
     webrtc::RtpPacketReceived received;
     if (received.Build(packet.Buffer().data(), packet.Size())) {
       received.set_arrival_time(clock_->CurrentTime());
@@ -342,34 +366,17 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
   for (const auto& bytes : recovered) {
     RtpPacket restored;
     if (restored.Build(bytes.data(), static_cast<uint32_t>(bytes.size())))
-      InsertMediaPacket(restored, true);
+      InsertMediaPacket(restored, Source::kFec);
   }
-  if (!repair) InsertMediaPacket(packet);
+  if (!repair && valid_media)
+    InsertMediaPacket(media, rtx ? Source::kRtx : Source::kOriginal);
 }
 
-void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
-                                         bool fec_recovered) {
-  const bool is_rtx = rtp_packet.PayloadType() == rtx_pt_;
-  const bool is_recovered = fec_recovered || is_rtx;
-  const uint32_t negotiated_rtx_ssrc = rtx_ssrc_.load();
-  if (is_rtx &&
-      (negotiated_rtx_ssrc == 0 || rtp_packet.Ssrc() != negotiated_rtx_ssrc)) {
-    LOG_WARN("Dropping unnegotiated RTX packet from SSRC {}",
-             rtp_packet.Ssrc());
-    return;
-  }
-  RtpPacket restored_media_packet;
-  RtpPacket* media_packet = &rtp_packet;
-  if (is_rtx) {
-    if (!RestoreMediaPacketFromRtx(rtp_packet, &restored_media_packet)) {
-      LOG_WARN("Failed to restore media packet from RTX SSRC {}",
-               rtp_packet.Ssrc());
-      return;
-    }
-    media_packet = &restored_media_packet;
-  }
-
-  const rtp::PAYLOAD_TYPE payload_type = media_packet->PayloadType();
+void RtpVideoReceiver::InsertMediaPacket(RtpPacket& media_packet,
+                                         NackRequester::PacketSource source) {
+  const bool is_rtx = source == NackRequester::PacketSource::kRtx;
+  const bool is_recovered = source != NackRequester::PacketSource::kOriginal;
+  const rtp::PAYLOAD_TYPE payload_type = media_packet.PayloadType();
   const bool is_media_payload = payload_type == media_payload_type_;
   const bool is_media_padding = !is_recovered &&
       static_cast<uint8_t>(payload_type) ==
@@ -377,8 +384,8 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
   if (!is_media_payload && !is_media_padding) return;
 
   webrtc::RtpPacketReceived rtp_packet_received;
-  if (!rtp_packet_received.Build(media_packet->Buffer().data(),
-                                 media_packet->Size())) {
+  if (!rtp_packet_received.Build(media_packet.Buffer().data(),
+                                 media_packet.Size())) {
     return;
   }
   rtp_packet_received.set_arrival_time(clock_->CurrentTime());
@@ -394,13 +401,13 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     // would stall ACKs precisely when the sender needs to drain the queue.
     feedback_->Report(rtp_packet_received);
     // Probe padding uses the RTX sequence space, separate from media.
-    if (is_media_padding && media_packet->Ssrc() != remote_ssrc_.load()) return;
+    if (is_media_padding && media_packet.Ssrc() != remote_ssrc_.load()) return;
   }
 
   if (!is_recovered) {
     std::lock_guard<std::mutex> stats_lock(receiver_stats_mtx_);
     webrtc::Timestamp now = clock_->CurrentTime();
-    uint16_t sequence_number = media_packet->SequenceNumber();
+    uint16_t sequence_number = media_packet.SequenceNumber();
     --cumulative_loss_;
     if (!last_receive_time_.has_value()) {
       extended_high_seq_num_ = uint32_t(sequence_number) - 1;
@@ -447,11 +454,11 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
   }
 
   if (io_statistics_ && !is_recovered) {
-    io_statistics_->UpdateVideoPacketLossCount(media_packet->SequenceNumber());
+    io_statistics_->UpdateVideoPacketLossCount(media_packet.SequenceNumber());
   }
 
   if (is_media_payload &&
-      IsFrameTimestampObsolete(media_packet->Timestamp())) {
+      IsFrameTimestampObsolete(media_packet.Timestamp())) {
     recovery_obsolete_packets_.fetch_add(1, std::memory_order_relaxed);
     if (is_rtx)
       recovery_late_rtx_packets_.fetch_add(1, std::memory_order_relaxed);
@@ -459,7 +466,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
       // Skip the discarded tail without requesting it again when the
       // next picture arrives. Never feed obsolete data to the assembler.
       std::lock_guard<std::mutex> lock(nack_mtx_);
-      nack_->ClearUpTo(media_packet->SequenceNumber());
+      nack_->ClearUpTo(media_packet.SequenceNumber());
     }
     return;
   }
@@ -477,11 +484,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     {
       std::lock_guard<std::mutex> lock(nack_mtx_);
       bool missing_changed;
-      using Source = NackRequester::PacketSource;
-      const auto source = fec_recovered ? Source::kFec
-                          : is_rtx      ? Source::kRtx
-                                        : Source::kOriginal;
-      nack_batch = nack_->OnReceivedPacket(media_packet->SequenceNumber(),
+      nack_batch = nack_->OnReceivedPacket(media_packet.SequenceNumber(),
                                            source, &missing_changed);
       if (missing_changed) RequestProcess();
       request_keyframe_for_nack_overflow = nack_->ConsumeKeyFrameRequest();
@@ -498,14 +501,14 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
 
   if (payload_type == rtp::H265) {
     std::lock_guard<std::mutex> lock(frame_assembly_mtx_);
-    ProcessH265RtpPacket(*media_packet);
+    ProcessH265RtpPacket(media_packet);
   } else if (payload_type == rtp::PAYLOAD_TYPE::AV1) {
     RtpPacketAv1 rtp_packet_av1;
-    if (!rtp_packet_av1.Build(media_packet->Buffer().data(),
-                              media_packet->Size()) ||
+    if (!rtp_packet_av1.Build(media_packet.Buffer().data(),
+                              media_packet.Size()) ||
         !rtp_packet_av1.GetFrameHeaderInfo()) {
       LOG_WARN("Invalid AV1 RTP payload at sequence {}",
-               media_packet->SequenceNumber());
+               media_packet.SequenceNumber());
       RequestKeyFrame();
       return;
     }
@@ -519,11 +522,11 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     }
   } else if (payload_type == rtp::PAYLOAD_TYPE::H264) {
     RtpPacketH264 rtp_packet_h264;
-    if (!rtp_packet_h264.Build(media_packet->Buffer().data(),
-                               media_packet->Size()) ||
+    if (!rtp_packet_h264.Build(media_packet.Buffer().data(),
+                               media_packet.Size()) ||
         !rtp_packet_h264.GetFrameHeaderInfo()) {
       LOG_WARN("Invalid H264 RTP payload at sequence {}",
-               media_packet->SequenceNumber());
+               media_packet.SequenceNumber());
       RequestKeyFrame();
       return;
     }

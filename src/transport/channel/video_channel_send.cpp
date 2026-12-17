@@ -454,7 +454,8 @@ int32_t VideoChannelSend::ReSendPacket(uint16_t packet_id) {
             retransmit_packet->set_retransmitted_sequence_number(
                 original_sequence_number);
             retransmit_packet->set_original_ssrc(stored_packet.Ssrc());
-            if (!retransmit_packet->BuildRtxPacket()) {
+            if (!retransmit_packet->BuildRtxPacket(
+                    fec_enabled_ ? abs_send_time_ext_id_ : std::nullopt)) {
               return std::unique_ptr<webrtc::RtpPacketToSend>();
             }
             return retransmit_packet;
