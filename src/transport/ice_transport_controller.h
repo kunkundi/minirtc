@@ -233,7 +233,7 @@ class IceTransportController
  private:
   enum class StreamType { kAudio, kVideo, kData };
   std::function<int(const char*, size_t)> CreateUnpacedSendFunction(
-      StreamType type);
+      StreamType type, bool bulk = false);
   enum class StreamDirection { kSend, kReceive };
 
   // Each receive channel owns one counter. The output callback keeps its
@@ -704,6 +704,11 @@ class IceTransportController
   mutable std::mutex transport_feedback_adapter_mutex_;
   std::unique_ptr<CongestionControl> controller_;
   BitrateProber prober_;
+  // The socket callbacks count actual wire traffic. The congestion queue
+  // samples these counters, including when no new GCC estimate is emitted.
+  std::atomic<uint64_t> priority_bytes_{0}, paced_bytes_{0};
+  int64_t traffic_sample_ms_ = -1, last_paced_ms_ = -1;
+  int64_t priority_bps_ = 0, paced_bps_ = 0;
   const std::shared_ptr<BulkPacer> bulk_pacer_ = std::make_shared<BulkPacer>();
   TaskQueue bulk_data_queue_{"bulk data", TaskQueue::Precision::kHigh};
   TaskQueue data_queue_{"data channels", TaskQueue::Precision::kHigh};

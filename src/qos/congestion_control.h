@@ -61,6 +61,10 @@ class CongestionControl {
                                     bool route_changed = false,
                                     bool host_direct_path = false);
 
+  bool IsOverusing() const {
+    return delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
+  }
+
   bool IsLanDirectLowLatencyActive() const {
     return lan_low_latency_policy_.active();
   }
