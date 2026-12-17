@@ -35,8 +35,8 @@
 namespace minirtc {
 namespace {
 
-constexpr int64_t kDesktopPacerQueueLimitMs = 100;
-constexpr int64_t kDesktopFrameAdmissionQueueMs = 80;
+constexpr int64_t kDesktopPacerQueueLimitMs = 150;
+constexpr int64_t kDesktopFrameAdmissionQueueMs = 120;
 // Rolling window shared by the encode queue delay and the encode stage timings
 // below. File scope so the capture-side copy, which is measured before the
 // frame reaches the encode queue, can use the same window.
