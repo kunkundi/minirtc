@@ -662,7 +662,7 @@ uint32_t IceTransportController::AddDataSendChannel(
   if (!context->transceiver) {
     context->transceiver = std::make_shared<DataChannelSend>(
         reliable && IsBulkDataChannel(channel_name) ? bulk_data_queue_ : data_queue_,
-        channel_name, ice_agent_, ice_io_statistics_, reliable);
+        channel_name, ice_agent_, ice_io_statistics_, reliable, bulk_pacer_);
     if (!context->transceiver) {
       LOG_ERROR("Data stream sender [{}] create failed", channel_name);
       return -1;

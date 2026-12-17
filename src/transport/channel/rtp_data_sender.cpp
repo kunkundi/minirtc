@@ -10,11 +10,13 @@
 namespace minirtc {
 
 RtpDataSender::RtpDataSender(TaskQueue& queue,
-                             std::shared_ptr<IOStatistics> statistics, bool pace_bulk)
+                             std::shared_ptr<IOStatistics> statistics, bool pace_bulk,
+                             std::shared_ptr<BulkPacer> bulk_pacer)
     : queue_(queue),
       statistics_(std::move(statistics)),
       ssrc_(GenerateUniqueSsrc()),
       pace_bulk_(pace_bulk),
+      bulk_pacer_(pace_bulk ? std::move(bulk_pacer) : nullptr),
       bytes_per_second_(kInitialBulkBytesPerSecond) {}
 
 RtpDataSender::~RtpDataSender() { SSRCManager::Instance().DeleteSsrc(ssrc_); }
@@ -44,15 +46,24 @@ bool RtpDataSender::Enqueue(std::vector<std::unique_ptr<RtpPacket>>& packets) {
   return ScheduleBatchLocked();
 }
 
-size_t RtpDataSender::BulkAllowance(unsigned bytes_per_second, unsigned mtu) {
+std::optional<size_t> RtpDataSender::BulkAllowance(unsigned bytes_per_second, unsigned mtu) {
   std::lock_guard lock(queue_mutex_);
   bytes_per_second_ = bytes_per_second;
   // KCP starts its RTT clock on admission. Even four queued packets can
   // look like tens of milliseconds of network delay at low rates.
   const auto now = std::chrono::steady_clock::now();
-  if (next_batch_ > now + std::chrono::milliseconds(2)) return 0;
+  if (next_batch_ > now + std::chrono::milliseconds(2)) return std::nullopt;
+  if (bulk_pacer_) {
+    const auto share = bulk_pacer_->GetShare(ssrc_, bytes_per_second, now);
+    if (share.pause_new) {
+      if (!pending_.empty()) return std::nullopt;
+      return 0;
+    }
+    bytes_per_second = share.bytes_per_second;
+  }
   const size_t target = 1 + bytes_per_second / (500 * mtu);
-  return target - std::min(target, pending_.size());
+  if (pending_.size() >= target) return std::nullopt;
+  return target - pending_.size();
 }
 
 bool RtpDataSender::ScheduleBatchLocked() {
@@ -77,18 +88,35 @@ void RtpDataSender::SendBatch() {
     std::lock_guard lock(queue_mutex_);
     // Amortize timer wakeups on a fast path while keeping a train below a
     // quarter millisecond of traffic, down to a single packet.
+    if (pending_.empty()) {
+      scheduled_ = false;
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto share = bulk_pacer_ ? bulk_pacer_->GetShare(ssrc_, bytes_per_second_, now)
+                                   : BulkPacer::Share{bytes_per_second_, 0, false};
     const size_t limit = pace_bulk_
-        ? std::clamp<size_t>(bytes_per_second_ / (4000 * MAX_NALU_LEN), 1, batch.size())
+        ? std::clamp<size_t>(share.bytes_per_second / (4000 * MAX_NALU_LEN), 1, batch.size())
         : 16;
     size_t bytes = 0;
     while (count < limit && !pending_.empty()) {
-      bytes += pending_.front()->Size();
+      const size_t cost = pending_.front()->Size() + share.overhead;
+      if (bulk_pacer_) {
+        const auto delay = bulk_pacer_->Spend(cost, now);
+        if (delay.count() > 0) {
+          if (count) break;
+          next_batch_ = now + delay;
+          ScheduleBatchLocked();
+          return;
+        }
+      }
+      bytes += cost;
       batch[count++] = std::move(pending_.front());
       pending_.pop_front();
     }
     if (pace_bulk_) {
       const auto service_time = std::chrono::microseconds(
-          1000000ULL * bytes / bytes_per_second_);
+          1000000ULL * bytes / share.bytes_per_second);
       // Keep at most one batch of credit for a late wakeup. Charging from
       // the prior deadline avoids accumulating timer jitter on fast LANs.
       next_batch_ = std::max(next_batch_, std::chrono::steady_clock::now() - service_time)
