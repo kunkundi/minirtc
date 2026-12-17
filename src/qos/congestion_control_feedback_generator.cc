@@ -72,8 +72,18 @@ TimeDelta CongestionControlFeedbackGenerator::Process(Timestamp now) {
 
 void CongestionControlFeedbackGenerator::OnSendBandwidthEstimateChanged(
     DataRate estimate) {
-  // Feedback reports should max occupy 5% of total bandwidth.
-  max_feedback_rate_ = estimate * 0.05;
+  const DataRate rate = estimate * 0.05;
+  if (rate == max_feedback_rate_) return;
+  const Timestamp now = clock_->CurrentTime();
+  // Only the remaining debt benefits from an increase. Never postpone a
+  // report already scheduled, or bypass the minimum feedback interval.
+  PayDownDebt(now);
+  const bool increased = rate > max_feedback_rate_;
+  max_feedback_rate_ = rate;
+  if (increased && next_possible_feedback_send_time_ > now) {
+    next_possible_feedback_send_time_ =
+        std::min(next_possible_feedback_send_time_, FeedbackDeadline(now));
+  }
 }
 
 void CongestionControlFeedbackGenerator::SetTransportOverhead(
@@ -92,28 +102,34 @@ void CongestionControlFeedbackGenerator::SendFeedback(Timestamp now) {
 
   auto feedback = std::make_unique<rtcp::CongestionControlFeedback>(
       std::move(rtcp_packet_info), compact_ntp);
-  CalculateNextPossibleSendTime(DataSize::Bytes(feedback->BlockLength()), now);
+  PayDownDebt(now);
+  send_rate_debt_ += DataSize::Bytes(feedback->BlockLength()) + packet_overhead_;
+  last_feedback_sent_time_ = now;
+  next_possible_feedback_send_time_ = FeedbackDeadline(now);
 
   std::vector<std::unique_ptr<RtcpPacket>> rtcp_packets;
   rtcp_packets.push_back(std::move(feedback));
   rtcp_sender_(std::move(rtcp_packets));
 }
 
-void CongestionControlFeedbackGenerator::CalculateNextPossibleSendTime(
-    DataSize feedback_size, Timestamp now) {
-  const TimeDelta elapsed = now - last_feedback_sent_time_;
+void CongestionControlFeedbackGenerator::PayDownDebt(Timestamp now) {
   // Don't carry debt past the maximum feedback interval, especially across
   // an idle period with only occasional keepalives.
-  const DataSize paid = elapsed >= max_time_between_feedback_
-                            ? send_rate_debt_ : elapsed * max_feedback_rate_;
+  const DataSize paid =
+      now - last_feedback_sent_time_ >= max_time_between_feedback_
+          ? send_rate_debt_
+          : (now - last_debt_update_) * max_feedback_rate_;
   send_rate_debt_ -= std::min(paid, send_rate_debt_);
-  send_rate_debt_ += feedback_size + packet_overhead_;
-  last_feedback_sent_time_ = now;
-  next_possible_feedback_send_time_ =
-      now + std::clamp(max_feedback_rate_.IsZero()
-                           ? TimeDelta::PlusInfinity()
-                           : send_rate_debt_ / max_feedback_rate_,
-                       min_time_between_feedback_, max_time_between_feedback_);
+  last_debt_update_ = now;
+}
+
+Timestamp CongestionControlFeedbackGenerator::FeedbackDeadline(
+    Timestamp now) const {
+  return std::clamp(max_feedback_rate_.IsZero()
+                        ? Timestamp::PlusInfinity()
+                        : now + send_rate_debt_ / max_feedback_rate_,
+                    last_feedback_sent_time_ + min_time_between_feedback_,
+                    last_feedback_sent_time_ + max_time_between_feedback_);
 }
 
 }  // namespace webrtc

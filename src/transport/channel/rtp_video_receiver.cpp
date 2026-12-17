@@ -20,6 +20,9 @@ namespace minirtc {
 namespace {
 
 constexpr uint32_t kMaxPacketsPerFrame = 4096;
+// A still desktop can send only keepalives. Keep the same bandwidth floor
+// as the sender's congestion controller for the first burst after idle.
+constexpr int kMinFeedbackEstimateBps = 300000;
 // A worst-case NACK needs one four-byte PID/BLP field per packet id. Keeping a
 // batch at 256 ids guarantees that one feedback block fits in the 1200-byte
 // RTCP sender buffer, so every transport result maps to exactly one id batch.
@@ -1583,7 +1586,7 @@ VideoFeedback::VideoFeedback(std::shared_ptr<webrtc::Clock> clock,
           if (!sender_.Send()) LOG_WARN("Failed sending congestion feedback");
         }
       }, [](int64_t, std::vector<uint32_t>) {}) {
-  controller_.OnBitrateChanged(300000);
+  controller_.OnBitrateChanged(kMinFeedbackEstimateBps);
   worker_ = std::thread(&VideoFeedback::Run, this);
 }
 
@@ -1606,6 +1609,7 @@ void VideoFeedback::Report(const webrtc::RtpPacketReceived& packet) {
 
 void VideoFeedback::Run() {
   constexpr auto interval = TimeDelta::Millis(200);
+  int64_t estimate_bps = kMinFeedbackEstimateBps;
   auto sample_start = clock_->CurrentTime();
   size_t sample_bytes = 0;
   auto delay = TimeDelta::PlusInfinity();
@@ -1618,12 +1622,22 @@ void VideoFeedback::Run() {
     lock.unlock();
 
     const auto now = clock_->CurrentTime();
-    if (now - sample_start >= interval) {
-      if (sample_bytes) {
-        const auto rate = DataSize::Bytes(sample_bytes) / (now - sample_start);
-        controller_.OnBitrateChanged(static_cast<int>(std::min<int64_t>(
-            rate.bps(), std::numeric_limits<int>::max())));
+    const auto elapsed = now - sample_start;
+    if (sample_bytes) {
+      // A partial window can already prove a higher rate. Decay by at most
+      // 25% per complete window so sparse refreshes don't starve feedback.
+      const auto rate = DataSize::Bytes(sample_bytes) / std::max(interval, elapsed);
+      const int64_t floor_bps = elapsed < interval
+          ? estimate_bps
+          : std::max<int64_t>(kMinFeedbackEstimateBps, estimate_bps * 3 / 4);
+      const auto next_bps = std::clamp<int64_t>(
+          rate.bps(), floor_bps, std::numeric_limits<int>::max());
+      if (next_bps != estimate_bps) {
+        estimate_bps = next_bps;
+        controller_.OnBitrateChanged(static_cast<int>(estimate_bps));
       }
+    }
+    if (elapsed >= interval) {
       sample_start = now;
       sample_bytes = 0;
     }
