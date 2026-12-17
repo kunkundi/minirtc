@@ -29,6 +29,11 @@ using nlohmann::json;
 namespace minirtc {
 namespace {
 
+// Native SDP only. Each direction is independent, so a dav1d-only receiver
+// can accept layered AV1 without requiring a libaom encoder of its own.
+constexpr char kAv1SvcSend[] = "a=x-minirtc-av1-svc-send:L2T2";
+constexpr char kAv1SvcReceive[] = "a=x-minirtc-av1-svc-recv:L2T2";
+
 const char* CandidateTypeName(NiceCandidateType type) {
   switch (type) {
     case NICE_CANDIDATE_TYPE_HOST:
@@ -1317,6 +1322,19 @@ void IceTransport::AppendLocalSenderSsrcAttributes(
   }
 }
 
+void IceTransport::SetLocalAv1SvcCapabilities() {
+  receive_av1_svc_ = on_receive_video_ != nullptr;
+#if defined(MINIRTC_ENABLE_AOM)
+  send_av1_svc_ = !video_stream_ids_.empty();
+#if defined(__ANDROID__)
+  // Native ICE also supports AV1 hardware encoding on Android.
+  if (send_av1_svc_ && hardware_acceleration_ &&
+      VideoEncoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::AV1))
+    send_av1_svc_ = false;
+#endif
+#endif
+}
+
 int IceTransport::AppendLocalCapabilitiesToOffer() {
   // Older peers only inspect the first payload on the m-line. Retain a
   // legacy codec there and signal the HEVC preference to upgraded peers.
@@ -1356,6 +1374,11 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
   if (offer_secondary)
     video_ssrc_lines += BuildVideoTransportAttributes(
         secondary, rtp::SECONDARY_RTX, true, true, false);
+  if (primary == rtp::AV1 || offer_secondary) {
+    SetLocalAv1SvcCapabilities();
+    if (receive_av1_svc_) video_ssrc_lines += std::string(kAv1SvcReceive) + "\r\n";
+    if (send_av1_svc_) video_ssrc_lines += std::string(kAv1SvcSend) + "\r\n";
+  }
   if (offer_hevc) {
     video_ssrc_lines += BuildVideoTransportAttributes(
         rtp::H265, rtp::H265_RTX, true, true, false);
@@ -1418,6 +1441,8 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
   if (fec_enabled)
     video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
                         "a=rtpmap:122 x-minirtc-rs/90000\r\n";
+  if (send_av1_svc_) video_ssrc_lines += std::string(kAv1SvcSend) + "\r\n";
+  if (receive_av1_svc_) video_ssrc_lines += std::string(kAv1SvcReceive) + "\r\n";
   audio_ssrc_lines += OpusAttributes(audio_red_negotiated_);
   std::string data_ssrc_lines;
   AppendLocalSenderSsrcAttributes(use_rtx,
@@ -1726,6 +1751,16 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
     if (ice_transport_controller_) {
       const auto video_section = GetMediaSection(remote_sdp, "video");
       const auto audio_section = GetMediaSection(remote_sdp, "audio");
+      if (negotiated_video_pt_ == rtp::AV1) {
+        if (!offer_peer_) SetLocalAv1SvcCapabilities();
+        send_av1_svc_ = send_av1_svc_ &&
+            SupportsUniqueIceAttribute(video_section, "a=x-minirtc-av1-svc-recv:",
+                                       kAv1SvcReceive);
+        receive_av1_svc_ = receive_av1_svc_ &&
+            SupportsUniqueIceAttribute(video_section, "a=x-minirtc-av1-svc-send:",
+                                       kAv1SvcSend);
+        ice_transport_controller_->SetAv1Svc(send_av1_svc_, receive_av1_svc_);
+      }
       const auto rtx_pt =
           ParseVideoTransportCapabilities(video_section, negotiated_video_pt_).rtx_pt;
       ice_transport_controller_->SetFecEnabled(
@@ -1935,6 +1970,12 @@ int IceTransport::RequestVideoKeyFrame(const std::string& stream_name) {
 
 int IceTransport::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return ice_transport_controller_ ? ice_transport_controller_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
+}
+
+int IceTransport::SetVideoLayerLimit(const char* stream_id, int max_spatial_id,
+                                     int max_temporal_id) {
+  return ice_transport_controller_ ? ice_transport_controller_->SetVideoLayerLimit(
+      stream_id, max_spatial_id, max_temporal_id) : -1;
 }
 
 int IceTransport::SetVideoSendPaused(bool paused) {

@@ -1261,12 +1261,14 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         }
       }
       std::optional<int> input_frame_rate;
+      int max_spatial_id = 1;
       const bool use_admission_rate = context->codec->PrefersAdmissionFrameRate();
       {
         std::unique_lock lock(self->stream_senders_mutex_);
         if (self->video_send_paused_ ||
             context->video_settings_generation != settings_generation) return;
         const int64_t input_time_ms = self->clock_->CurrentTimeMs();
+        max_spatial_id = context->max_spatial_id;
         context->encoder_limits = encoder_limits;
         context->video_rate_control.OnEncoderInput(input_time_ms);
         // Publish a new budget ceiling before its first encode, including an
@@ -1284,6 +1286,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
       // Already on the encode queue. Feed cadence even when bitrate stayed
       // unchanged, without posting rate tasks that compete with frame work.
+      context->codec->SetSpatialLayerLimit(max_spatial_id);
       if (input_frame_rate &&
           context->codec->SupportsInputFrameRateUpdates() &&
           context->codec->SetInputFrameRate(*input_frame_rate) == 0) {
@@ -1867,7 +1870,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         "pacer_rejected_oldest_wait_only_total={} pacer_rejected_both_total={} "
         "copy_avg_us={} copy_p95_us={} encode_sync_avg_us={} "
         "encode_sync_p95_us={} enc_upload_avg_us={} enc_upload_p95_us={} "
-        "enc_submit_avg_us={} enc_submit_p95_us={}",
+        "enc_submit_avg_us={} enc_submit_p95_us={} "
+        "spatial_id={} temporal_id={} dropped_t1_total={}",
         channel_name, context->measured_encoded_frame_rate,
         low_frame_rate_window_count,
         context->encoded_frame_rate_valid_window_count,
@@ -1902,14 +1906,20 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         context->pacer_rejected_oldest_wait_only_total.load(std::memory_order_relaxed),
         context->pacer_rejected_both_total.load(std::memory_order_relaxed),
         copy_avg, copy_p95, sync_avg, sync_p95, upload_avg, upload_p95,
-        submit_avg, submit_p95);
+        submit_avg, submit_p95, encoded_frame.Layers().spatial_id,
+        encoded_frame.Layers().temporal_id, context->dropped_temporal_enhancements);
   }
 #endif
+  // A probe changes encoder input dimensions. SVC can temporarily transmit
+  // only S0 without changing those dimensions or restarting the encoder.
+  const bool spatial_svc = encoded_frame.Layers().mode == ScalabilityMode::kL2T2;
+  const int encoder_width =
+      spatial_svc ? encoded_frame.Width() : encoded_frame.EncodedWidth();
+  const int encoder_height =
+      spatial_svc ? encoded_frame.Height() : encoded_frame.EncodedHeight();
   if (context->resolution_upgrade_probe_active &&
-      static_cast<int>(encoded_frame.EncodedWidth()) ==
-          context->resolution_upgrade_probe_target_width &&
-      static_cast<int>(encoded_frame.EncodedHeight()) ==
-          context->resolution_upgrade_probe_target_height) {
+      encoder_width == context->resolution_upgrade_probe_target_width &&
+      encoder_height == context->resolution_upgrade_probe_target_height) {
     if (context->resolution_upgrade_probe_measurement_started_ms == 0) {
       // Measure capture and output over the same interval, starting after the
       // encoder has applied the new size and produced its first key frame.
@@ -2021,8 +2031,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   auto base = [&]() -> std::pair<int, int> {
     if (context->target_width && context->target_height)
       return {*context->target_width, *context->target_height};
-    return {static_cast<int>(encoded_frame.EncodedWidth()),
-            static_cast<int>(encoded_frame.EncodedHeight())};
+    return {encoder_width, encoder_height};
   };
 
   // H.264 QP can rise briefly after a resize. Widen the trial window only
@@ -2516,6 +2525,37 @@ void IceTransportController::FullIntraRequest(uint32_t media_ssrc) {
   LOG_WARN("Ignoring FIR for unknown media SSRC {}", media_ssrc);
 }
 
+// Called with stream_senders_mutex_ held. Only discardable T1 pictures can
+// be skipped without breaking the reference chain of subsequent pictures.
+bool IceTransportController::ShouldDropTemporalEnhancement(
+    StreamContext& context, const EncodedFrame& frame) const {
+  if (!frame.IsDiscardable()) return false;
+  if (context.max_temporal_id == 0) return true;
+
+  if (paced_sender_) {
+    // Suspend at half the admission limit and resume below a quarter.
+    const auto backlog = paced_sender_->GetVideoBacklog();
+    const int divisor = context.suppress_temporal_enhancement ? 4 : 2;
+    context.suppress_temporal_enhancement =
+        backlog.remaining >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs / divisor) ||
+        backlog.oldest >= TimeDelta::Millis(kDesktopPacerQueueLimitMs / divisor);
+    if (context.suppress_temporal_enhancement) return true;
+  }
+
+  // A sudden desktop change can consume the next T0's entire queue
+  // allowance even when the pacer is empty. Preserve sparse updates.
+  const int64_t media_bps = context.video_rate_control.target_bitrate_bps();
+  const int64_t last_us = context.last_frame_capture_us;
+  if (media_config_.video_content_type != MiniRtcVideoContentTypeScreenContent ||
+      media_bps <= 0 || last_us <= 0 || frame.CapturedTimestamp() <= last_us)
+    return false;
+  const int64_t elapsed_us = frame.CapturedTimestamp() - last_us;
+  if (elapsed_us >= kDesktopFrameAdmissionQueueMs * 1000) return false;
+  const int64_t budget_ms =
+      std::max(kDesktopFrameAdmissionQueueMs, 2 * elapsed_us / 1000);
+  return int64_t(frame.Size()) * 8000 > media_bps * budget_ms;
+}
+
 int IceTransportController::OnVideoEncoded(
     const std::string& channel_name,
     const std::shared_ptr<StreamContext>& context, int queue_delay_ms,
@@ -2533,6 +2573,7 @@ int IceTransportController::OnVideoEncoded(
   }
 
   const bool keyframe = encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey;
+  bool drop_enhancement = false;
   // Both callers hold the sender lock. Keep ordinary delta packetization
   // concurrent across streams; a keyframe commits its reference state atomically.
   auto enqueue = [&](uint32_t* rtp_timestamp) {
@@ -2810,11 +2851,21 @@ int IceTransportController::OnVideoEncoded(
       context->keyframe_same_resolution_retry = false;
       context->keyframe_budget_retry_count = 0;
     }
-    context->video_rate_control.Fill(encoded_frame.Size(), keyframe,
-                                     clock_->CurrentTimeMs());
-    context->last_frame_capture_us = encoded_frame.CapturedTimestamp();
-    context->last_frame_allocation_bps = context->fec_protection.media_bitrate_bps;
-    context->last_delta_bytes = keyframe ? 0 : encoded_frame.Size();
+    // Filter before allocating RTP sequence numbers and FEC/RTX budget.
+    drop_enhancement = ShouldDropTemporalEnhancement(*context, encoded_frame);
+    if (drop_enhancement) {
+      ++context->dropped_temporal_enhancements;
+    } else {
+      context->svc_base_pixels =
+          encoded_frame.Layers().mode == ScalabilityMode::kL2T2
+              ? int64_t(VideoLayers::HalfSize(encoded_frame.Width())) *
+                    VideoLayers::HalfSize(encoded_frame.Height())
+              : 0;
+      context->video_rate_control.Fill(encoded_frame.Size(), keyframe, now_ms);
+      context->last_frame_capture_us = encoded_frame.CapturedTimestamp();
+      context->last_frame_allocation_bps = context->fec_protection.media_bitrate_bps;
+      context->last_delta_bytes = keyframe ? 0 : encoded_frame.Size();
+    }
   }
 
   if (measure_encode_delay) {
@@ -2822,7 +2873,7 @@ int IceTransportController::OnVideoEncoded(
                                        encoded_frame, settings_generation);
   }
 
-  if (keyframe) return 0;
+  if (keyframe || drop_enhancement) return 0;
   std::shared_lock lock(stream_senders_mutex_);
   const auto it = stream_senders_.find(channel_name);
   if (!is_running_.load() || it == stream_senders_.end() || it->second != context ||
@@ -3556,6 +3607,18 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   }) ? 0 : -1;
 }
 
+int IceTransportController::SetVideoLayerLimit(const std::string& channel_name,
+                                               int max_spatial_id,
+                                               int max_temporal_id) {
+  std::unique_lock lock(stream_senders_mutex_);
+  auto it = stream_senders_.find(channel_name);
+  if (!is_running_.load() || it == stream_senders_.end() || !it->second ||
+      it->second->type != StreamType::kVideo) return -1;
+  it->second->max_spatial_id = max_spatial_id;
+  it->second->max_temporal_id = max_temporal_id;
+  return 0;
+}
+
 int IceTransportController::SetVideoSendPaused(bool paused) {
   std::unique_lock lock(stream_senders_mutex_);
   if (!is_running_.load() || !task_queue_pacer_ || !paced_sender_) return -1;
@@ -3938,8 +4001,11 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
         codec->SupportsDynamicEncodingSpeedPriority() &&
         codec->SetPrioritizeEncodingSpeedOverQuality(true) == 0;
   } else {
+    // Native L2T2 requires a decoder that selects the highest spatial layer
+    // actually present in each temporal unit, including after a downswitch.
     codec = VideoDecoderFactory::CreateInitializedVideoDecoder(
-        clock_, video_codec_hardware_, video_codec_type_, native_video_output_);
+        clock_, video_codec_hardware_ && !receive_av1_svc_, video_codec_type_,
+        native_video_output_);
   }
   if (!codec) {
     context->next_codec_attempt_ms =
@@ -4028,6 +4094,11 @@ int IceTransportController::CreateCodecs(rtp::PAYLOAD_TYPE video_pt,
   }
 
   hardware_acceleration_ = hardware_acceleration;
+
+  // AVC and HEVC enhancement pictures can be filtered before RTP without
+  // changing the stream format or requiring support from the receiver.
+  if (video_pt == rtp::H264 || video_pt == rtp::H265)
+    media_config_.scalability_mode = ScalabilityMode::kL1T2;
 
   int ret = -1;
 
@@ -4659,6 +4730,10 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
               static_cast<int64_t>(current_width) * current_height;
           const int64_t target_area =
               static_cast<int64_t>(target_width) * target_height;
+          // Within the SVC ladder let the encoder switch layers in place.
+          // A lower budget or sustained CPU overload can still resize input.
+          if (context->svc_base_pixels && target_area >= context->svc_base_pixels)
+            continue;
           if (VideoAdaptationPolicy::ShouldApplyBandwidthResolutionDowngrade(
                   allow_spatial_downgrade && !context->freeze_resolution &&
                       !static_content_candidate,

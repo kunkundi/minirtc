@@ -121,7 +121,12 @@ int OpenH264Encoder::InitEncoderParams(int width, int height) {
   // >1: number of threads
   encoder_params_.iMultipleThreadIdc =
       std::min((int)std::thread::hardware_concurrency() / 2, 8);
-  // The base spatial layer 0 is the only one we use.
+  // AVC stays on a single SSRC. L1T2 needs one reference buffer for T0.
+  encoder_params_.iTemporalLayerNum = temporal_layers_;
+  if (temporal_layers_ == 2) {
+    encoder_params_.iNumRefFrame = 1;
+    encoder_params_.bPrefixNalAddingCtrl = false;
+  }
   encoder_params_.sSpatialLayers[0].iVideoWidth = encoder_params_.iPicWidth;
   encoder_params_.sSpatialLayers[0].iVideoHeight = encoder_params_.iPicHeight;
   encoder_params_.sSpatialLayers[0].fFrameRate = encoder_params_.fMaxFrameRate;
@@ -186,6 +191,7 @@ int OpenH264Encoder::Init(const MediaCodecConfig& config) {
   desktop_realtime_rate_control_ = config.UseDesktopRealtimeRateControl();
   video_content_type_ = config.video_content_type;
   video_degradation_preference_ = config.video_degradation_preference;
+  temporal_layers_ = config.scalability_mode == ScalabilityMode::kL1T2 ? 2 : 1;
 
   // Create encoder.
   if (WelsCreateSVCEncoder(&openh264_encoder_) != 0) {
@@ -204,6 +210,12 @@ int OpenH264Encoder::Init(const MediaCodecConfig& config) {
   InitEncoderParams(frame_width_, frame_height_);
 
   ret = openh264_encoder_->InitializeExt(&encoder_params_);
+  if (ret != cmResultSuccess && temporal_layers_ > 1) {
+    LOG_WARN("OpenH264 rejected L1T2, retrying with a single layer");
+    temporal_layers_ = 1;
+    InitEncoderParams(frame_width_, frame_height_);
+    ret = openh264_encoder_->InitializeExt(&encoder_params_);
+  }
   if (ret != cmResultSuccess) {
     LOG_ERROR("Failed to initialize OpenH264 encoder");
     return -1;
@@ -322,9 +334,18 @@ int OpenH264Encoder::Encode(
     return 0;
   }
 
+  // Read actual VCL output. Frame skips, IDRs and rate changes can all
+  // invalidate an input-frame counter as a predictor of the temporal id.
+  bool enhancement = temporal_layers_ == 2 &&
+                     frame_type == VideoFrameType::kVideoFrameDelta;
+  bool has_vcl = false;
   size_t required_capacity = 0;
   for (int layer = 0; layer < info.iLayerNum; ++layer) {
     const SLayerBSInfo& layerInfo = info.sLayerInfo[layer];
+    if (layerInfo.uiLayerType == VIDEO_CODING_LAYER) {
+      has_vcl = true;
+      enhancement &= layerInfo.uiTemporalId == 1;
+    }
     for (int nal = 0; nal < layerInfo.iNalCount; ++nal) {
       required_capacity += layerInfo.pNalLengthInByte[nal];
     }
@@ -363,6 +384,9 @@ int OpenH264Encoder::Encode(
     EncodedFrame encoded_frame(encoded_frame_, encoded_frame_size_,
                                raw_frame_.iPicWidth, raw_frame_.iPicHeight);
     encoded_frame.SetFrameType(frame_type);
+    if (temporal_layers_ == 2)
+      encoded_frame.SetLayers({ScalabilityMode::kL1T2, 0,
+                               has_vcl && enhancement ? 1 : 0});
     encoded_frame.SetEncodedWidth(raw_frame_.iPicWidth);
     encoded_frame.SetEncodedHeight(raw_frame_.iPicHeight);
     encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());

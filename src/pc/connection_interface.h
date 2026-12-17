@@ -114,6 +114,7 @@ class ConnectionInterface {
   virtual int RequestAllVideoKeyFrames() = 0;
   // Unsupported transports reject optional live settings.
   virtual int UpdateVideoBitrateLimit(int) { return -1; }
+  virtual int SetVideoLayerLimit(const char*, int, int) { return -1; }
   virtual int SetVideoSendPaused(bool) { return -1; }
   virtual int SetAudioSendPaused(bool) { return -1; }
   virtual int UpdateVideoResolution(int, int) { return -1; }

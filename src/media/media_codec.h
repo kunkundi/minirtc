@@ -102,6 +102,7 @@ class MediaCodecConfig {
 
   bool desktop_realtime_rate_control = true;
   bool audio_fec_enabled = false;
+  ScalabilityMode scalability_mode = ScalabilityMode::kL1T1;
   Av1EncoderLevel av1_level;
   int init_width;
   int init_height;
@@ -170,6 +171,10 @@ class MediaCodec {
   virtual int ForceIdr() { return 0; }
 
   virtual int SetTargetBitrate(int bitrate) { return 0; }
+
+  // Applied on the encode queue before the next temporal unit. Single
+  // spatial layer encoders already satisfy either limit.
+  virtual void SetSpatialLayerLimit(int) {}
 
   // Keep encoder rate control aligned with admission when a transport adapts
   // FPS. Unsupported encoders retain their configured rate.

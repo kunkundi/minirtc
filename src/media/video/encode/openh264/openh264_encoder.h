@@ -56,7 +56,9 @@ class OpenH264Encoder : public MediaCodec {
     return 0;
   }
 
-  std::string GetEncoderName() const override { return "OpenH264 (H.264)"; }
+  std::string GetEncoderName() const override {
+    return temporal_layers_ == 2 ? "OpenH264 (H.264 L1T2)" : "OpenH264 (H.264)";
+  }
 
  private:
   int InitEncoderParams(int width, int height);
@@ -97,7 +99,7 @@ class OpenH264Encoder : public MediaCodec {
   size_t yuv420p_frame_capacity_ = 0;
   bool got_output = false;
   bool is_keyframe = false;
-  int temporal_ = 1;
+  int temporal_layers_ = 1;
   uint8_t* encoded_frame_ = nullptr;
   size_t encoded_frame_capacity_ = 0;
   size_t encoded_frame_size_ = 0;

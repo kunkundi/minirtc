@@ -1,9 +1,9 @@
 #include "aom_av1_encoder.h"
 
-#include <chrono>
-#include <cmath>
+#include <algorithm>
 
 #include "log.h"
+#include "video_bitrate.h"
 
 // #define SAVE_RECEIVED_NV12_STREAM
 // #define SAVE_ENCODED_AV1_STREAM
@@ -20,22 +20,10 @@ namespace {
 constexpr int kQpMin = 10;
 constexpr int kQpMax = 30;
 constexpr int kUsageProfile = AOM_USAGE_REALTIME;
-constexpr int kMinQindex = 58;  // Min qindex threshold for QP scaling.
-constexpr int kMaxQindex = 80;  // Max qindex threshold for QP scaling.
 constexpr int kBitDepth = 8;
 constexpr int kLagInFrames = 0;  // No look ahead.
 constexpr int kRtpTicksPerSecond = 90000;
-constexpr double kMinimumFrameRate = 1.0;
 }  // namespace
-
-static aom_superblock_size_t GetSuperblockSize(int width, int height,
-                                               int threads) {
-  int resolution = width * height;
-  if (threads >= 4 && resolution >= 960 * 540 && resolution < 1920 * 1080)
-    return AOM_SUPERBLOCK_SIZE_64X64;
-  else
-    return AOM_SUPERBLOCK_SIZE_DYNAMIC;
-}
 
 template <typename P>
 bool AomAv1Encoder::SetEncoderControlParameters(int param_id, P param_value) {
@@ -49,47 +37,15 @@ bool AomAv1Encoder::SetEncoderControlParameters(int param_id, P param_value) {
   return error_code == AOM_CODEC_OK;
 }
 
-int AomAv1Encoder::NumberOfThreads(int width, int height, int number_of_cores) {
-  // Keep the number of encoder threads equal to the possible number of
-  // column/row tiles, which is (1, 2, 4, 8). See comments below for
-  // AV1E_SET_TILE_COLUMNS/ROWS.
-  if (width * height > 1280 * 720 && number_of_cores > 8) {
-    return 8;
-  } else if (width * height >= 640 * 360 && number_of_cores > 4) {
-    return 4;
-  } else if (width * height >= 320 * 180 && number_of_cores > 2) {
-    return 2;
-  } else {
-// Use 2 threads for low res on ARM.
-#if defined(WEBRTC_ARCH_ARM) || defined(WEBRTC_ARCH_ARM64) || \
-    defined(WEBRTC_ANDROID)
-    if (width * height >= 320 * 180 && number_of_cores > 2) {
-      return 2;
-    }
-#endif
-    // 1 thread less than VGA.
-    return 1;
-  }
-}
-
-int AomAv1Encoder::GetCpuSpeed(int width, int height) {
-  if (width * height <= 320 * 180)
-    return 6;
-  else if (width * height <= 640 * 360)
-    return 7;
-  else if (width * height <= 1280 * 720)
-    return 8;
-  else
-    return 9;
-}
-
 int AomAv1Encoder::ResetEncodeResolution(unsigned int width,
                                          unsigned int height) {
   const auto size = PrepareEncodeResolution(width, height);
   if (size.first != int(width) || size.second != int(height)) return -1;
   // enc_config_set can succeed when the first frame at the new size would
   // exceed the sequence header. Only reconfigure in place within its bounds.
-  if (inited_ && frame_for_encode_ && size.first <= config_.init_width &&
+  // A new spatial layout also requires new operating points and references.
+  if (mode_ == ScalabilityMode::kL1T1 && inited_ && frame_for_encode_ &&
+      size.first <= config_.init_width &&
       size.second <= config_.init_height) {
     auto updated = aom_av1_encoder_config_;
     updated.g_w = width;
@@ -111,7 +67,9 @@ int AomAv1Encoder::ResetEncodeResolution(unsigned int width,
   config.init_width = width;
   config.init_height = height;
   config.average_bitrate = target_bitrate_ * 1000;
+  const int fps = input_fps_;
   if (Release() != 0 || Init(config) != 0) return -1;
+  input_fps_ = fps;
   force_i_frame_.store(true);
   return 0;
 }
@@ -136,15 +94,14 @@ AomAv1Encoder::~AomAv1Encoder() {
   }
 #endif
 
-  delete[] encoded_frame_;
-  encoded_frame_ = nullptr;
-
   Release();
 }
 
 int AomAv1Encoder::Init(const MediaCodecConfig& config) {
-  const auto [width, height] = PrepareEncodeResolution(config.init_width, config.init_height);
-  if (width == 0) return -1;
+  const auto [width, height] =
+      PrepareEncodeResolution(config.init_width, config.init_height);
+  if (width == 0 || config.max_frame_rate <= 0 ||
+      config.key_frame_interval <= 0) return -1;
   config_ = config;
   config_.init_width = width;
   config_.init_height = height;
@@ -152,13 +109,20 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
   frame_height_ = height;
   key_frame_interval_ = config.key_frame_interval;
   max_bitrate_ = config.max_bitrate;
-  target_bitrate_ =
-      ClampEncoderTargetBitrate(config.average_bitrate, max_bitrate_) / 1000;
-  max_payload_size_ = config.max_payload_size;
-  max_fps_ = config.max_frame_rate;
+  target_bitrate_ = std::max(1,
+      ClampEncoderTargetBitrate(config.average_bitrate, max_bitrate_) / 1000);
+  input_fps_ = config.max_frame_rate;
+  seq_ = 0;
+  next_temporal_id_ = 0;
+  upper_active_ = upper_reference_ = false;
+  mode_ = config.scalability_mode;
+  // Very small captures stay at their original size. Keep temporal SVC.
+  if (mode_ == ScalabilityMode::kL2T2 && std::min(width, height) < 180)
+    mode_ = ScalabilityMode::kL1T2;
   disable_frame_dropping_ =
+      mode_ != ScalabilityMode::kL1T1 ||
       config.video_degradation_preference ==
-      MiniRtcVideoDegradationPreferenceMaintainFrameRate;
+          MiniRtcVideoDegradationPreferenceMaintainFrameRate;
 
   // Initialize encoder configuration structure with default values
   aom_codec_err_t ret = aom_codec_enc_config_default(
@@ -180,7 +144,8 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
   aom_av1_encoder_config_.g_input_bit_depth = kBitDepth;
   aom_av1_encoder_config_.kf_mode = AOM_KF_DISABLED;
   aom_av1_encoder_config_.rc_min_quantizer = kQpMin;
-  aom_av1_encoder_config_.rc_max_quantizer = kQpMax;
+  aom_av1_encoder_config_.rc_max_quantizer =
+      mode_ == ScalabilityMode::kL1T1 ? kQpMax : 56;
   aom_av1_encoder_config_.g_usage = kUsageProfile;
   aom_av1_encoder_config_.g_error_resilient = 0;
   aom_av1_encoder_config_.rc_undershoot_pct = 50;
@@ -249,56 +214,15 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
       AV1E_SET_ENABLE_PALETTE,
       config.video_content_type == MiniRtcVideoContentTypeScreenContent ? 1 : 0);
 
-  // if (aom_av1_encoder_config_.g_threads == 8) {
-  //   // Values passed to AV1E_SET_TILE_ROWS and AV1E_SET_TILE_COLUMNS are
-  //   log2()
-  //   // based.
-  //   // Use 4 tile columns x 2 tile rows for 8 threads.
-  //   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_TILE_ROWS, 4);
-  //   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_TILE_COLUMNS, 4);
-  // } else if (aom_av1_encoder_config_.g_threads == 4) {
-  //   // Use 2 tile columns x 2 tile rows for 4 threads.
-  //   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_TILE_ROWS, 2);
-  //   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_TILE_COLUMNS, 1);
-  // } else {
-  //   SET_ENCODER_PARAM_OR_RETURN_ERROR(
-  //       AV1E_SET_TILE_COLUMNS,
-  //       static_cast<int>(log2(aom_av1_encoder_config_.g_threads)));
-  // }
-
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_TILE_COLUMNS, cfg_.g_threads >>
-  // 1); SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ROW_MT, 1);
-
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_OBMC, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_NOISE_SENSITIVITY, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_WARPED_MOTION, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_GLOBAL_MOTION, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_REF_FRAME_MVS, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(
-  //     AV1E_SET_SUPERBLOCK_SIZE,
-  //     GetSuperblockSize(frame_width_, frame_height_,
-  //                       aom_av1_encoder_config_.g_threads));
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_CFL_INTRA, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_SMOOTH_INTRA, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_ANGLE_DELTA, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_FILTER_INTRA, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_INTRA_DEFAULT_TX_ONLY, 1);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_DISABLE_TRELLIS_QUANT, 1);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_DIST_WTD_COMP, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_DIFF_WTD_COMP, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_DUAL_FILTER, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_INTERINTRA_COMP, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_INTERINTRA_WEDGE, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_INTRA_EDGE_FILTER, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_INTRABC, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_MASKED_COMP, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_PAETH_INTRA, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_QM, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_RECT_PARTITIONS, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_RESTORATION, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_SMOOTH_INTERINTRA, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_TX64, 0);
-  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_MAX_REFERENCE_FRAMES, 3);
+  SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ROW_MT, 1);
+  // Both spatial layers must use the same superblock layout. With dynamic
+  // sizing libaom 3.9 can choose different layouts across the 720p boundary.
+  if (mode_ == ScalabilityMode::kL2T2)
+    SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_SUPERBLOCK_SIZE,
+                                      AOM_SUPERBLOCK_SIZE_64X64);
+  if (mode_ != ScalabilityMode::kL1T1 &&
+      !ConfigureLayers(target_bitrate_, EnableUpperLayer(target_bitrate_)))
+    return -1;
 
   frame_for_encode_ = aom_img_wrap(nullptr, AOM_IMG_FMT_NV12, frame_width_,
                                    frame_height_, 1, nullptr);
@@ -314,8 +238,8 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
 #endif
 
 #ifdef SAVE_ENCODED_AV1_STREAM
-  av1_file_name_ = "encoded_h264_stream_" +
-                   std::to_string(reinterpret_cast<uintptr_t>(this)) + ".ivf";
+  av1_file_name_ = "encoded_av1_stream_" +
+                   std::to_string(reinterpret_cast<uintptr_t>(this)) + ".obu";
   if (!file_av1_) file_av1_ = fopen(av1_file_name_.c_str(), "w+b");
   if (!file_av1_) {
     LOG_ERROR("Fail to open {}", av1_file_name_.c_str());
@@ -332,18 +256,10 @@ int AomAv1Encoder::Encode(
   fwrite(raw_frame.Buffer(), 1, raw_frame.Size(), file_nv12_);
 #endif
 
-  aom_codec_err_t ret = AOM_CODEC_OK;
-
-  if (!encoded_frame_) {
-    encoded_frame_capacity_ = raw_frame.Size();
-    encoded_frame_ = new uint8_t[encoded_frame_capacity_];
-  }
-
-  if (encoded_frame_capacity_ < raw_frame.Size()) {
-    encoded_frame_capacity_ = raw_frame.Size();
-    delete[] encoded_frame_;
-    encoded_frame_ = new uint8_t[encoded_frame_capacity_];
-  }
+  size_t bytes = 0;
+  if (!raw_frame.Buffer() ||
+      !GetNv12FrameSize(raw_frame.Width(), raw_frame.Height(), &bytes) ||
+      raw_frame.Size() < bytes) return -1;
 
   if (!frame_for_encode_ || raw_frame.Width() != frame_width_ ||
       raw_frame.Height() != frame_height_) {
@@ -354,8 +270,10 @@ int AomAv1Encoder::Encode(
     }
   }
 
-  const uint32_t duration =
-      (uint32_t)(kRtpTicksPerSecond / static_cast<float>(max_fps_));
+  const bool upper = EnableUpperLayer(target_bitrate_);
+  if (upper_active_ != upper && !ConfigureLayers(target_bitrate_, upper))
+    return -1;
+  const uint32_t duration = kRtpTicksPerSecond / input_fps_;
   timestamp_ += duration;
 
   frame_for_encode_->planes[AOM_PLANE_Y] = (unsigned char*)(raw_frame.Buffer());
@@ -367,62 +285,139 @@ int AomAv1Encoder::Encode(
   frame_for_encode_->stride[AOM_PLANE_U] = raw_frame.Width();
   frame_for_encode_->stride[AOM_PLANE_V] = 0;
 
-  const bool force_key_frame = force_i_frame_.exchange(false);
-  if (0 == seq_++ % key_frame_interval_ || force_key_frame) {
-    force_i_frame_flags_ = AOM_EFLAG_FORCE_KF;
-  } else {
-    force_i_frame_flags_ = 0;
-  }
-
-  // Encode a frame. The presentation timestamp `pts` should not use real
-  // timestamps from frames or the wall clock, as that can cause the rate
-  // controller to misbehave.
-  ret = aom_codec_encode(&aom_av1_encoder_ctx_, frame_for_encode_, timestamp_,
-                         duration, force_i_frame_flags_);
-  if (ret != AOM_CODEC_OK) {
-    if (force_key_frame) {
+  const bool key = force_i_frame_.exchange(false) ||
+                   seq_ % key_frame_interval_ == 0;
+  ++seq_;
+  const auto mode = mode_.load();
+  // Resume S1 at T0, referencing only the current S0 when its old reference
+  // chain is unavailable. No decoder refresh or encoder rebuild is needed.
+  const int tid = key || (upper && !upper_reference_) ? 0 : next_temporal_id_;
+  temporal_unit_.clear();
+  key_output_ = false;
+  // libaom needs one call per configured spatial layer, even at zero rate.
+  const int layers = mode == ScalabilityMode::kL2T2 ? 2 : 1;
+  const int highest_sid = upper ? 1 : 0;
+  int qp = -1;
+  for (int sid = 0; sid < layers; ++sid) {
+    if (!EncodeLayer(sid, tid, key, duration)) {
       force_i_frame_.store(true);
+      upper_reference_ = false;
+      return -1;
     }
-    LOG_ERROR("Encode failed: {}, {}",
-              aom_codec_error_detail(&aom_av1_encoder_ctx_),
-              aom_codec_build_config());
-    return -1;
+    // An inactive S1 must not overwrite S0's quality measurement.
+    if (sid == highest_sid &&
+        aom_codec_control(&aom_av1_encoder_ctx_, AOME_GET_LAST_QUANTIZER_64,
+                          &qp) != AOM_CODEC_OK)
+      qp = -1;
   }
+  if (temporal_unit_.empty()) return 0;
+  upper_reference_ = upper;
+  next_temporal_id_ = mode == ScalabilityMode::kL1T1 ? 0 : 1 - tid;
 
-  aom_codec_iter_t iter = nullptr;
-  while (const aom_codec_cx_pkt_t* pkt =
-             aom_codec_get_cx_data(&aom_av1_encoder_ctx_, &iter)) {
-    if (pkt->kind == AOM_CODEC_CX_FRAME_PKT && pkt->data.frame.sz > 0) {
-      memcpy(encoded_frame_, pkt->data.frame.buf, pkt->data.frame.sz);
-      encoded_frame_size_ = pkt->data.frame.sz;
-
-      int qp = -1;
-      const bool has_qp =
-          aom_codec_control(&aom_av1_encoder_ctx_,
-                            AOME_GET_LAST_QUANTIZER_64, &qp) == AOM_CODEC_OK;
-
-      if (on_encoded_image) {
-        EncodedFrame encoded_frame(encoded_frame_, encoded_frame_size_,
-                                   raw_frame.Width(), raw_frame.Height());
-        encoded_frame.SetFrameType(
-            (pkt->data.frame.flags & AOM_FRAME_IS_KEY)
-                ? VideoFrameType::kVideoFrameKey
-                : VideoFrameType::kVideoFrameDelta);
-        encoded_frame.SetEncodedWidth(raw_frame.Width());
-        encoded_frame.SetEncodedHeight(raw_frame.Height());
-        encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
-        encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
-        if (has_qp) {
-          encoded_frame.SetQp(qp, 0, 63, false);
-        }
-        on_encoded_image(encoded_frame);
+  // The native packetizer carries one complete temporal unit per timestamp.
+  // Account for both spatial frames once and mark only the last packet.
+  const bool half = layers == 2 && !upper;
+  if (on_encoded_image) {
+    EncodedFrame frame(temporal_unit_.data(), temporal_unit_.size(),
+                       frame_width_, frame_height_);
+    frame.SetFrameType(key_output_ ? VideoFrameType::kVideoFrameKey
+                                   : VideoFrameType::kVideoFrameDelta);
+    frame.SetLayers({mode, highest_sid, tid});
+    frame.SetEncodedWidth(half ? VideoLayers::HalfSize(frame_width_) : frame_width_);
+    frame.SetEncodedHeight(half ? VideoLayers::HalfSize(frame_height_) : frame_height_);
+    frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
+    frame.SetEncodedTimestamp(clock_->CurrentTime());
+    if (qp >= 0) frame.SetQp(qp, 0, 63, false);
+    on_encoded_image(frame);
 #ifdef SAVE_ENCODED_AV1_STREAM
-        fwrite(encoded_frame_, 1, encoded_frame_size_, file_av1_);
+    fwrite(frame.Buffer(), 1, frame.Size(), file_av1_);
 #endif
-      }
+  }
+  return 0;
+}
+
+bool AomAv1Encoder::EnableUpperLayer(int kbps) const {
+  if (mode_ != ScalabilityMode::kL2T2 || !allow_upper_layer_) return false;
+  const int pixels = frame_width_ * frame_height_;
+  const int recommended =
+      config_.video_content_type == MiniRtcVideoContentTypeScreenContent
+          ? video_bitrate::ScreenRates(pixels, input_fps_).recommended_bps
+          : video_bitrate::RealtimeRate(pixels);
+  // Leave a gap between activation and suspension to absorb BWE noise.
+  return kbps * 1000 >= std::max(60000, recommended * (upper_active_ ? 3 : 4) / 10);
+}
+
+bool AomAv1Encoder::ConfigureLayers(int kbps, bool upper) {
+  aom_svc_params_t svc{};
+  svc.number_spatial_layers = mode_ == ScalabilityMode::kL2T2 ? 2 : 1;
+  svc.number_temporal_layers = 2;
+  svc.framerate_factor[0] = 2;
+  svc.framerate_factor[1] = 1;
+  // Spatial allocations are additive. Within each spatial layer libaom
+  // expects *cumulative* rates for T0 (60%) and T0+T1 (100%).
+  const int base_kbps = upper ? kbps / 3 : kbps;
+  for (int sid = 0; sid < svc.number_spatial_layers; ++sid) {
+    svc.scaling_factor_num[sid] = 1;
+    svc.scaling_factor_den[sid] = svc.number_spatial_layers - sid;
+    const int rate = sid == 0 ? base_kbps : kbps - base_kbps;
+    for (int tid = 0; tid < 2; ++tid) {
+      const int i = 2 * sid + tid;
+      svc.min_quantizers[i] = aom_av1_encoder_config_.rc_min_quantizer;
+      svc.max_quantizers[i] = aom_av1_encoder_config_.rc_max_quantizer;
+      svc.layer_target_bitrate[i] = tid ? rate : (rate * 3 + 4) / 5;
     }
   }
+  if (!SetEncoderControlParameters(AV1E_SET_SVC_PARAMS, &svc)) return false;
+  if (!upper) upper_reference_ = false;
+  upper_active_ = upper;
+  return true;
+}
 
+bool AomAv1Encoder::EncodeLayer(int sid, int tid, bool key, uint32_t duration) {
+  const bool active = sid == 0 || upper_active_;
+  if (mode_ != ScalabilityMode::kL1T1) {
+    aom_svc_layer_id_t id{sid, tid};
+    aom_svc_ref_frame_config_t refs{};
+    // WebRTC full SVC pattern. Slots 0/1 retain each spatial layer's T0.
+    // Slot 2 carries S0T1 to S1T1 only. No later unit depends on T1.
+    if (active) {
+      if (!key && (sid == 0 || upper_reference_)) {
+        refs.reference[0] = 1;  // LAST
+        refs.ref_idx[0] = sid;
+      }
+      if (sid == 1) {
+        refs.reference[3] = 1;  // GOLDEN
+        refs.ref_idx[3] = tid == 0 ? 0 : 2;
+      }
+      if (tid == 0) refs.refresh[sid] = 1;
+      else if (sid == 0 && upper_active_) refs.refresh[2] = 1;
+    }
+    if (!SetEncoderControlParameters(AV1E_SET_SVC_LAYER_ID, &id) ||
+        !SetEncoderControlParameters(AV1E_SET_SVC_REF_FRAME_CONFIG, &refs))
+      return false;
+  }
+  const int flags = key && sid == 0 ? AOM_EFLAG_FORCE_KF : 0;
+  if (aom_codec_encode(&aom_av1_encoder_ctx_, frame_for_encode_, timestamp_,
+                       duration, flags) != AOM_CODEC_OK) {
+    LOG_ERROR("AV1 encode failed on S{}T{}: {}", sid, tid,
+              aom_codec_error(&aom_av1_encoder_ctx_));
+    return false;
+  }
+  const size_t start = temporal_unit_.size();
+  aom_codec_iter_t iter = nullptr;
+  while (const auto* pkt = aom_codec_get_cx_data(&aom_av1_encoder_ctx_, &iter)) {
+    if (pkt->kind != AOM_CODEC_CX_FRAME_PKT || !pkt->data.frame.sz || !active)
+      continue;
+    if (sid == 0) key_output_ = (pkt->data.frame.flags & AOM_FRAME_IS_KEY) != 0;
+    const auto* data = static_cast<const uint8_t*>(pkt->data.frame.buf);
+    temporal_unit_.insert(temporal_unit_.end(), data, data + pkt->data.frame.sz);
+  }
+  return !active || temporal_unit_.size() > start || !disable_frame_dropping_;
+}
+
+int AomAv1Encoder::SetInputFrameRate(int frame_rate) {
+  if (frame_rate <= 0) return -1;
+  input_fps_ = std::min(frame_rate, config_.max_frame_rate);
   return 0;
 }
 
@@ -432,7 +427,7 @@ int AomAv1Encoder::ForceIdr() {
 }
 
 int AomAv1Encoder::SetTargetBitrate(int bitrate) {
-  if (bitrate <= 0) {
+  if (!inited_ || bitrate <= 0) {
     return -1;
   }
   const int clamped_bitrate =
@@ -441,7 +436,7 @@ int AomAv1Encoder::SetTargetBitrate(int bitrate) {
     LOG_WARN("AOM AV1 target bitrate clamped: requested={} max={}", bitrate,
              max_bitrate_);
   }
-  const int target_bitrate_kbps = clamped_bitrate / 1000;
+  const int target_bitrate_kbps = std::max(1, clamped_bitrate / 1000);
   aom_codec_enc_cfg_t updated_config = aom_av1_encoder_config_;
   updated_config.rc_target_bitrate = target_bitrate_kbps;
   updated_config.rc_overshoot_pct =
@@ -453,6 +448,11 @@ int AomAv1Encoder::SetTargetBitrate(int bitrate) {
     return -1;
   }
 
+  if (mode_ != ScalabilityMode::kL1T1 &&
+      !ConfigureLayers(target_bitrate_kbps, EnableUpperLayer(target_bitrate_kbps))) {
+    aom_codec_enc_config_set(&aom_av1_encoder_ctx_, &aom_av1_encoder_config_);
+    return -1;
+  }
   target_bitrate_ = target_bitrate_kbps;
   aom_av1_encoder_config_ = updated_config;
   return 0;

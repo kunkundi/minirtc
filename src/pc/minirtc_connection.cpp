@@ -148,6 +148,12 @@ int MiniRtcConnection::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return ice_transport_ ? ice_transport_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
 }
 
+int MiniRtcConnection::SetVideoLayerLimit(const char* stream_id, int max_spatial_id,
+                                          int max_temporal_id) {
+  return ice_transport_ ? ice_transport_->SetVideoLayerLimit(
+      stream_id, max_spatial_id, max_temporal_id) : -1;
+}
+
 int MiniRtcConnection::SetVideoSendPaused(bool paused) {
   return ice_transport_ ? ice_transport_->SetVideoSendPaused(paused) : -1;
 }

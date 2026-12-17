@@ -40,7 +40,9 @@ MiniRTC 是轻量级跨平台实时音视频传输引擎，支持相机视频、
 
 SVT-AV1 软件编码在「平衡」模式下，目标超过 60 FPS 时使用 M10，目标不超过 60 FPS 时使用 M8。「帧率优先」使用 M10，「画质优先」使用 M8。M10 以部分压缩效率换取编码速度，实际帧率取决于画面内容与 CPU 性能。
 
-硬件路径要求 `hardware_acceleration=true`，并受构建配置和设备能力影响。iOS 不构建 OpenH264，真机 H.264 依赖 VideoToolbox；模拟器解码路径可使用 VideoToolbox 软件实现，但不代表所有模拟器配置都已验证。Apple 设备支持时使用 VideoToolbox 硬解 AV1。NVENC 编码使用 Video Codec SDK 12.0 接口，需要与之兼容的 NVIDIA 驱动。可选 libaom 后端不替代默认 AV1 工厂。
+硬件路径要求 `hardware_acceleration=true`，并受构建配置和设备能力影响。iOS 不构建 OpenH264，真机 H.264 依赖 VideoToolbox；模拟器解码路径可使用 VideoToolbox 软件实现，但不代表所有模拟器配置都已验证。Apple 设备支持时使用 VideoToolbox 硬解 AV1。NVENC 编码使用 Video Codec SDK 12.0 接口，需要与之兼容的 NVIDIA 驱动。
+
+原生连接支持[可伸缩视频编码（SVC）](docs/INTEGRATION.md#video-layers)。OpenH264 和支持分层的 macOS VideoToolbox 会话可发送两个时域层。发送端启用 `MINIRTC_ENABLE_AOM` 后，双方还可协商 AV1 双空间层编码，接收端使用 dav1d 解码。
 
 原生输出随后端使用 CPU NV12、CUDA NV12、Apple `CVPixelBuffer` 或 Android MediaCodec 缓冲区，不代表每条路径都零拷贝。详见 [编码工厂](src/media/video/encode/video_encoder_factory.cpp)、[解码工厂](src/media/video/decode/video_decoder_factory.cpp) 和 [帧生命周期](docs/INTEGRATION.md#frames)。
 

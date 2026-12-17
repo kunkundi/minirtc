@@ -11,6 +11,19 @@
 
 namespace minirtc {
 
+// One callback represents a whole temporal unit. spatial_id is the highest
+// included spatial layer. In both T2 modes only T0 is used by later units.
+enum class ScalabilityMode { kL1T1, kL1T2, kL2T2 };
+
+struct VideoLayers {
+  ScalabilityMode mode = ScalabilityMode::kL1T1;
+  int spatial_id = 0;
+  int temporal_id = 0;
+
+  // The 1:2 AV1 spatial layer rounds up to an even NV12 dimension.
+  static uint32_t HalfSize(uint32_t size) { return (size / 2 + 1) & ~1u; }
+};
+
 struct EncoderQualityStats {
   int qp = -1;
   int min_qp = 0;
@@ -69,6 +82,14 @@ class EncodedFrame : public VideoFrame {
 
   const EncoderQualityStats &QualityStats() const { return quality_stats_; }
 
+  const VideoLayers &Layers() const { return layers_; }
+  void SetLayers(VideoLayers layers) { layers_ = layers; }
+
+  bool IsDiscardable() const {
+    return frame_type_ == VideoFrameType::kVideoFrameDelta &&
+           layers_.mode != ScalabilityMode::kL1T1 && layers_.temporal_id == 1;
+  }
+
   void SetQp(int qp, int min_qp, int max_qp, bool is_average_qp) {
     quality_stats_.qp = qp;
     quality_stats_.min_qp = min_qp;
@@ -83,6 +104,7 @@ class EncodedFrame : public VideoFrame {
   uint32_t encoded_width_ = 0;
   uint32_t encoded_height_ = 0;
   EncoderQualityStats quality_stats_;
+  VideoLayers layers_;
 };
 }  // namespace minirtc
 

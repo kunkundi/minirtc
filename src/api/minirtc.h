@@ -308,6 +308,18 @@ MINIRTC_API int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char*
 MINIRTC_API int MiniRtcUpdateVideoBitrateLimit(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, int max_bitrate_bps);
 
+/** Limit the outgoing spatial and temporal layers of one native video stream.
+ * Each maximum ID is 0 (base only) or 1 (allow both, the default). The
+ * encoder and network can select fewer layers. Single-layer encoders keep
+ * sending their base layer. Limits apply to subsequent frames, without
+ * changing the codec or forcing a keyframe. The stream ID is NUL-terminated.
+ * Returns 0 when recorded, -1 for invalid IDs, unknown streams or peers,
+ * or transports without layer control.
+ */
+MINIRTC_API int MiniRtcSetVideoLayerLimit(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
+    const char* stream_id, int max_spatial_id, int max_temporal_id);
+
 /** Bound outgoing video for one peer to a physical-pixel viewport. Preserves
  * aspect ratio and never upscales; quality/network adaptation may send less.
  * width/height must both be 0 (restore source size), or both in [2, 16384].

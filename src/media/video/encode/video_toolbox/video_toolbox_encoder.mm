@@ -47,6 +47,8 @@ class VideoToolboxEncoder::Impl {
   int SetPrioritizeEncodingSpeedOverQuality(bool prioritize_speed);
   int GetResolution(int* width, int* height);
   std::string GetEncoderName() const {
+    if (temporal_layers_active_.load())
+      return hevc_ ? "VideoToolbox (H.265 L1T2)" : "VideoToolbox (H.264 L1T2)";
     return hevc_ ? "VideoToolbox (H.265)" : "VideoToolbox (H.264)";
   }
 
@@ -99,6 +101,8 @@ class VideoToolboxEncoder::Impl {
   int seq_ = 0;
   bool prioritize_encoding_speed_ = false;
   bool low_latency_active_ = false;
+  bool request_temporal_layers_ = false;
+  std::atomic<bool> temporal_layers_active_{false};
   bool limit_desktop_refresh_ = false;
   std::atomic<size_t> last_keyframe_bytes_{0};
   std::atomic<size_t> last_delta_bytes_{0};
@@ -195,6 +199,7 @@ VideoToolboxEncoder::Impl::~Impl() {
 
 int VideoToolboxEncoder::Impl::Init(const MediaCodecConfig& config) {
   lock_guard<mutex> guard(lock_);
+  request_temporal_layers_ = config.scalability_mode == ScalabilityMode::kL1T2;
   limit_desktop_refresh_ = hevc_ && config.UseDesktopRealtimeRateControl() &&
       config.video_degradation_preference ==
           MiniRtcVideoDegradationPreferenceMaintainResolution;
@@ -385,6 +390,21 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
                        maxFrameDelayCountRef);
   CFRelease(maxFrameDelayCountRef);
 
+  bool temporal_layers = false;
+#if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 110300
+  if (@available(macOS 11.3, *)) {
+    if (low_latency && request_temporal_layers_) {
+      const float fraction = 0.5f;
+      CFNumberRef value = CFNumberCreate(nullptr, kCFNumberFloatType, &fraction);
+      if (value) {
+        temporal_layers = VTSessionSetProperty(
+            new_session, kVTCompressionPropertyKey_BaseLayerFrameRateFraction,
+            value) == noErr;
+        CFRelease(value);
+      }
+    }
+  }
+#endif
   bool applied_aq = false;
 #if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15.0, *)) {
@@ -411,6 +431,7 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
   }
 
   low_latency_active_ = low_latency;
+  temporal_layers_active_.store(temporal_layers);
   expected_fps_applied_ = fps_applied;
   speed_priority_supported_.store(speed_priority_supported);
   *session_out = new_session;
@@ -1146,6 +1167,12 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
   EncodedFrame frame(annexBData.data(), annexBData.size());
   frame.SetFrameType(isKeyframe ? VideoFrameType::kVideoFrameKey
                                 : VideoFrameType::kVideoFrameDelta);
+  if (temporal_layers_active_.load()) {
+    // An absent dependency attachment means unknown, so keep that sample.
+    const bool disposable = !isKeyframe && CFDictionaryGetValue(
+        dict, kCMSampleAttachmentKey_IsDependedOnByOthers) == kCFBooleanFalse;
+    frame.SetLayers({ScalabilityMode::kL1T2, 0, disposable ? 1 : 0});
+  }
   const CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(formatDesc);
   frame.SetEncodedWidth(dimensions.width);
   frame.SetEncodedHeight(dimensions.height);

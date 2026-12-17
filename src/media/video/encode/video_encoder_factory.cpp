@@ -3,6 +3,9 @@
 #include <exception>
 
 #include "avt/svt_av1_encoder.h"
+#if defined(MINIRTC_ENABLE_AOM)
+#include "aom/aom_av1_encoder.h"
+#endif
 #if !defined(MINIRTC_IOS)
 #include "openh264/openh264_encoder.h"
 #endif
@@ -133,6 +136,14 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
 std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
     std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config,
     bool hardware_acceleration, VideoCodecType codec_type) {
+#if defined(MINIRTC_ENABLE_AOM)
+  if (codec_type == VideoCodecType::AV1 &&
+      config.scalability_mode == ScalabilityMode::kL2T2) {
+    if (auto svc = TryInitEncoder(std::make_unique<AomAv1Encoder>(clock), config))
+      return svc;
+    LOG_WARN("AV1 SVC initialization failed, trying single-layer AV1");
+  }
+#endif
 #if defined(_WIN32) || defined(_WIN64)
   if (codec_type == VideoCodecType::H264 ||
       codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {

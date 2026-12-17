@@ -100,6 +100,11 @@ class IceTransportController
     audio_red_negotiated_ = audio_red;
   }
   void SetSrtpEnabled(bool enable_srtp) { enable_srtp_ = enable_srtp; }
+  void SetAv1Svc(bool send, bool receive) {
+    media_config_.scalability_mode =
+        send ? ScalabilityMode::kL2T2 : ScalabilityMode::kL1T1;
+    receive_av1_svc_ = receive;
+  }
   void SetAudioDataSrtpEnabled(bool enabled) {
     audio_data_srtp_enabled_ = enable_srtp_ && enabled;
   }
@@ -131,6 +136,8 @@ class IceTransportController
                        const std::string& channel_name);
 
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
+  int SetVideoLayerLimit(const std::string& channel_name, int max_spatial_id,
+                         int max_temporal_id);
   int SetVideoSendPaused(bool paused);
   int SetAudioSendPaused(bool paused);
   int UpdateVideoResolution(int width, int height);
@@ -279,6 +286,11 @@ class IceTransportController
     bool bitrate_update_queued = false;
     int64_t bitrate_retry_after_ms = 0;
     VideoEncoderRateControl video_rate_control;
+    int max_spatial_id = 1;
+    int max_temporal_id = 1;
+    bool suppress_temporal_enhancement = false;
+    uint64_t dropped_temporal_enhancements = 0;
+    int64_t svc_base_pixels = 0;
     VideoSendDiagnostics video_send_diagnostics;
     EncoderInputCadence encoder_input_cadence;
     std::optional<int> admission_frame_rate;
@@ -621,6 +633,8 @@ class IceTransportController
                               int64_t frame_bitrate, bool* force_keyframe);
   void NoteKeyframeBudgetFailure(const std::shared_ptr<StreamContext>& context,
                                  int retry_width, int retry_height);
+  bool ShouldDropTemporalEnhancement(StreamContext& context,
+                                     const EncodedFrame& frame) const;
   int OnVideoEncoded(const std::string& channel_name,
                      const std::shared_ptr<StreamContext>& context,
                      int queue_delay_ms, bool measure_encode_delay,
@@ -729,6 +743,7 @@ class IceTransportController
   bool hardware_acceleration_;
   VideoCodecType video_codec_type_ = VideoCodecType::H264;
   bool video_codec_hardware_ = false;
+  bool receive_av1_svc_ = false;
   // Guarded by stream_senders_mutex_, separately for each display.
   std::unordered_map<std::string, VideoFrameCadence> video_frame_cadences_;
   // Guarded by stream_senders_mutex_; each controller owns one peer's send state.

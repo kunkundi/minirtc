@@ -69,7 +69,7 @@ The repository includes a `harmony` Xmake target path, dependency recipes, and a
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `MINIRTC_ENABLE_AOM` | `false` | Build optional libaom backends; this does not change codec-factory selection |
+| `MINIRTC_ENABLE_AOM` | `false` | Enable libaom for [layered AV1 sending](#video-layers). Receivers can leave it off. |
 | `USE_CUDA` | `false` | Compile NVIDIA codec backends on supported platforms |
 | `CUDA_DIR` | Empty; auto-detected | Explicit configuration takes priority, followed by `CUDA_PATH` / `CUDA_HOME` and common installation paths |
 | `MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES` | `false` | Allow ICE candidate gathering from VPN / TUN and other virtual interfaces |
@@ -232,6 +232,28 @@ With native output, `frame.data` may be null even though `size` still contains t
 **Retaining native frames beyond a callback:** descriptor pointers are valid only during the API call or callback. Copy the descriptor and call `retain(owner)` before keeping it; call `release(owner)` after its last use. Saving the pointer or copying only `MiniRtcVideoFrame` does not retain the owner. Copy CPU buffers before asynchronous use as well. Input descriptors must set `struct_size`, dimensions, payload, owner, and callbacks correctly; see [native_video_frame.h](../src/frame/native_video_frame.h) for validation.
 
 The initial `video_frame_rate` accepts 30, 60, 120 or 144 fps. Other values normalize to 60. During a session, `MiniRtcUpdateVideoSettings` also accepts 15 fps. Degradation preferences are `MaintainFrameRate`, `MaintainResolution`, and `Balanced`. The application still supplies captured frames at an appropriate cadence.
+
+<a id="video-layers"></a>
+
+### Scalable video coding (SVC) on native connections
+
+Layer IDs start at zero. Each video stream uses one SSRC. All spatial layers for a capture share one RTP timestamp. The sender filters temporal enhancement frames before assigning RTP sequence numbers or generating repair packets. When the pacing queue backs up, the sender can suspend T1 until the queue drains. Keyframes always belong to T0.
+
+| Mode | Encoder | Layer selection |
+| --- | --- | --- |
+| `L1T2` | OpenH264 or compatible low-latency VideoToolbox H.264 / H.265 on macOS 11.3+ | T0 typically retains half the frame rate at the same resolution. Only pictures the encoder identifies as disposable can be filtered |
+| `L2T2` | libaom AV1 with `MINIRTC_ENABLE_AOM` enabled | S0 has about half the input width and height. S1 preserves the full size. At low rates the sender suspends S1. It resumes from the current S0 base picture without an extra keyframe. Inputs with a short side below 180 pixels use `L1T2` |
+
+Native peers negotiate AV1 separately in each direction. The sender advertises `a=x-minirtc-av1-svc-send:L2T2` and the receiver advertises `a=x-minirtc-av1-svc-recv:L2T2`. The receiver uses dav1d for the negotiated direction. Render each frame at its reported dimensions. Legacy peers retain single-layer AV1. Browser connections do not use these private attributes.
+
+After connecting, use `MiniRtcSetVideoLayerLimit` to cap one outgoing stream for one peer. The final arguments are the maximum spatial and temporal IDs respectively. Each accepts 0 or 1. Replace `display` with your registered outgoing stream ID.
+
+```c
+// Base layers only. Use (0, 1) to keep both temporal layers at the lower resolution.
+int result = MiniRtcSetVideoLayerLimit(peer, remote_id, remote_id_size, "display", 0, 0);
+```
+
+Pass `(1, 1)` to restore automatic selection. A return value of 0 means the caps were recorded for subsequent frames. Encoder capabilities and available bitrate can further limit the layers. Single-layer encoders keep sending their base layer. Invalid arguments, unknown peers or streams, and unsupported transports return -1.
 
 <a id="video-bitrate"></a>
 

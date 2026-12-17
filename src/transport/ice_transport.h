@@ -109,6 +109,8 @@ class IceTransport {
 
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
+  int SetVideoLayerLimit(const char* stream_id, int max_spatial_id,
+                         int max_temporal_id);
   int SetVideoSendPaused(bool paused);
   int SetAudioSendPaused(bool paused);
   int UpdateVideoResolution(int width, int height);
@@ -148,6 +150,7 @@ class IceTransport {
   std::vector<rtp::PAYLOAD_TYPE> GetNegotiatedCapabilities();
 
  private:
+  void SetLocalAv1SvcCapabilities();
   int AppendLocalCapabilitiesToOffer();
   int AppendLocalCapabilitiesToAnswer();
   void AppendLocalSenderSsrcAttributes(bool include_video_rtx,
@@ -223,6 +226,8 @@ class IceTransport {
 
  private:
   bool hardware_acceleration_ = false;
+  bool send_av1_svc_ = false;
+  bool receive_av1_svc_ = false;
   StartingBitrates starting_bitrates_;
   bool disable_receiver_padding_probing_ = false;
   bool desktop_realtime_rate_control_ = true;
