@@ -706,9 +706,9 @@ class IceTransportController
   BitrateProber prober_;
   // The socket callbacks count actual wire traffic. The congestion queue
   // samples these counters, including when no new GCC estimate is emitted.
-  std::atomic<uint64_t> priority_bytes_{0}, paced_bytes_{0};
+  std::atomic<uint64_t> audio_bytes_{0}, control_bytes_{0}, paced_bytes_{0};
   int64_t traffic_sample_ms_ = -1, last_paced_ms_ = -1;
-  int64_t priority_bps_ = 0, paced_bps_ = 0;
+  int64_t audio_bps_ = 0, control_bps_ = 0, paced_bps_ = 0;
   const std::shared_ptr<BulkPacer> bulk_pacer_ = std::make_shared<BulkPacer>();
   TaskQueue bulk_data_queue_{"bulk data", TaskQueue::Precision::kHigh};
   TaskQueue data_queue_{"data channels", TaskQueue::Precision::kHigh};

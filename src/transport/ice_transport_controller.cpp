@@ -3000,9 +3000,12 @@ IceTransportController::CreateUnpacedSendFunction(StreamType type, bool bulk) {
     if (self->PrepareUnpacedPacket(data, size, protected_packet) < 0) return -1;
 
     const int result = self->ice_agent_->Send(data, size);
-    if (result >= 0 && !bulk)
-      self->priority_bytes_.fetch_add(size + self->network_overhead_bytes_.load(),
-                                      std::memory_order_relaxed);
+    if (result >= 0 && !bulk) {
+      auto& counter = type == StreamType::kAudio ? self->audio_bytes_
+                                                 : self->control_bytes_;
+      counter.fetch_add(size + self->network_overhead_bytes_.load(),
+                        std::memory_order_relaxed);
+    }
     if (result >= 0 && self->ice_io_statistics_) {
       if (type == StreamType::kAudio) {
         self->ice_io_statistics_->UpdateAudioOutboundBytes(
@@ -4766,22 +4769,27 @@ void IceTransportController::UpdateFecProtection() {
       const auto sample = [elapsed](std::atomic<uint64_t>& bytes) -> int64_t {
         return bytes.exchange(0, std::memory_order_relaxed) * 8000 / elapsed;
       };
-      priority_bps_ = std::max(sample(priority_bytes_), priority_bps_ * 3 / 4);
+      audio_bps_ = std::max(sample(audio_bytes_), audio_bps_ * 3 / 4);
+      control_bps_ = std::max(sample(control_bytes_), control_bps_ * 3 / 4);
       paced_bps_ = sample(paced_bytes_);
       if (paced_bps_) last_paced_ms_ = now_ms;
       traffic_sample_ms_ = now_ms;
     }
     const bool idle = queue_ms == 0 && paced_bytes_.load(std::memory_order_relaxed) == 0 &&
         (last_paced_ms_ < 0 || now_ms - last_paced_ms_ >= 350);
-    const bool pressure = !media_transport_ready_.load() ||
-        (!idle && (is_congested_.load() || controller_->IsOverusing() ||
-                   cwnd_reduce_ratio_ >= 0.1));
-    const int64_t priority = std::max(audio_reserve_bps_, priority_bps_);
+    // Video overuse can outlive the last frame. While idle, keep the GCC
+    // limit in that case without indefinitely pausing file transfers.
+    const bool overuse = controller_->IsOverusing() || cwnd_reduce_ratio_ >= 0.1;
+    const bool pressure = !media_transport_ready_.load() || is_congested_.load() ||
+                          (!idle && overuse);
+    const int64_t audio_budget = std::max(audio_reserve_bps_, audio_bps_);
+    const int64_t priority = audio_budget + control_bps_;
     const size_t overhead = network_overhead_bytes_.load() +
         (enable_srtp_ && audio_data_srtp_enabled_ ? 16 : 0);
     const auto file_reserve = bulk_pacer_->Allocate(
-        target_bitrate_, priority, std::max(sent_media + sent_protection, paced_bps_),
-        idle && !audio && priority < 32000, queue_ms, pressure, overhead);
+        target_bitrate_, audio_budget, control_bps_,
+        std::max(sent_media + sent_protection, paced_bps_),
+        idle && !overuse, queue_ms, pressure, overhead);
     // A short burst of control messages must not consume the entire
     // following second of the encoder's budget.
     const int64_t other = std::max(audio_reserve_bps_,

@@ -8,6 +8,11 @@
 #include "common.h"
 
 namespace minirtc {
+namespace {
+// A paused bucket drains repairs at 8 KiB/s. Recheck its credit on the
+// KCP timer cadence so a short pause cannot leave a 150 ms sleep behind.
+constexpr auto kBudgetRecheck = std::chrono::microseconds(10000);
+}  // namespace
 
 RtpDataSender::RtpDataSender(TaskQueue& queue,
                              std::shared_ptr<IOStatistics> statistics, bool pace_bulk,
@@ -105,7 +110,7 @@ void RtpDataSender::SendBatch() {
         const auto delay = bulk_pacer_->Spend(cost, now);
         if (delay.count() > 0) {
           if (count) break;
-          next_batch_ = now + delay;
+          next_batch_ = now + std::min(delay, kBudgetRecheck);
           ScheduleBatchLocked();
           return;
         }
@@ -115,8 +120,12 @@ void RtpDataSender::SendBatch() {
       pending_.pop_front();
     }
     if (pace_bulk_) {
-      const auto service_time = std::chrono::microseconds(
-          1000000ULL * bytes / share.bytes_per_second);
+      // During a pause Spend() still enforces the shared repair budget.
+      // Charge only the channel's own delivery limit to its local clock.
+      const unsigned rate =
+          share.pause_new ? bytes_per_second_ : share.bytes_per_second;
+      const auto service_time =
+          std::chrono::microseconds(1000000ULL * bytes / rate);
       // Keep at most one batch of credit for a late wakeup. Charging from
       // the prior deadline avoids accumulating timer jitter on fast LANs.
       next_batch_ = std::max(next_batch_, std::chrono::steady_clock::now() - service_time)
