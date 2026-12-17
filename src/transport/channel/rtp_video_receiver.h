@@ -8,6 +8,8 @@
 #define _RTP_VIDEO_RECEIVER_H_
 
 #include <atomic>
+#include <condition_variable>
+#include <thread>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -39,19 +41,45 @@
 
 namespace minirtc {
 using namespace webrtc;
+
+// One feedback clock and reverse-path budget per transport. Only actual
+// wire arrivals enter this controller, including the auxiliary SSRCs.
+class VideoFeedback {
+ public:
+  VideoFeedback(std::shared_ptr<webrtc::Clock> clock,
+                std::function<int(const char*, size_t)> send);
+  ~VideoFeedback();
+  void Report(const webrtc::RtpPacketReceived& packet);
+  void SetTransportOverhead(size_t bytes) {
+    controller_.SetTransportOverhead(webrtc::DataSize::Bytes(bytes));
+  }
+
+ private:
+  void Run();
+  const std::shared_ptr<webrtc::Clock> clock_;
+  const uint32_t ssrc_;
+  RtcpSender sender_;
+  ReceiveSideCongestionController controller_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  size_t pending_bytes_ = 0;
+  bool stopped_ = false;
+  std::thread worker_;
+};
+
 class RtpVideoReceiver : public ThreadBase {
  public:
   RtpVideoReceiver(std::shared_ptr<SystemClock> clock);
   RtpVideoReceiver(std::shared_ptr<SystemClock> clock,
-                   std::shared_ptr<IOStatistics> io_statistics);
+                   std::shared_ptr<IOStatistics> io_statistics,
+                   std::shared_ptr<VideoFeedback> feedback = nullptr);
   virtual ~RtpVideoReceiver();
 
  public:
   void InsertRtpPacket(RtpPacket& rtp_packet);
   void SetFecEnabled(bool enabled);
   void SetTransportOverhead(size_t bytes) {
-    receive_side_congestion_controller_.SetTransportOverhead(
-        webrtc::DataSize::Bytes(bytes));
+    feedback_->SetTransportOverhead(bytes);
   }
 
   void SetSendDataFunc(std::function<int(const char*, size_t)> data_send_func);
@@ -177,14 +205,8 @@ class RtpVideoReceiver : public ThreadBase {
   void ScheduleNextNackLocked();
   int SendRtcpRR(ReceiverReport& rtcp_rr);
 
-  void SendCombinedRtcpPacket(
-      std::vector<std::unique_ptr<RtcpPacket>> rtcp_packets);
-
-  void SendRemb(int64_t bitrate_bps, std::vector<uint32_t> ssrcs);
-
  private:
   bool Process() override;
-  void ReportRtpArrival(const webrtc::RtpPacketReceived& packet);
   void RtcpThread();
 
  private:
@@ -265,7 +287,6 @@ class RtpVideoReceiver : public ThreadBase {
   std::mutex rtcp_mtx_;
   std::mutex rtcp_sender_mtx_;
   std::condition_variable rtcp_cv_;
-  size_t pending_rtp_bytes_ = 0;  // Protected by rtcp_mtx_.
   std::chrono::steady_clock::time_point last_send_rtcp_rr_ts_;
   std::atomic<bool> rtcp_stop_ = false;
   int rtcp_rr_interval_ms_ = 5000;
@@ -306,8 +327,7 @@ class RtpVideoReceiver : public ThreadBase {
   RemoteCaptureTimeEstimator rtp_timestamp_mapper_;
   std::shared_ptr<SystemClock> system_clock_;
   std::shared_ptr<webrtc::Clock> clock_;
-  ReceiveSideCongestionController receive_side_congestion_controller_;
-  RtcpFeedbackSenderInterface* active_remb_module_ = nullptr;
+  std::shared_ptr<VideoFeedback> feedback_;
 
   std::unique_ptr<RtcpSender> rtcp_sender_;
   std::unique_ptr<NackRequester> nack_;

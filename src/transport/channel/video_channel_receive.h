@@ -31,7 +31,9 @@ class VideoChannelReceive : public MediaChannel {
   void Initialize(rtp::PAYLOAD_TYPE payload_type) override {
     Initialize(payload_type, rtp::VideoRtxPayloadType(payload_type));
   }
-  void Initialize(rtp::PAYLOAD_TYPE payload_type, rtp::PAYLOAD_TYPE rtx_pt);
+  void Initialize(rtp::PAYLOAD_TYPE payload_type, rtp::PAYLOAD_TYPE rtx_pt,
+                  std::shared_ptr<VideoFeedback> feedback = nullptr);
+  std::function<int(const char*, size_t)> RtcpSendFunction() const;
   void SetFecEnabled(bool enabled) override { fec_enabled_ = enabled; }
   void SetTransportOverhead(size_t bytes) {
     if (rtp_video_receiver_) rtp_video_receiver_->SetTransportOverhead(bytes);

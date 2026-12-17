@@ -468,14 +468,17 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
 
   {
     std::unique_lock lock(stream_receivers_mutex_);
+    std::shared_ptr<VideoFeedback> feedback;
     for (auto& [_, context] : stream_receivers_) {
       if (context) {
         if (context->type == StreamType::kVideo) {
           context->transceiver->SetFecEnabled(video_fec_enabled_);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
               video_abs_recv_time_ext_id_);
-          std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
-              ->Initialize(video_codec_payload_type, video_rtx_pt);
+          auto receiver = std::static_pointer_cast<VideoChannelReceive>(context->transceiver);
+          if (!feedback)
+            feedback = std::make_shared<VideoFeedback>(webrtc_clock_, receiver->RtcpSendFunction());
+          receiver->Initialize(video_codec_payload_type, video_rtx_pt, feedback);
         } else if (context->type == StreamType::kAudio) {
           context->transceiver->SetFecEnabled(audio_red_negotiated_);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
