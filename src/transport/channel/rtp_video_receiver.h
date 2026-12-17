@@ -63,6 +63,7 @@ class VideoFeedback {
   std::mutex mutex_;
   std::condition_variable cv_;
   size_t pending_bytes_ = 0;
+  bool pending_marker_ = false;
   bool stopped_ = false;
   std::thread worker_;
 };

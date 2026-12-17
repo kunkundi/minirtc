@@ -1603,25 +1603,42 @@ VideoFeedback::~VideoFeedback() {
 void VideoFeedback::Report(const webrtc::RtpPacketReceived& packet) {
   controller_.OnReceivedPacket(packet, MediaType::VIDEO);
   std::lock_guard lock(mutex_);
-  if (!pending_bytes_) cv_.notify_one();
+  // A frame end can advance the deadline even when earlier packets are
+  // already pending. Coalesce markers until the worker checks it again.
+  const bool wake = !pending_bytes_ || (packet.Marker() && !pending_marker_);
+  pending_marker_ |= packet.Marker();
   pending_bytes_ += packet.size();
+  if (wake) cv_.notify_one();
 }
 
 void VideoFeedback::Run() {
   constexpr auto interval = TimeDelta::Millis(200);
   int64_t estimate_bps = kMinFeedbackEstimateBps;
-  auto sample_start = clock_->CurrentTime();
+  auto sample_start = Timestamp::Zero();
   size_t sample_bytes = 0;
   auto delay = TimeDelta::PlusInfinity();
   while (true) {
     std::unique_lock lock(mutex_);
-    cv_.wait_for(lock, std::chrono::microseconds(std::min(delay, interval).us()),
-                 [&] { return stopped_ || (delay.IsInfinite() && pending_bytes_); });
+    const auto ready = [&] {
+      return stopped_ || pending_marker_ || (delay.IsInfinite() && pending_bytes_);
+    };
+    auto wait = delay;
+    if (sample_bytes) {
+      wait = std::min(wait, sample_start + interval - clock_->CurrentTime());
+    }
+    if (wait.IsInfinite()) {
+      cv_.wait(lock, ready);
+    } else if (wait > TimeDelta::Zero()) {
+      cv_.wait_for(lock, std::chrono::microseconds(wait.us()), ready);
+    }
     if (stopped_) return;
-    sample_bytes += std::exchange(pending_bytes_, 0);
+    pending_marker_ = false;
+    const auto bytes = std::exchange(pending_bytes_, 0);
     lock.unlock();
 
     const auto now = clock_->CurrentTime();
+    if (!sample_bytes) sample_start = now;
+    sample_bytes += bytes;
     const auto elapsed = now - sample_start;
     if (sample_bytes) {
       // A partial window can already prove a higher rate. Decay by at most
@@ -1637,10 +1654,7 @@ void VideoFeedback::Run() {
         controller_.OnBitrateChanged(static_cast<int>(estimate_bps));
       }
     }
-    if (elapsed >= interval) {
-      sample_start = now;
-      sample_bytes = 0;
-    }
+    if (elapsed >= interval) sample_bytes = 0;
     // Flush the last packet of a probe even when no new packets arrive.
     delay = std::max(controller_.MaybeProcess(), TimeDelta::Millis(1));
   }
