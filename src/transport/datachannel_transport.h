@@ -38,7 +38,8 @@ class ResolutionAdapter;
 
 class Stream {
  public:
-  Stream(std::shared_ptr<::rtc::Track> track, uint32_t ssrc);
+  Stream(std::shared_ptr<::rtc::Track> track, uint32_t ssrc, uint32_t rtx_ssrc = 0);
+  ~Stream();
 
   std::shared_ptr<::rtc::Track> track_;
   std::shared_ptr<MediaCodec> codec_;
@@ -52,6 +53,7 @@ class Stream {
   std::atomic<int> adapted_frame_rate_{60};
   uint64_t audio_sample_count_ = 0;
   uint32_t ssrc_ = 0;
+  uint32_t rtx_ssrc_ = 0;
   // Accessed only on this connection's encode queue.
   int applied_bitrate_ = 0;
   int requested_frame_rate_ = 0;

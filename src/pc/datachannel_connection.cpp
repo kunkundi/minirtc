@@ -10,6 +10,7 @@
 #include "network_proxy.h"
 #include "nlohmann/json.hpp"
 #include "web_input_router.h"
+#include "web_video_feedback.h"
 
 namespace minirtc {
 
@@ -685,13 +686,12 @@ std::shared_ptr<Stream> DataChannelConnection::AddVideo(
     video.addH265Codec(rtp::H265,
                        "profile-id=1;tier-flag=0;level-id=153;tx-mode=SRST");
   video.addH264Codec(rtp::H264);
-  video.addExtMap(
-      {3, "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"});
-  video.addSSRC(ssrc, cname, msid, cname);
+  const uint32_t rtx_ssrc = GenerateUniqueSsrc();
+  WebVideoFeedback::Offer(video, ssrc, rtx_ssrc, cname, msid);
   video.setDirection(::rtc::Description::Direction::SendRecv);
   auto track = peer_connection->addTrack(video);
   track->onOpen(onOpen);
-  return std::make_shared<Stream>(track, ssrc);
+  return std::make_shared<Stream>(track, ssrc, rtx_ssrc);
 }
 
 std::shared_ptr<Stream> DataChannelConnection::AddAudio(

@@ -17,6 +17,7 @@
 #include "rtc/mediahandler.hpp"
 #include "rtc/rtcpsrreporter.hpp"
 #include "web_qos_controller.h"
+#include "web_video_feedback.h"
 
 namespace minirtc {
 
@@ -29,7 +30,8 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
   ~WebMediaHandler() override;
   void Stop();
   void RegisterStream(
-      uint32_t ssrc, std::shared_ptr<::rtc::RtcpSrReporter> reporter = nullptr);
+      uint32_t ssrc, std::shared_ptr<::rtc::RtcpSrReporter> reporter = nullptr,
+      WebVideoFeedback feedback = {});
   bool CanEncode(uint32_t ssrc);
   void SetFrameDeadline(int deadline_ms);
   bool AdmitAudio(size_t payload_size);
@@ -63,6 +65,9 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
     int64_t last_recovery_ms = -1;
     std::map<uint32_t, int64_t> sender_reports;
     std::shared_ptr<::rtc::RtcpSrReporter> reporter;
+    WebVideoFeedback feedback;
+    std::shared_ptr<::rtc::RtcpSrReporter> rtx_reporter;
+    uint16_t next_rtx_sequence = 0;
     bool sequence_started = false;
     uint16_t next_sequence = 0;
   };
@@ -104,6 +109,9 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
   double tokens_ = 0;
   double repair_tokens_ = 0;
   double audio_tokens_ = 0;
+  // Count requested originals separately from actual repair transmissions.
+  uint64_t nack_count_ = 0, rtx_count_ = 0, rtx_bytes_ = 0;
+  uint64_t media_count_ = 0, legacy_repairs_ = 0;
   std::thread worker_;
 };
 

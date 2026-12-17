@@ -7,6 +7,7 @@
 #include <sstream>
 #include <vector>
 
+#include "common.h"
 #include "log.h"
 #include "native_video_frame.h"
 #include "nlohmann/json.hpp"
@@ -15,8 +16,13 @@
 
 namespace minirtc {
 
-Stream::Stream(std::shared_ptr<::rtc::Track> track, uint32_t ssrc)
-    : track_(std::move(track)), ssrc_(ssrc) {}
+Stream::Stream(std::shared_ptr<::rtc::Track> track, uint32_t ssrc, uint32_t rtx_ssrc)
+    : track_(std::move(track)), ssrc_(ssrc), rtx_ssrc_(rtx_ssrc) {}
+
+Stream::~Stream() {
+  SSRCManager::Instance().DeleteSsrc(ssrc_);
+  if (rtx_ssrc_) SSRCManager::Instance().DeleteSsrc(rtx_ssrc_);
+}
 
 DataChannelTransport::DataChannelTransport(
     std::shared_ptr<SystemClock> clock,
@@ -814,15 +820,18 @@ void DataChannelTransport::ConfigureVideoFromAnswer(
       else
         packetizer =
             std::make_shared<::rtc::H264RtpPacketizer>(separator, config, 1150);
+      const auto feedback = WebVideoFeedback::Negotiate(
+          offer, remote, pt, stream.rtx_ssrc_);
       media_handler_->RegisterStream(
-          stream.ssrc_, std::make_shared<::rtc::RtcpSrReporter>(config));
+          stream.ssrc_, std::make_shared<::rtc::RtcpSrReporter>(config), feedback);
       packetizer->addToChain(media_handler_);
       stream.track_->setMediaHandler(packetizer);
       stream.video_codec_type_ = type;
       stream.video_limits_ = *limits;
       stream.codec_ = std::move(encoder);
-      LOG_INFO("Web video [{}] negotiated {} (PT {}) using {}", remote.mid(),
-               accepted->format, pt, stream.codec_->GetEncoderName());
+      LOG_INFO("Web video [{}] negotiated {} (PT {}) using {}, RTX PT={} AST={}",
+               remote.mid(), accepted->format, pt, stream.codec_->GetEncoderName(),
+               feedback.rtx_pt, feedback.abs_send_time);
       break;
     }
     if (!stream.codec_)
