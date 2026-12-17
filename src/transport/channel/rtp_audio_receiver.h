@@ -34,7 +34,7 @@ class RtpAudioReceiver {
   void SetSendDataFunc(std::function<int(const char*, size_t)> data_send_func);
 
   void SetOnReceiveData(
-      std::function<void(const char*, size_t, uint16_t, uint32_t)>
+      std::function<void(const char*, size_t, uint16_t, uint32_t, int)>
           on_receive_data) {
     on_receive_data_ = on_receive_data;
   }
@@ -48,7 +48,7 @@ class RtpAudioReceiver {
                             int64_t now_us);
 
  private:
-  std::function<void(const char*, size_t, uint16_t, uint32_t)>
+  std::function<void(const char*, size_t, uint16_t, uint32_t, int)>
       on_receive_data_ = nullptr;
 
  private:
