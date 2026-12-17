@@ -23,11 +23,12 @@ VideoChannelReceive::VideoChannelReceive(
 
 VideoChannelReceive::~VideoChannelReceive() {}
 
-void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
+void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type,
+                                     rtp::PAYLOAD_TYPE rtx_pt) {
   rtp_video_receiver_ =
       std::make_unique<RtpVideoReceiver>(clock_, ice_io_statistics_);
   rtp_video_receiver_->SetLogContext(channel_name_);
-  rtp_video_receiver_->SetMediaConfig(ssrc_, rtx_ssrc_, payload_type);
+  rtp_video_receiver_->SetMediaConfig(ssrc_, rtx_ssrc_, payload_type, rtx_pt);
   rtp_video_receiver_->SetFecEnabled(fec_enabled_);
   rtp_video_receiver_->SetAbsoluteSendTimeExtensionId(
       abs_send_time_ext_id_);

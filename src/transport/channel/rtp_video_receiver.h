@@ -63,12 +63,20 @@ class RtpVideoReceiver : public ThreadBase {
 
   void SetMediaConfig(uint32_t remote_ssrc, uint32_t rtx_ssrc,
                       rtp::PAYLOAD_TYPE media_payload_type) {
+    SetMediaConfig(remote_ssrc, rtx_ssrc, media_payload_type,
+                   rtp::VideoRtxPayloadType(media_payload_type));
+  }
+  void SetMediaConfig(uint32_t remote_ssrc, uint32_t rtx_ssrc,
+                      rtp::PAYLOAD_TYPE media_payload_type,
+                      rtp::PAYLOAD_TYPE rtx_pt) {
     if (remote_ssrc_.load() != remote_ssrc) {
       rtp_timestamp_mapper_.Reset();
       ResetPathTiming();
     }
     remote_ssrc_.store(remote_ssrc);
-    rtx_ssrc_.store(rtx_ssrc != remote_ssrc ? rtx_ssrc : 0);
+    rtx_pt_ = rtx_pt;
+    rtx_ssrc_.store(rtx_pt != rtp::UNDEFINED && rtx_ssrc != remote_ssrc
+                        ? rtx_ssrc : 0);
     media_payload_type_ = media_payload_type;
   }
 
@@ -285,6 +293,7 @@ class RtpVideoReceiver : public ThreadBase {
   uint32_t ssrc_ = 0;
   std::atomic<uint32_t> remote_ssrc_{0};
   std::atomic<uint32_t> rtx_ssrc_{0};
+  rtp::PAYLOAD_TYPE rtx_pt_ = rtp::UNDEFINED;
   rtp::PAYLOAD_TYPE media_payload_type_ = rtp::PAYLOAD_TYPE::H264;
   std::string log_context_ = "video";
   std::optional<uint8_t> abs_send_time_ext_id_;

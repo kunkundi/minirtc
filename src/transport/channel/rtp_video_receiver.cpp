@@ -137,10 +137,10 @@ RtpVideoReceiver::~RtpVideoReceiver() {
 bool RtpVideoReceiver::RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
                                                  RtpPacket* media_packet) {
   const uint32_t media_ssrc = remote_ssrc_.load();
-  if (!media_packet || rtx_packet.PayloadType() != rtp::VideoRtxPayloadType(media_payload_type_) ||
+  if (!media_packet || rtx_packet.PayloadType() != rtx_pt_ ||
       rtx_packet.PayloadSize() < 2 || rtx_packet.HeaderSize() < kFixedHeaderSize ||
       media_ssrc == 0 || media_payload_type_ == rtp::PAYLOAD_TYPE::UNDEFINED ||
-      media_payload_type_ == rtp::PAYLOAD_TYPE::RTX) {
+      media_payload_type_ == rtx_pt_) {
     return false;
   }
 
@@ -320,7 +320,7 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
   // FEC, RTX and padding share the auxiliary sequence space. Report actual
   // arrivals, including late repairs, so successful RTX is not misreported as
   // loss between two repair packets. Reconstructed media is never fed to BWE.
-  const bool actual_rtx = packet.PayloadType() == rtp::VideoRtxPayloadType(media_payload_type_) &&
+  const bool actual_rtx = packet.PayloadType() == rtx_pt_ &&
                           rtx_ssrc_.load() != 0 && packet.Ssrc() == rtx_ssrc_.load();
   if (repair || actual_rtx) {
     webrtc::RtpPacketReceived received;
@@ -342,7 +342,7 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
 
 void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
                                          bool fec_recovered) {
-  const bool is_rtx = rtp_packet.PayloadType() == rtp::VideoRtxPayloadType(media_payload_type_);
+  const bool is_rtx = rtp_packet.PayloadType() == rtx_pt_;
   const bool is_recovered = fec_recovered || is_rtx;
   const uint32_t negotiated_rtx_ssrc = rtx_ssrc_.load();
   if (is_rtx &&

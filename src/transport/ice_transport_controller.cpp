@@ -140,7 +140,7 @@ IceTransportController::~IceTransportController() {
 
 void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
                                     rtp::PAYLOAD_TYPE video_codec_payload_type,
-                                    bool video_rtx_enabled,
+                                    rtp::PAYLOAD_TYPE video_rtx_pt,
                                     bool hardware_acceleration,
                                     bool native_video_output,
                                     std::optional<uint8_t>
@@ -161,7 +161,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
       ? std::make_shared<std::function<void()>>(std::move(first_video_frame)) : nullptr);
   offer_peer_ = offer_peer;
   remote_user_id_ = remote_user_id;
-  video_rtx_enabled_ = video_rtx_enabled;
+  video_rtx_enabled_ = video_rtx_pt != rtp::UNDEFINED;
   video_abs_send_time_ext_id_ = video_abs_send_time_ext_id;
   video_abs_recv_time_ext_id_ = video_abs_recv_time_ext_id;
   audio_abs_send_time_ext_id_ = audio_abs_send_time_ext_id;
@@ -440,8 +440,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
           context->transceiver->SetAbsoluteSendTimeExtensionId(
               video_abs_send_time_ext_id_);
           std::static_pointer_cast<VideoChannelSend>(context->transceiver)
-              ->Initialize(video_codec_payload_type, paced_sender_,
-                           video_rtx_enabled_);
+              ->Initialize(video_codec_payload_type, paced_sender_, video_rtx_pt);
           // No repair generation before the first connection allocation.
           FecProtectionConfig initial;
           initial.source_ratio = 0;
@@ -474,7 +473,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
           context->transceiver->SetFecEnabled(video_fec_enabled_);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
               video_abs_recv_time_ext_id_);
-          context->transceiver->Initialize(video_codec_payload_type);
+          std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
+              ->Initialize(video_codec_payload_type, video_rtx_pt);
         } else if (context->type == StreamType::kAudio) {
           context->transceiver->SetFecEnabled(audio_red_negotiated_);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
