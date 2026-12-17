@@ -247,6 +247,7 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
   int ignored_packets = 0;
   int failed_lookups = 0;
   int duplicate_feedbacks = 0;
+  bool has_received_packet = false;
   bool supports_ecn = true;
   std::vector<PacketResult> packet_result_vector;
   for (const rtcp::CongestionControlFeedback::PacketInfo& packet_info :
@@ -282,6 +283,7 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
                                 ? report_offset - packet_info.arrival_time_offset
                                 : Timestamp::MinusInfinity();
       result.arrival_time_offset = packet_info.arrival_time_offset;
+      has_received_packet = true;
       supports_ecn &= packet_info.ecn != EcnMarking::kNotEct;
     }
     result.ecn = packet_info.ecn;
@@ -310,7 +312,8 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
                      rhs.sent_packet.sequence_number;
             });
   return ToTransportFeedback(std::move(packet_result_vector),
-                             feedback_receive_time, supports_ecn);
+                             feedback_receive_time,
+                             has_received_packet && supports_ecn);
 }
 
 std::optional<TransportPacketsFeedback>
