@@ -5238,6 +5238,14 @@ void IceTransportController::ScheduleCongestionControl() {
         if (!is_running_.load() || !media_transport_ready_.load()) return;
         webrtc::ProcessInterval msg;
         msg.at_time = webrtc_clock_->CurrentTime();
+        {
+          std::lock_guard lock(transport_feedback_adapter_mutex_);
+          const auto rtt = video_network_estimate_
+              ? video_network_estimate_->round_trip_time : TimeDelta::PlusInfinity();
+          transport_feedback_adapter_.ExpireInFlight(msg.at_time, rtt);
+          msg.data_in_flight = transport_feedback_adapter_.GetOutstandingData();
+        }
+        UpdateCongestedState();
         PostUpdates(controller_->OnProcessInterval(msg));
         ScheduleCongestionControl();
       },
