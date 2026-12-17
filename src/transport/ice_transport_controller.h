@@ -151,8 +151,7 @@ class IceTransportController
   void FullIntraRequestAllVideoStreams();
 
   void UpdateNetworkAvaliablity(bool network_available);
-  void SetRelayPath(bool relay_path, bool host_direct_path,
-                    int64_t rtt_ms, size_t network_overhead_bytes);
+  void SetRelayPath(bool relay_path, int64_t rtt_ms, size_t network_overhead_bytes);
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
 
@@ -679,10 +678,9 @@ class IceTransportController
   std::atomic<bool> dtls_ready_{false};
   std::atomic<bool> media_transport_ready_{false};
   std::atomic<int64_t> startup_rtt_ms_{0};
-  // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<size_t> network_overhead_bytes_{28};  // IPv4/UDP until ICE selects a pair.
+  // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
-  std::atomic<int> host_direct_path_state_{-1};
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.
   double cwnd_reduce_ratio_ = 0;  // Protected by stream_senders_mutex_.
   std::atomic<int64_t> video_transport_bitrate_bps_{MINIRTC_INIT_BITRATE};
@@ -747,7 +745,6 @@ class IceTransportController
   bool audio_codec_inited_ = false;
 
  private:
-  int applied_probe_limit_bps_ = -1;  // Congestion queue.
   int video_bitrate_limit_bps_ = 0;  // Accessed only on the congestion queue.
   int64_t target_bitrate_ = 0;
   int64_t audio_reserve_bps_ = 0;  // CC queue, audio bypasses the pacer.

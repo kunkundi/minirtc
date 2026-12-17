@@ -127,15 +127,15 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateExponentialProbing(
   assert(state_ == State::kInit);
   assert(start_bitrate_ > DataRate::Zero());
 
-  // When probing at 1.8 Mbps ( 6x 300), this represents a threshold of
-  // 1.2 Mbps to continue probing.
+  // Feedback can lower the estimate while the first picture drains.
+  // Base both startup clusters on the reduced estimate in that case.
   const DataRate base =
       require_video_ && !relay_path_ && estimated_bitrate_ > DataRate::Zero()
           ? std::min(start_bitrate_, estimated_bitrate_)
           : start_bitrate_;
   std::vector<DataRate> probes = {config_.first_exponential_probe_scale * base};
   if (config_.second_exponential_probe_scale > 0) {
-    probes.push_back(config_.second_exponential_probe_scale * start_bitrate_);
+    probes.push_back(config_.second_exponential_probe_scale * base);
   }
   auto result = InitiateProbing(at_time, probes, true);
   if (!result.empty() && relay_path_ && relay_config_.initial_retry_limit > 0) {
@@ -770,9 +770,9 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
       probe_further = false;
     }
     pending_probes.push_back(CreateProbeClusterConfig(now, bitrate));
-    // Every entry point, including startup and allocation changes, obeys the
-    // same recovery budget even if it supplied more than one cluster.
-    if (recovering) break;
+    // Recovery permits one cluster. Stop at the ceiling too, so a small
+    // allocation does not send the same capped startup probe twice.
+    if (recovering || bitrate == max_probe_bitrate) break;
   }
   time_last_probing_initiated_ = now;
   last_probe_target_ = pending_probes.back().target_data_rate;

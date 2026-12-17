@@ -628,6 +628,9 @@ typedef void (*MiniRtcOnNetStatusReport)(const char* peer_id, const size_t peer_
 // Peer configuration
 // -----------------------------------------------------------------------------
 
+/// Native sender's initial estimate before transport feedback is available.
+enum { MiniRtcDefaultStartBitrateBps = 300000 };
+
 /**
  * @brief Peer configuration. Zero-initialize the structure and set the required fields.
  *
@@ -706,11 +709,11 @@ typedef struct {
   MiniRtcOnReceiveEncodedVideo on_receive_encoded_video;
 
   /// Native P2P/direct-IP congestion-control starting estimate in bps.
-  /// Zero or values outside [300000, 20000000] use the default 2500000.
+  /// Zero or values outside [300000, 20000000] use MiniRtcDefaultStartBitrateBps.
   /// INI mode reads [bandwidth] direct_start_bitrate_bps instead.
   int direct_start_bitrate_bps;
   /// Native TURN congestion-control starting estimate in bps.
-  /// Zero or values outside [300000, 20000000] use the default 1500000.
+  /// Zero or values outside [300000, 20000000] use MiniRtcDefaultStartBitrateBps.
   /// INI mode reads [bandwidth] relay_start_bitrate_bps instead.
   int relay_start_bitrate_bps;
   /// Suppress native padding probes until the first local video packet is queued.
