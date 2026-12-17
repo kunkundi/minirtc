@@ -253,7 +253,7 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
        feedback.packets()) {
     const SsrcAndRtpSequencenumber key = {packet_info.ssrc,
                                          packet_info.sequence_number};
-    const bool received = packet_info.arrival_time_offset.IsFinite();
+    const bool received = packet_info.received;
     std::optional<PacketFeedback> packet_feedback =
         RetrievePacketFeedback(key, received);
     if (!packet_feedback) {
@@ -277,8 +277,10 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
     PacketResult result;
     result.sent_packet = packet_feedback->sent;
     result.previously_reported_lost = packet_feedback->reported_lost;
-    if (packet_info.arrival_time_offset.IsFinite()) {
-      result.receive_time = report_offset - packet_info.arrival_time_offset;
+    if (received) {
+      result.receive_time = packet_info.arrival_time_offset.IsFinite()
+                                ? report_offset - packet_info.arrival_time_offset
+                                : Timestamp::MinusInfinity();
       result.arrival_time_offset = packet_info.arrival_time_offset;
       supports_ecn &= packet_info.ecn != EcnMarking::kNotEct;
     }

@@ -423,6 +423,7 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     max_recv_time = std::max(max_recv_time, feedback.receive_time);
 
   for (const auto& feedback : feedbacks) {
+    if (!feedback.receive_time.IsFinite()) continue;
     TimeDelta feedback_rtt =
         report.feedback_time - feedback.sent_packet.send_time;
     TimeDelta min_pending_time = max_recv_time - feedback.receive_time;
