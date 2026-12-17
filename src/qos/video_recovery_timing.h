@@ -48,7 +48,7 @@ constexpr int64_t SoftFirConfirmationDelayMs(int64_t rtt_ms) {
   // before requesting a large key frame.  Bound the delay so low-RTT paths do
   // not emit FIR for a packet that was already in flight, while high-RTT paths
   // still retain useful time before the hard deadline.
-  return std::clamp<int64_t>(rtt_ms, 75, 150);
+  return std::clamp<int64_t>(rtt_ms, 30, 150);
 }
 
 constexpr int64_t HardFrameRecoveryDeadlineMs(int64_t rtt_ms) {
@@ -56,7 +56,11 @@ constexpr int64_t HardFrameRecoveryDeadlineMs(int64_t rtt_ms) {
   // RTT.  Reserve one more RTT plus processing margin for the final RTX to
   // return before abandoning the frame.  The previous 4x+80 deadline could
   // expire before that last recovery response arrived.
-  return std::clamp<int64_t>(5 * rtt_ms + 80, 350, kRtxLifetimeMs);
+  // Keep the floor well above SoftFrameRecoveryDeadlineMs +
+  // SoftFirConfirmationDelayMs so a low-RTT loss still gets the normal
+  // soft-warning -> FIR escalation path, and above the 200 ms sparse-desktop
+  // discovery window (HardFrameRecoveryDeadlineMs(0) is used for that).
+  return std::clamp<int64_t>(5 * rtt_ms + 80, 250, kRtxLifetimeMs);
 }
 
 }  // namespace video_recovery

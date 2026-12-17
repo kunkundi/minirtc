@@ -211,17 +211,19 @@ std::optional<DataRate> ProbeBitrateEstimator::HandleProbeAndEstimateBitrate(
 
   double ratio = receive_rate / send_rate;
   if (ratio > kMaxValidRatio) {
-    cluster->rejection_reason = "receive_send_ratio";
-    rejected_cluster_id_ = std::max(rejected_cluster_id_, cluster_id);
-    if (estimated_cluster_id_ == cluster_id) estimated_data_rate_.reset();
+    // On Wi-Fi (A-MPDU aggregation) or high-speed LAN NICs, a short probe
+    // cluster can arrive compressed in a single burst (receive_rate >>
+    // send_rate). That indicates the link delivered the probe without
+    // bottlenecking at send_rate; cap the estimate conservatively at
+    // send_rate * 0.9 instead of discarding an otherwise complete probe.
     LOG_DEBUG(
-        "Probe feedback rejected: id={} reason=receive_send_ratio "
-        "actual_packets={} target_packets={} actual_bytes={} "
-        "target_bytes={} send_bitrate_bps={} receive_bitrate_bps={} ratio={}",
+        "Probe feedback burst-compressed: id={} actual_packets={} "
+        "target_packets={} actual_bytes={} target_bytes={} "
+        "send_bitrate_bps={} receive_bitrate_bps={} ratio={}",
         cluster_id, cluster->num_probes, cluster->target_probes,
         cluster->size_total.bytes(), cluster->target_size.bytes(),
         send_rate.bps(), receive_rate.bps(), ratio);
-    return std::nullopt;
+    receive_rate = send_rate * 0.9;
   }
   if (!cluster->result_reported) {
     LOG_DEBUG(

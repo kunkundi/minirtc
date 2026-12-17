@@ -61,14 +61,14 @@ int main() {
                  "must not enable on relay path");
   }
 
-  // 3. Must stay inactive when RTT exceeds entry threshold (10 ms).
+  // 3. Must stay inactive when RTT exceeds entry threshold (15 ms).
   {
-    auto in = HealthyLanInput(1300, 12);
+    auto in = HealthyLanInput(1300, 20);
     ok &= Expect(!policy.Evaluate(in, &reason) && !policy.active(),
-                 "must not enable when RTT > 10 ms");
+                 "must not enable when RTT > 15 ms");
   }
 
-  // 4. Activates on healthy host-direct UDP LAN with RTT <= 10 ms.
+  // 4. Activates on healthy host-direct UDP LAN with RTT <= 15 ms.
   {
     auto in = HealthyLanInput(1400, 3);
     ok &= Expect(policy.Evaluate(in, &reason) && policy.active(),
@@ -77,28 +77,28 @@ int main() {
                  "enable transition reason mismatch");
   }
 
-  // 5. Hysteresis: remains active up to 15 ms, exits immediately above 15 ms.
+  // 5. Hysteresis: remains active up to 25 ms, exits immediately above 25 ms.
   {
-    auto in = HealthyLanInput(1500, 14);
+    auto in = HealthyLanInput(1500, 24);
     ok &= Expect(!policy.Evaluate(in, &reason) && policy.active(),
-                 "should remain active within RTT hysteresis band (<= 15 ms)");
+                 "should remain active within RTT hysteresis band (<= 25 ms)");
 
-    in = HealthyLanInput(1600, 16);
+    in = HealthyLanInput(1600, 26);
     ok &= Expect(policy.Evaluate(in, &reason) && !policy.active(),
-                 "should exit immediately when RTT > 15 ms");
+                 "should exit immediately when RTT > 25 ms");
     ok &= Expect(reason && std::string(reason) == "rtt_exceeded",
                  "RTT exit reason mismatch");
   }
 
-  // 6. Cooldown prevents rapid flapping for 2 seconds after health fallback.
+  // 6. Cooldown prevents rapid flapping for 1 second after health fallback.
   {
-    auto in = HealthyLanInput(3500, 3);
+    auto in = HealthyLanInput(2000, 3);
     ok &= Expect(!policy.Evaluate(in, &reason) && !policy.active(),
-                 "must stay disabled during 2 s cooldown");
+                 "must stay disabled during 1 s cooldown");
 
-    in = HealthyLanInput(3600, 3);
+    in = HealthyLanInput(2700, 3);
     ok &= Expect(policy.Evaluate(in, &reason) && policy.active(),
-                 "should re-enable once 2 s cooldown expires");
+                 "should re-enable once 1 s cooldown expires");
   }
 
   // 7. Immediate fallback on overuse, packet loss, cwnd pushback, or route switch.
@@ -116,11 +116,25 @@ int main() {
                  "Reset should clear cooldown for fresh route");
 
     in = HealthyLanInput(3900, 3);
-    in.recent_settled_lost = 1;
+    in.recent_settled_lost = 2;
     ok &= Expect(policy.Evaluate(in, &reason) && !policy.active(),
                  "must exit immediately on settled packet loss");
     ok &= Expect(reason && std::string(reason) == "packet_loss",
                  "packet loss exit reason mismatch");
+
+    policy.Reset();
+    ok &= Expect(policy.Evaluate(HealthyLanInput(3950, 3)) && policy.active(),
+                 "should re-enable after reset");
+
+    in = HealthyLanInput(3970, 3);
+    in.fraction_loss = 2;
+    ok &= Expect(!policy.Evaluate(in, &reason) && policy.active(),
+                 "should tolerate up to 2/255 fraction loss");
+
+    in = HealthyLanInput(3980, 3);
+    in.fraction_loss = 3;
+    ok &= Expect(policy.Evaluate(in, &reason) && !policy.active(),
+                 "must exit when fraction loss exceeds 2/255");
 
     policy.Reset();
     ok &= Expect(policy.Evaluate(HealthyLanInput(4000, 3)) && policy.active(),

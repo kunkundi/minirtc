@@ -287,7 +287,10 @@ std::vector<ProbeClusterConfig> CongestionControl::ResetConstraints(
       new_constraints.max_data_rate.value_or(DataRate::PlusInfinity());
   starting_rate_ = new_constraints.starting_rate;
   ClampConstraints();
-  startup_pacing_limit_ = !relay_path_ && wait_for_video_ ? starting_rate_ : std::nullopt;
+  // Do not hard-cap direct pacing to the conservative starting bitrate during
+  // startup; let the default pacing multiplier drain initial keyframes smoothly
+  // while congestion signals (overuse / loss) still throttle impaired links.
+  startup_pacing_limit_ = std::nullopt;
 
   bandwidth_estimation_->SetBitrates(starting_rate_, min_data_rate_,
                                      max_data_rate_, new_constraints.at_time);
@@ -1086,8 +1089,12 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
       impaired || slow_direct_video ||
       last_loss_base_state_ != LossBasedState::kDelayBasedEstimate;
   if (recovering && !relay_path_) {
-    const double headroom =
-        burst_hold_active_ || last_estimated_fraction_loss_ >= 25 ? 1.0 : 1.4;
+    // Never clamp pacing to 1.0x target_rate on direct video: a single 4K
+    // delta frame (~40 KB) at 3-4 Mbps takes >80 ms and triggers continuous
+    // pacer admission drops.
+    const double headroom = burst_hold_active_ ? 1.0
+                           : last_estimated_fraction_loss_ >= 25 ? 1.25
+                                                                  : 1.5;
     pacing_rate = std::min(pacing_rate, last_loss_based_target_rate_ * headroom);
   }
   // Loss recovery padding can otherwise refill the same queue while a
@@ -1101,14 +1108,17 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   msg.time_window = TimeDelta::Seconds(1);
   msg.data_window = pacing_rate * msg.time_window;
   msg.pad_window = padding_rate * msg.time_window;
-  msg.max_burst_size = lan_direct_active ? LanLowLatencyPolicy::kMaxBurstSize
-                                         : PacingController::kMaxBurstSize;
+  // Cap burst size to 63 KB (standard WebRTC) to prevent Wi-Fi AP buffer
+  // overflow and sudden packet loss bursts on 4K keyframes.
+  msg.max_burst_size = PacingController::kMaxBurstSize;
   if (recovering || startup_pacing_limit_ || alr_pacing_limit_.IsFinite())
     msg.max_burst_size = std::clamp(pacing_rate * TimeDelta::Millis(5),
                                     DataSize::Bytes(2400), PacingController::kMaxBurstSize);
+  const bool healthy_direct = !relay_path_ && !recovering;
   msg.max_hold_back_window =
-      lan_direct_active ? LanLowLatencyPolicy::kMaxHoldBackWindow
-                        : LanLowLatencyPolicy::kDefaultMaxHoldBackWindow;
+      (lan_direct_active || healthy_direct)
+          ? LanLowLatencyPolicy::kMaxHoldBackWindow
+          : LanLowLatencyPolicy::kDefaultMaxHoldBackWindow;
   return msg;
 }
 }  // namespace minirtc

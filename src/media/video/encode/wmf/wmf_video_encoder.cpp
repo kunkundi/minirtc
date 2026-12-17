@@ -513,10 +513,10 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (applied_tuning && quick_sync_desktop_) {
       switch (config_.video_degradation_preference) {
         case MiniRtcVideoDegradationPreferenceMaintainResolution:
-          quality_vs_speed = 100;
+          quality_vs_speed = 70;
           break;
         case MiniRtcVideoDegradationPreferenceBalanced:
-          quality_vs_speed = codec_ == VideoCodecType::H265 ? 75 : 50;
+          quality_vs_speed = 50;
           break;
         case MiniRtcVideoDegradationPreferenceMaintainFrameRate:
           break;

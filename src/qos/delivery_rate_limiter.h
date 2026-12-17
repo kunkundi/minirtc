@@ -303,7 +303,11 @@ class DeliveryRateLimiter {
   };
 
   static DataRate InitialLimit(DataRate target) {
-    return std::min(target * 1.25, DataRate::KilobitsPerSec(6000));
+    // Keep the refresh/keyframe pacing headroom relative to the current
+    // target instead of capping it at an absolute 6 Mbps. A fixed ceiling
+    // falls below a 4K desktop's own bitrate and re-creates the pacer queue
+    // spikes this limiter exists to prevent.
+    return target * 1.5;
   }
 
   static bool IsOrdinary(const PacketResult& packet) {

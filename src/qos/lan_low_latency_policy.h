@@ -19,11 +19,11 @@ namespace minirtc {
 class LanLowLatencyPolicy {
  public:
   static constexpr webrtc::TimeDelta kEnterMaxRtt =
-      webrtc::TimeDelta::Millis(10);
-  static constexpr webrtc::TimeDelta kExitMaxRtt =
       webrtc::TimeDelta::Millis(15);
+  static constexpr webrtc::TimeDelta kExitMaxRtt =
+      webrtc::TimeDelta::Millis(25);
   static constexpr webrtc::TimeDelta kCooldownAfterFallback =
-      webrtc::TimeDelta::Seconds(2);
+      webrtc::TimeDelta::Millis(1000);
   // Allow four 250 ms feedback intervals before returning to normal pacing.
   static constexpr webrtc::TimeDelta kMaxFeedbackAge =
       webrtc::TimeDelta::Seconds(1);
@@ -68,7 +68,7 @@ class LanLowLatencyPolicy {
                              in.round_trip_time >= webrtc::TimeDelta::Zero() &&
                              !in.rtt_above_limit;
     const bool healthy = !in.overusing && !in.loss_decreasing &&
-                         in.fraction_loss == 0 && in.recent_settled_lost == 0 &&
+                         in.fraction_loss <= 2 && in.recent_settled_lost <= 1 &&
                          in.encoding_rate_ratio >= kMinEncodingRateRatio;
 
     if (active_) {
