@@ -33,8 +33,8 @@ class AudioJitterBuffer {
   };
 
   // True transfers responsibility for scheduling the next drain to the
-  // caller. A positive distance identifies a redundant copy. Its arrival
-  // can preempt a pending loss timer, but never the media playout clock.
+  // caller. An original or a redundant copy (positive RED distance) can
+  // preempt a pending loss timer, but never the media playout clock.
   bool Insert(const uint8_t* data, size_t size, uint16_t sequence,
               uint32_t timestamp, int64_t now_us, int red_distance = 0) {
     if (!data || size == 0 || size > 1275) return false;
@@ -132,7 +132,7 @@ class AudioJitterBuffer {
       due = std::max(due, std::min(next_due_us_, head.arrival_us + kMaxHoldUs));
     }
     if (due > now_us) {
-      waiting_for_hole_ = continuous && missing && now_us < red_until_us_;
+      waiting_for_hole_ = continuous && missing;
       *delay_us = due - now_us;
       return std::nullopt;
     }
