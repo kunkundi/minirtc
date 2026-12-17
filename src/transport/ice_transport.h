@@ -213,7 +213,7 @@ class IceTransport {
                             RtcpPacketInfo* rtcp_packet_info);
 
   bool HandleCongestionControlFeedback(const RtcpCommonHeader& rtcp_block,
-                                       RtcpPacketInfo* rtcp_packet_info);
+                                       webrtc::Timestamp receive_time);
 
   bool HandleNack(const RtcpCommonHeader& rtcp_block,
                   RtcpPacketInfo* rtcp_packet_info);

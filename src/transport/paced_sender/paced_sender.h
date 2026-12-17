@@ -347,7 +347,6 @@ class PacedSender : public webrtc::RtpPacketPacer,
 
   // Filtered size of enqueued packets, in bytes.
   rtc::ExpFilter packet_size_;
-  bool include_overhead_;
 
   Stats current_stats_;
   mutable std::mutex stats_mutex_;

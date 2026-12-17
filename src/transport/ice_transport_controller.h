@@ -151,8 +151,8 @@ class IceTransportController
   void FullIntraRequestAllVideoStreams();
 
   void UpdateNetworkAvaliablity(bool network_available);
-  void SetRelayPath(bool relay_path, bool host_direct_path = false,
-                    int64_t rtt_ms = 0);
+  void SetRelayPath(bool relay_path, bool host_direct_path,
+                    int64_t rtt_ms, size_t network_overhead_bytes);
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
 
@@ -177,7 +177,8 @@ class IceTransportController
   void OnTransportClockOffset(int64_t offset_us, int64_t rtt_us);
   void ResetTransportClockOffset();
   void OnCongestionControlFeedback(
-      const webrtc::rtcp::CongestionControlFeedback& feedback);
+      const webrtc::rtcp::CongestionControlFeedback& feedback,
+      webrtc::Timestamp receive_time);
   void OnReceiveNack(uint32_t media_ssrc,
                      const std::vector<uint16_t>& nack_sequence_numbers);
 
@@ -192,9 +193,11 @@ class IceTransportController
   int ConfigureStreamCodecs(bool hardware_acceleration, VideoCodecType codec_type);
 
  private:
+  void UpdateTransportOverhead();
+
   struct PacketFeedbackRegistration {
-    int64_t send_time_ms = 0;
-    size_t send_size = 0;  // Includes SRTP overhead when the packet is protected.
+    webrtc::Timestamp send_time = webrtc::Timestamp::MinusInfinity();
+    size_t send_size = 0;  // Wire bytes including SRTP and network headers.
     bool tracked = false;
     int64_t fec_feedback_id = -1;
     std::optional<webrtc::SentPacket> sent_packet;
@@ -676,6 +679,7 @@ class IceTransportController
   std::atomic<bool> media_transport_ready_{false};
   std::atomic<int64_t> startup_rtt_ms_{0};
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
+  std::atomic<size_t> network_overhead_bytes_{28};  // IPv4/UDP until ICE selects a pair.
   std::atomic<int> relay_path_state_{-1};
   std::atomic<int> host_direct_path_state_{-1};
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.

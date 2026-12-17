@@ -219,6 +219,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
       // to meet the 100 ms admission limit at the expense of path capacity.
       media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent,
       disable_receiver_padding_probing_);
+  paced_sender_->SetIncludeOverhead();
   paced_sender_->SetPacingRates(DataRate::BitsPerSec(300000), DataRate::Zero());
   paced_sender_->SetSendBurstInterval(
       PacerBurstInterval(relay_path_state == 1, host_direct_path_state == 1));
@@ -492,6 +493,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     }
   }
 
+  UpdateTransportOverhead();
   UpdateMediaTransportState();
 }
 
@@ -2865,18 +2867,36 @@ void IceTransportController::UpdateNetworkAvaliablity(bool network_available) {
   UpdateMediaTransportState();
 }
 
-void IceTransportController::SetRelayPath(bool relay_path,
-                                          bool host_direct_path, int64_t rtt_ms) {
+void IceTransportController::UpdateTransportOverhead() {
+  const size_t network_bytes = network_overhead_bytes_.load();
+  if (paced_sender_) {
+    // The video pacer sees RTP before AES-GCM protection. RTCP is unprotected.
+    constexpr size_t kSrtpTagBytes = 16;
+    paced_sender_->SetTransportOverhead(
+        DataSize::Bytes(network_bytes + (enable_srtp_ ? kSrtpTagBytes : 0)));
+  }
+  std::shared_lock lock(stream_receivers_mutex_);
+  for (const auto& [_, context] : stream_receivers_) {
+    if (context && context->type == StreamType::kVideo && context->transceiver)
+      std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
+          ->SetTransportOverhead(network_bytes);
+  }
+}
+
+void IceTransportController::SetRelayPath(bool relay_path, bool host_direct_path,
+                                          int64_t rtt_ms,
+                                          size_t network_overhead_bytes) {
   startup_rtt_ms_.store(std::clamp<int64_t>(rtt_ms, 0, 2000));
   const bool normalized_host_direct = host_direct_path && !relay_path;
   host_direct_path_state_.store(normalized_host_direct ? 1 : 0,
                                 std::memory_order_release);
   relay_path_state_.store(relay_path ? 1 : 0, std::memory_order_release);
-  if (!task_queue_cc_ || !controller_) return;
 
   // Queue the reset while holding the adapter lock, before any packet on the
   // new route can enqueue its sent/feedback notification to congestion control.
   std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
+  network_overhead_bytes_.store(network_overhead_bytes);
+  if (!task_queue_cc_ || !controller_) return;
   rtc::NetworkRoute route;
   route.connected = true;
   route.local = route.local.CreateWithTurn(relay_path);
@@ -2885,6 +2905,7 @@ void IceTransportController::SetRelayPath(bool relay_path,
       [this, relay_path, normalized_host_direct, route_id] {
         if (!controller_) return;
         cc_route_id_ = route_id;
+        UpdateTransportOverhead();
         ResetFecAdaptation(false);
         const auto now = webrtc_clock_->CurrentTime();
         if (paced_sender_) {
@@ -4056,14 +4077,16 @@ void IceTransportController::OnReceiverReport(
 }
 
 void IceTransportController::OnCongestionControlFeedback(
-    const webrtc::rtcp::CongestionControlFeedback& feedback) {
-  task_queue_trans_fb_->PostTask([this, feedback]() mutable {
+    const webrtc::rtcp::CongestionControlFeedback& feedback,
+    webrtc::Timestamp receive_time) {
+  if (!task_queue_trans_fb_) return;
+  task_queue_trans_fb_->PostTask([this, feedback, receive_time]() {
     std::optional<webrtc::TransportPacketsFeedback> feedback_msg;
     {
       std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
       feedback_msg =
           transport_feedback_adapter_.ProcessCongestionControlFeedback(
-              feedback, Timestamp::Micros(clock_->CurrentTimeUs()));
+              feedback, receive_time);
     }
     if (feedback_msg.has_value() && task_queue_cc_) {
       task_queue_cc_->PostTask([this, feedback_msg]() mutable {
@@ -4097,8 +4120,10 @@ IceTransportController::RegisterPacketForFeedback(
     const webrtc::RtpPacketToSend& packet,
     const webrtc::PacedPacketInfo& pacing_info, size_t send_size) {
   PacketFeedbackRegistration registration;
-  registration.send_time_ms = clock_->CurrentTimeMs();
-  registration.send_size = send_size;
+  std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
+  registration.send_time = webrtc_clock_->CurrentTime();
+  // send_size already includes the actual SRTP trailer, if present.
+  registration.send_size = send_size + network_overhead_bytes_.load();
   const std::optional<int64_t> transport_seq =
       packet.transport_sequence_number();
   registration.tracked = transport_seq.has_value();
@@ -4108,20 +4133,16 @@ IceTransportController::RegisterPacketForFeedback(
 
   rtc::SentPacket sent_packet;
   sent_packet.packet_id = static_cast<int>(*transport_seq);
-  sent_packet.send_time_ms = registration.send_time_ms;
   sent_packet.info.included_in_feedback = true;
   sent_packet.info.included_in_allocation = true;
-  sent_packet.info.packet_size_bytes = send_size;
+  sent_packet.info.packet_size_bytes = registration.send_size;
   sent_packet.info.packet_type = rtc::PacketType::kData;
 
-  {
-    std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
-    registration.fec_feedback_id = transport_feedback_adapter_.AddPacket(
-        packet, pacing_info, send_size - packet.size(),
-        webrtc::Timestamp::Millis(registration.send_time_ms));
-    registration.sent_packet =
-        transport_feedback_adapter_.ProcessSentPacket(sent_packet);
-  }
+  registration.fec_feedback_id = transport_feedback_adapter_.AddPacket(
+      packet, pacing_info, registration.send_size - packet.size(),
+      registration.send_time);
+  registration.sent_packet = transport_feedback_adapter_.ProcessSentPacket(
+      sent_packet, registration.send_time);
   return registration;
 }
 
@@ -4152,20 +4173,19 @@ void IceTransportController::OnSentPacket(
 
     rtc::SentPacket sent_packet;
     sent_packet.packet_id = -1;
-    sent_packet.send_time_ms = registration.send_time_ms;
     sent_packet.info.included_in_feedback = false;
     sent_packet.info.included_in_allocation = true;
     sent_packet.info.packet_size_bytes = registration.send_size;
     sent_packet.info.packet_type = rtc::PacketType::kData;
 
     std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
-    transport_feedback_adapter_.ProcessSentPacket(sent_packet);
+    transport_feedback_adapter_.ProcessSentPacket(sent_packet,
+                                                   registration.send_time);
   }
 
   if (task_queue_cc_) {
     const size_t packet_size = registration.send_size;
-    const webrtc::Timestamp sent_time =
-        webrtc::Timestamp::Millis(registration.send_time_ms);
+    const webrtc::Timestamp sent_time = registration.send_time;
     const int probe_id = pacing_info.probe_cluster_id;
     const bool is_video =
         packet.packet_type() == webrtc::RtpPacketMediaType::kVideo;

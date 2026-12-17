@@ -76,6 +76,21 @@ const char* CandidateRelayProtocol(const NiceCandidate* candidate)
     return "";
 }
 
+// Estimate the local wire cost. Only a local TURN allocation wraps packets
+// in ChannelData. Stream transports may coalesce records or add TCP options.
+size_t NetworkOverheadBytes(const NiceCandidate& local,
+                            std::string_view relay_protocol) {
+  const auto& address = nice_address_is_valid(&local.base_addr)
+                            ? local.base_addr : local.addr;
+  const size_t ip = nice_address_ip_version(&address) == 6 ? 40 : 20;
+  const bool turn = local.type == NICE_CANDIDATE_TYPE_RELAYED;
+  const bool tcp = turn ? relay_protocol == "TCP" || relay_protocol == "TLS"
+                        : local.transport != NICE_CANDIDATE_TRANSPORT_UDP;
+  const size_t channel_data = turn ? 4 : 0;
+  const size_t tls_record = turn && relay_protocol == "TLS" ? 22 : 0;
+  return ip + (tcp ? 20 : 8) + channel_data + tls_record;
+}
+
 std::string CandidateAddress(const NiceAddress& address) {
   char ip[NICE_ADDRESS_STRING_LEN] = {};
   nice_address_to_string(&address, ip);
@@ -623,7 +638,8 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
            CandidateTransportName(local->transport),
            CandidateTypeName(remote->type),
            CandidateTransportName(remote->transport));
-  LOG_INFO("Selected local TURN transport: {}", CandidateRelayProtocol(local));
+  const char* relay_protocol = CandidateRelayProtocol(local);
+  LOG_INFO("Selected local TURN transport: {}", relay_protocol);
   const auto local_address = CandidateAddress(local->addr);
   const auto remote_address = CandidateAddress(remote->addr);
   LOG_DEBUG("Selected ICE addresses: local={} remote={}", local_address, remote_address);
@@ -646,7 +662,7 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     previous = traversal_type_;
     traversal_type_ = relay ? TraversalType::TRelay : TraversalType::TP2P;
     local_endpoint_ = relay ? "" : local_address;
-    relay_protocol_ = CandidateRelayProtocol(local);
+    relay_protocol_ = relay_protocol;
     remote_endpoint_ = relay ? "" : remote_address;
   }
   if (on_selected_route_ && previous != (relay ? TraversalType::TRelay : TraversalType::TP2P))
@@ -677,7 +693,9 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     ice_transport_controller_->ResetTransportClockOffset();
     const auto rtt_us =
         nice_agent_get_selected_rtt_us(agent, stream_id, component_id);
-    ice_transport_controller_->SetRelayPath(relay, host_direct, rtt_us / 1000);
+    ice_transport_controller_->SetRelayPath(
+        relay, host_direct, rtt_us / 1000,
+        NetworkOverheadBytes(*local, relay_protocol));
   }
   auto net_traffic_stats = MiniRtcEmptyNetTrafficStats();
   net_traffic_stats.srtp_active = ice_transport_controller_ &&
@@ -807,6 +825,8 @@ bool IceTransport::ParseRtcpPacket(const uint8_t* buffer, size_t size,
     return false;
   }
 
+  // Use one arrival timestamp for all blocks, before parsing or dispatch.
+  const auto receive_time = webrtc::Timestamp::Micros(clock_->CurrentTimeUs());
   const uint8_t* next_block = buffer;
   size_t remaining = size;
   bool valid = true;
@@ -834,7 +854,7 @@ bool IceTransport::ParseRtcpPacket(const uint8_t* buffer, size_t size,
         switch (rtcp_block.fmt()) {
           case webrtc::rtcp::CongestionControlFeedback::kFeedbackMessageType:
             block_valid =
-                HandleCongestionControlFeedback(rtcp_block, rtcp_packet_info);
+                HandleCongestionControlFeedback(rtcp_block, receive_time);
             break;
           case webrtc::rtcp::Nack::kFeedbackMessageType:
             block_valid = HandleNack(rtcp_block, rtcp_packet_info);
@@ -923,19 +943,13 @@ bool IceTransport::HandleReceiverReport(const RtcpCommonHeader& rtcp_block,
 }
 
 bool IceTransport::HandleCongestionControlFeedback(
-    const RtcpCommonHeader& rtcp_block, RtcpPacketInfo* rtcp_packet_info) {
+    const RtcpCommonHeader& rtcp_block, webrtc::Timestamp receive_time) {
   webrtc::rtcp::CongestionControlFeedback feedback;
   if (!feedback.Parse(rtcp_block) || feedback.packets().empty()) {
     return false;
   }
-  // uint32_t first_media_source_ssrc = feedback.packets()[0].ssrc;
-  // if (first_media_source_ssrc == local_media_ssrc() ||
-  //     registered_ssrcs_.contains(first_media_source_ssrc)) {
-  //   rtcp_packet_info->congestion_control_feedback.emplace(std::move(feedback));
-  // }
-
   if (ice_transport_controller_) {
-    ice_transport_controller_->OnCongestionControlFeedback(feedback);
+    ice_transport_controller_->OnCongestionControlFeedback(feedback, receive_time);
   }
   return true;
 }

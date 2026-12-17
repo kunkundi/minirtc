@@ -47,7 +47,6 @@ PacedSender::PacedSender(std::shared_ptr<IceAgent> ice_agent,
       transport_ready_(false),
       is_shutdown_(false),
       packet_size_(/*alpha=*/0.95),
-      include_overhead_(false),
       disable_receiver_padding_probing_(disable_receiver_padding_probing),
       task_queue_pacer_(task_queue),
       last_send_time_(webrtc::Timestamp::Millis(0)),
@@ -572,11 +571,7 @@ void PacedSender::EnqueuePacketOnQueue(
 
 void PacedSender::EnqueueReadyPacket(
     std::unique_ptr<webrtc::RtpPacketToSend> packet) {
-  size_t packet_size = packet->payload_size() + packet->padding_size();
-  if (include_overhead_) {
-    packet_size += packet->headers_size();
-  }
-  packet_size_.Apply(1, packet_size);
+  packet_size_.Apply(1, pacing_controller_.PacketSize(*packet).bytes());
   if (!has_local_video_ &&
       packet->packet_type() == webrtc::RtpPacketMediaType::kVideo) {
     has_local_video_ = true;
@@ -634,7 +629,6 @@ void PacedSender::SetAccountForAudioPackets(bool account_for_audio) {
 
 void PacedSender::SetIncludeOverhead() {
   RunOrPost([this] {
-    include_overhead_ = true;
     pacing_controller_.SetIncludeOverhead();
     MaybeProcessPackets(webrtc::Timestamp::MinusInfinity());
   });

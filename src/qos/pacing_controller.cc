@@ -216,7 +216,7 @@ void PacingController::EnqueuePacket(std::unique_ptr<RtpPacketToSend> packet) {
     packet_sender_->OnKeyframeEnqueued(packet->Ssrc(), packet->capture_time());
   }
 
-  prober_.OnIncomingPacket(DataSize::Bytes(packet->payload_size()));
+  prober_.OnIncomingPacket(PacketSize(*packet));
   if (prober_.is_probing()) {
     ClearProbingSendFailure("media_packet_available");
   }
@@ -291,9 +291,17 @@ PacingController::SizeInPacketsPerRtpPacketMediaType() const {
   return packet_queue_.SizeInPacketsPerRtpPacketMediaType();
 }
 
+DataSize PacingController::PacketSize(const RtpPacketToSend& packet) const {
+  DataSize size = DataSize::Bytes(packet.payload_size() + packet.padding_size());
+  if (include_overhead_)
+    size += DataSize::Bytes(packet.headers_size()) + transport_overhead_per_packet_;
+  return size;
+}
+
 DataSize PacingController::QueueSizeData() const {
   DataSize size = packet_queue_.SizeInPayloadBytes();
   if (include_overhead_) {
+    size += packet_queue_.SizeInHeaderBytes();
     size += static_cast<int64_t>(packet_queue_.SizeInPackets()) *
             transport_overhead_per_packet_;
   }
@@ -431,8 +439,7 @@ void PacingController::ProcessPackets() {
       std::vector<std::unique_ptr<RtpPacketToSend>> keepalive_packets =
           packet_sender_->GeneratePadding(DataSize::Bytes(1));
       for (auto& packet : keepalive_packets) {
-        keepalive_data_sent +=
-            DataSize::Bytes(packet->payload_size() + packet->padding_size());
+        keepalive_data_sent += PacketSize(*packet);
         packet_sender_->SendPacket(std::move(packet), PacedPacketInfo());
         for (auto& packet : packet_sender_->FetchFec()) {
           EnqueuePacket(std::move(packet));
@@ -521,13 +528,7 @@ void PacingController::ProcessPackets() {
       break;
     } else {
       const RtpPacketMediaType packet_type = *rtp_packet->packet_type();
-      DataSize packet_size = DataSize::Bytes(rtp_packet->payload_size() +
-                                             rtp_packet->padding_size());
-
-      if (include_overhead_) {
-        packet_size += DataSize::Bytes(rtp_packet->headers_size()) +
-                       transport_overhead_per_packet_;
-      }
+      const DataSize packet_size = PacketSize(*rtp_packet);
 
       packet_sender_->SendPacket(std::move(rtp_packet), pacing_info);
       for (auto& packet : packet_sender_->FetchFec()) {

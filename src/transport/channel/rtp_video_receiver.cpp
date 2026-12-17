@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <vector>
 
 #include "common.h"
@@ -96,6 +97,8 @@ RtpVideoReceiver::RtpVideoReceiver(std::shared_ptr<SystemClock> clock,
       nack_(std::make_unique<NackRequester>(clock_)) {
   SetThreadName("RtpVideoReceiver");
   last_recovery_stats_log_ms_ = clock_->CurrentTime().ms();
+  // Use the video startup rate until the first receive sample is available.
+  receive_side_congestion_controller_.OnBitrateChanged(300000);
   rtcp_thread_ = std::thread(&RtpVideoReceiver::RtcpThread, this);
 
 #ifdef SAVE_RTP_RECV_STREAM
@@ -328,8 +331,7 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
       received.set_arrival_time(clock_->CurrentTime());
       received.set_payload_type_frequency(kVideoPayloadTypeFrequency);
       received.SetAbsoluteSendTimeExtensionId(abs_send_time_ext_id_);
-      receive_side_congestion_controller_.OnReceivedPacket(received,
-                                                           MediaType::VIDEO);
+      ReportRtpArrival(received);
     }
   }
   for (const auto& bytes : recovered) {
@@ -385,8 +387,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     // Congestion feedback describes wire arrivals. A large IDR can keep
     // arriving after its assembly deadline. Hiding those packets from BWE
     // would stall ACKs precisely when the sender needs to drain the queue.
-    receive_side_congestion_controller_.OnReceivedPacket(
-        rtp_packet_received, MediaType::VIDEO);
+    ReportRtpArrival(rtp_packet_received);
     // Probe padding uses the RTX sequence space, separate from media.
     if (is_media_padding && media_packet->Ssrc() != remote_ssrc_.load()) return;
   }
@@ -1587,34 +1588,66 @@ void RtpVideoReceiver::StopRtcp() {
     return;
   }
 
-  rtcp_stop_.store(true);
+  {
+    std::lock_guard lock(rtcp_mtx_);
+    rtcp_stop_.store(true);
+  }
   rtcp_cv_.notify_all();
   if (rtcp_thread_.joinable()) {
     rtcp_thread_.join();
   }
 }
 
+void RtpVideoReceiver::ReportRtpArrival(const webrtc::RtpPacketReceived& packet) {
+  receive_side_congestion_controller_.OnReceivedPacket(packet, MediaType::VIDEO);
+  // Wake the idle scheduler once per batch, including a single probe packet.
+  std::lock_guard lock(rtcp_mtx_);
+  if (pending_rtp_bytes_ == 0) rtcp_cv_.notify_one();
+  pending_rtp_bytes_ += packet.size();
+}
+
 void RtpVideoReceiver::RtcpThread() {
-  auto feedback_delay = std::chrono::milliseconds(25);
+  const auto interval = TimeDelta::Millis(rtcp_scheduler_interval_ms_);
+  auto feedback_delay = interval;
+  bool idle = true;
+  auto sample_start = clock_->CurrentTime();
+  size_t sample_bytes = 0;
   while (!rtcp_stop_.load()) {
     std::unique_lock<std::mutex> lock(rtcp_mtx_);
-    if (rtcp_cv_.wait_for(lock, feedback_delay,
-                          [&]() { return rtcp_stop_.load(); })) {
-      break;
-    }
+    rtcp_cv_.wait_for(lock, std::chrono::microseconds(feedback_delay.us()), [&] {
+      return rtcp_stop_.load() || (idle && pending_rtp_bytes_ != 0);
+    });
+    if (rtcp_stop_.load()) break;
+    sample_bytes += pending_rtp_bytes_;
+    pending_rtp_bytes_ = 0;
     lock.unlock();
+
+    // Budget feedback against this stream's incoming RTP rate. A receive-only
+    // endpoint may have no local video send bitrate at all.
+    const auto sample_time = clock_->CurrentTime();
+    const auto sample_duration = sample_time - sample_start;
+    if (sample_duration >= interval) {
+      if (sample_bytes > 0) {
+        const auto rate = DataSize::Bytes(sample_bytes) / sample_duration;
+        receive_side_congestion_controller_.OnBitrateChanged(
+            static_cast<int>(std::min<int64_t>(rate.bps(),
+                                               std::numeric_limits<int>::max())));
+      }
+      sample_bytes = 0;
+      sample_start = sample_time;
+    }
 
     {
       std::lock_guard fec_lock(fec_mtx_);
-      if (fec_receiver_) fec_receiver_->Expire(clock_->CurrentTime().ms());
+      if (fec_receiver_) fec_receiver_->Expire(sample_time.ms());
     }
     // Flush the last packets of a short probe even if no more RTP arrives.
     // Keep receiver reports on their existing cadence while honoring the
     // congestion feedback generator's earlier deadline.
     const auto next_feedback =
         receive_side_congestion_controller_.MaybeProcess();
-    feedback_delay = std::chrono::milliseconds(std::clamp<int64_t>(
-        next_feedback.ms(), 1, rtcp_scheduler_interval_ms_));
+    idle = next_feedback.IsInfinite();
+    feedback_delay = std::clamp(next_feedback, TimeDelta::Millis(1), interval);
 
     auto now = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(

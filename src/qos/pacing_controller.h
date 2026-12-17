@@ -173,7 +173,8 @@ class PacingController {
   // values are used as lookup index).
   const std::array<int, kNumMediaTypes>& SizeInPacketsPerRtpPacketMediaType()
       const;
-  // Totals size of packets in the pacer queue.
+  // Packet and queue sizes use the same configured wire overhead.
+  DataSize PacketSize(const RtpPacketToSend& packet) const;
   DataSize QueueSizeData() const;
   bool HasKeyframePackets(uint32_t ssrc) const {
     return packet_queue_.HasKeyframePackets(ssrc);

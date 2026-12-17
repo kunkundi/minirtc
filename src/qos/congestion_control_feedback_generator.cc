@@ -52,8 +52,7 @@ void CongestionControlFeedbackGenerator::OnReceivedPacket(
 
 Timestamp CongestionControlFeedbackGenerator::NextFeedbackTime() const {
   if (!first_arrival_time_since_feedback_) {
-    return std::max(clock_->CurrentTime() + min_time_between_feedback_,
-                    next_possible_feedback_send_time_);
+    return Timestamp::PlusInfinity();
   }
 
   if (!marker_bit_seen_) {
@@ -102,10 +101,12 @@ void CongestionControlFeedbackGenerator::SendFeedback(Timestamp now) {
 
 void CongestionControlFeedbackGenerator::CalculateNextPossibleSendTime(
     DataSize feedback_size, Timestamp now) {
-  TimeDelta time_since_last_sent = now - last_feedback_sent_time_;
-  DataSize debt_payed = time_since_last_sent * max_feedback_rate_;
-  send_rate_debt_ = debt_payed > send_rate_debt_ ? DataSize::Zero()
-                                                 : send_rate_debt_ - debt_payed;
+  const TimeDelta elapsed = now - last_feedback_sent_time_;
+  // Don't carry debt past the maximum feedback interval, especially across
+  // an idle period with only occasional keepalives.
+  const DataSize paid = elapsed >= max_time_between_feedback_
+                            ? send_rate_debt_ : elapsed * max_feedback_rate_;
+  send_rate_debt_ -= std::min(paid, send_rate_debt_);
   send_rate_debt_ += feedback_size + packet_overhead_;
   last_feedback_sent_time_ = now;
   next_possible_feedback_send_time_ =

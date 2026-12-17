@@ -180,8 +180,7 @@ bool TransportFeedbackAdapter::RemovePacket(
 }
 
 std::optional<SentPacket> TransportFeedbackAdapter::ProcessSentPacket(
-    const rtc::SentPacket& sent_packet) {
-  auto send_time = Timestamp::Millis(sent_packet.send_time_ms);
+    const rtc::SentPacket& sent_packet, Timestamp send_time) {
   // TODO(srte): Only use one way to indicate that packet feedback is used.
   if (sent_packet.info.included_in_feedback || sent_packet.packet_id != -1) {
     int64_t unwrapped_seq_num =

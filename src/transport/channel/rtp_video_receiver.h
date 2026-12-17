@@ -49,6 +49,10 @@ class RtpVideoReceiver : public ThreadBase {
  public:
   void InsertRtpPacket(RtpPacket& rtp_packet);
   void SetFecEnabled(bool enabled);
+  void SetTransportOverhead(size_t bytes) {
+    receive_side_congestion_controller_.SetTransportOverhead(
+        webrtc::DataSize::Bytes(bytes));
+  }
 
   void SetSendDataFunc(std::function<int(const char*, size_t)> data_send_func);
 
@@ -180,6 +184,7 @@ class RtpVideoReceiver : public ThreadBase {
 
  private:
   bool Process() override;
+  void ReportRtpArrival(const webrtc::RtpPacketReceived& packet);
   void RtcpThread();
 
  private:
@@ -260,6 +265,7 @@ class RtpVideoReceiver : public ThreadBase {
   std::mutex rtcp_mtx_;
   std::mutex rtcp_sender_mtx_;
   std::condition_variable rtcp_cv_;
+  size_t pending_rtp_bytes_ = 0;  // Protected by rtcp_mtx_.
   std::chrono::steady_clock::time_point last_send_rtcp_rr_ts_;
   std::atomic<bool> rtcp_stop_ = false;
   int rtcp_rr_interval_ms_ = 5000;

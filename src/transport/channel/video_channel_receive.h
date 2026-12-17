@@ -33,6 +33,9 @@ class VideoChannelReceive : public MediaChannel {
   }
   void Initialize(rtp::PAYLOAD_TYPE payload_type, rtp::PAYLOAD_TYPE rtx_pt);
   void SetFecEnabled(bool enabled) override { fec_enabled_ = enabled; }
+  void SetTransportOverhead(size_t bytes) {
+    if (rtp_video_receiver_) rtp_video_receiver_->SetTransportOverhead(bytes);
+  }
   void Destroy() override;
 
   void SetAbsoluteSendTimeExtensionId(
