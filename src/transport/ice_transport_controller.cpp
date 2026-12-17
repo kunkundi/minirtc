@@ -2919,12 +2919,10 @@ void IceTransportController::SetRelayPath(bool relay_path, bool host_direct_path
           paced_sender_->PauseProbingUntil(now);
           paced_sender_->SetSendBurstInterval(
               PacerBurstInterval(relay_path, normalized_host_direct));
-          paced_sender_->SetMaxBurstSize(PacingController::kMaxBurstSize);
-          paced_sender_->SetMaxHoldBackWindow(
-              PacedSender::kDefaultMaxHoldBackWindow);
         }
         PostUpdates(controller_->SetRelayPath(relay_path, now, true,
-                                              normalized_host_direct));
+                                              normalized_host_direct),
+                    /*route_changed=*/true);
       });
 }
 
@@ -4219,7 +4217,8 @@ void IceTransportController::OnSentPacket(
   }
 }
 
-void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
+void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
+                                         bool route_changed) {
   if (update.congestion_window) {
     congestion_window_size_ = *update.congestion_window;
     UpdateCongestedState();
@@ -4240,29 +4239,12 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
       applied_audio_reserve_bps_ != audio_reserve_bps_)
     update.pacer_config =
         controller_->GetPacingRates(webrtc_clock_->CurrentTime());
-  if (update.pacer_config && task_queue_pacer_ && paced_sender_) {
-    applied_audio_reserve_bps_ = audio_reserve_bps_;
-    // Allocation alone does not protect audio during a long IDR. Its
-    // packets bypass this pacer and still need airtime as the IDR drains.
-    const DataRate total = update.pacer_config->data_rate();
-    const DataRate reserve = std::min(total * 0.5,
-                                      DataRate::BitsPerSec(audio_reserve_bps_));
-    const DataRate data_rate = total - reserve;
-    const DataRate padding = update.pacer_config->pad_rate();
-    const DataRate pad_rate = padding - std::min(padding, reserve);
-    const auto max_burst_size = update.pacer_config->max_burst_size;
-    const auto max_hold_back_window =
-        update.pacer_config->max_hold_back_window;
-    task_queue_pacer_->PostTask(
-        [this, data_rate, pad_rate, max_burst_size, max_hold_back_window]() {
-          if (max_burst_size) {
-            paced_sender_->SetMaxBurstSize(*max_burst_size);
-          }
-          if (max_hold_back_window) {
-            paced_sender_->SetMaxHoldBackWindow(*max_hold_back_window);
-          }
-          paced_sender_->SetPacingRates(data_rate, pad_rate);
-        });
+  if ((update.pacer_config || route_changed) && task_queue_pacer_ &&
+      paced_sender_) {
+    if (update.pacer_config) applied_audio_reserve_bps_ = audio_reserve_bps_;
+    paced_sender_->ApplyPacingConfig(update.pacer_config,
+                                     DataRate::BitsPerSec(audio_reserve_bps_),
+                                     route_changed);
   }
 
   if (!update.probe_cluster_configs.empty() && task_queue_pacer_ &&

@@ -178,6 +178,12 @@ void PacingController::SetProbeCompletedCallback(
   prober_.SetProbeCompletedCallback(std::move(callback));
 }
 
+void PacingController::ResetPacingDebt() {
+  // Keep queued packets, but charge only traffic sent on the new route.
+  media_debt_ = padding_debt_ = DataSize::Zero();
+  last_process_time_ = CurrentTime();
+}
+
 void PacingController::SetPacingRates(DataRate pacing_rate,
                                       DataRate padding_rate) {
   if (padding_rate > pacing_rate) {

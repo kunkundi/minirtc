@@ -517,6 +517,34 @@ void PacedSender::SetPacingRates(webrtc::DataRate pacing_rate,
   });
 }
 
+void PacedSender::ApplyPacingConfig(std::optional<webrtc::PacerConfig> config,
+                                    webrtc::DataRate audio_reserve,
+                                    bool route_changed) {
+  RunOrPost([this, config, audio_reserve, route_changed] {
+    // Install the new limits and clear old debt before a single reschedule.
+    // The first ICE selection can precede the first controller rate update.
+    if (route_changed) {
+      pacing_controller_.ResetPacingDebt();
+      pacing_controller_.SetMaxBurstSize(webrtc::PacingController::kMaxBurstSize);
+      max_hold_back_window_ = kDefaultMaxHoldBackWindow;
+    }
+    if (config) {
+      if (config->max_burst_size)
+        pacing_controller_.SetMaxBurstSize(*config->max_burst_size);
+      if (config->max_hold_back_window)
+        max_hold_back_window_ = std::max(webrtc::TimeDelta::Zero(),
+                                         *config->max_hold_back_window);
+      // Audio bypasses pacing but still needs airtime during a large IDR.
+      const auto total = config->data_rate();
+      const auto reserve = std::min(total * 0.5, audio_reserve);
+      const auto padding = config->pad_rate();
+      pacing_controller_.SetPacingRates(total - reserve,
+                                        padding - std::min(padding, reserve));
+    }
+    MaybeScheduleProcessPackets();
+  });
+}
+
 bool PacedSender::EnqueuePackets(
     std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> packets) {
   if (packets.empty()) return false;

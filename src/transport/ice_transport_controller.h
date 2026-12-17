@@ -212,7 +212,7 @@ class IceTransportController
   void OnSentPacket(const webrtc::RtpPacketToSend& packet,
                     const PacketFeedbackRegistration& registration,
                     const webrtc::PacedPacketInfo& pacing_info);
-  void PostUpdates(webrtc::NetworkControlUpdate update);
+  void PostUpdates(webrtc::NetworkControlUpdate update, bool route_changed = false);
   void UpdateVideoBitrateAllocation();
   void UpdateFecProtection();
   void ResetFecAdaptation(bool reset_feedback = true);

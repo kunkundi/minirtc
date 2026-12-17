@@ -139,6 +139,13 @@ void AimdRateControl::SetEstimate(DataRate bitrate, Timestamp at_time) {
   }
 }
 
+void AimdRateControl::SetProbeEstimate(DataRate bitrate, Timestamp at_time) {
+  // An accepted probe measures capacity. A manual estimate or a backoff
+  // without acknowledged throughput does not.
+  SetEstimate(bitrate, at_time);
+  link_capacity_.OnProbeRate(bitrate);
+}
+
 double AimdRateControl::GetNearMaxIncreaseRateBpsPerSecond() const {
   const TimeDelta kFrameInterval = TimeDelta::Seconds(1) / 30;
   DataSize frame_size = current_bitrate_ * kFrameInterval;

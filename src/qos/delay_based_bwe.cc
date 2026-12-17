@@ -195,10 +195,11 @@ DelayBasedBwe::Result DelayBasedBwe::MaybeUpdateEstimate(
       result.target_bitrate = rate_control_.LatestEstimate();
     }
   } else {
-    if (probe_bitrate) {
+    if (probe_bitrate && probe_bitrate->IsFinite() &&
+        *probe_bitrate > DataRate::Zero()) {
       result.probe = true;
       result.updated = true;
-      rate_control_.SetEstimate(*probe_bitrate, at_time);
+      rate_control_.SetProbeEstimate(*probe_bitrate, at_time);
       result.target_bitrate = rate_control_.LatestEstimate();
     } else {
       result.updated =

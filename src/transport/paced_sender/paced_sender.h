@@ -12,6 +12,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "api/array_view.h"
 #include "api/transport/network_types.h"
@@ -220,6 +221,8 @@ class PacedSender : public webrtc::RtpPacketPacer,
   // Sets the pacing rates. Must be called once before packets can be sent.
   void SetPacingRates(webrtc::DataRate pacing_rate,
                       webrtc::DataRate padding_rate) override;
+  void ApplyPacingConfig(std::optional<webrtc::PacerConfig> config,
+                         webrtc::DataRate audio_reserve, bool route_changed);
 
   // Currently audio traffic is not accounted for by pacer and passed through.
   // With the introduction of audio BWE, audio traffic will be accounted for
