@@ -58,7 +58,7 @@ bool IsH264KeyFrame(const uint8_t* data, size_t size) {
       nal_offset = offset + 4;
     }
     if (nal_offset != 0 && nal_offset < size &&
-        (data[nal_offset] & 0x1f) == 5) {
+        (data[nal_offset] & 0x1f) == rtp::IDR) {
       return true;
     }
   }
@@ -594,31 +594,19 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet) {
 }
 
 void RtpVideoReceiver::ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264) {
-  {
-    rtp::NAL_UNIT_TYPE nalu_type = rtp_packet_h264.NalUnitType();
-    if (rtp::NAL_UNIT_TYPE::NALU == nalu_type) {
-      std::vector<uint8_t> bytestream;
-      bytestream.reserve(rtp_packet_h264.PayloadSize() + 1);
-      uint8_t header = (rtp_packet_h264.ForbiddenBit() << 7) |
-                       (rtp_packet_h264.NalRefIdc() << 5) |
-                       (uint8_t)rtp_packet_h264.NalUnitType();
-      bytestream.push_back(header);
-      const uint8_t* payload = rtp_packet_h264.Payload();
-      bytestream.insert(bytestream.end(), payload,
-                        payload + rtp_packet_h264.PayloadSize());
-      std::unique_ptr<ReceivedFrame> received_frame = CreateReceivedFrame(
-          bytestream.data(), bytestream.size(), rtp_packet_h264.Timestamp());
-      const bool is_keyframe =
-          IsH264KeyFrame(received_frame->Buffer(), received_frame->Size());
-
-      CommitPendingFrame(rtp_packet_h264.Timestamp(),
-                         std::move(received_frame), is_keyframe,
-                         rtp_packet_h264.SequenceNumber(), false);
-    } else if (rtp::NAL_UNIT_TYPE::FU_A == nalu_type) {
-      CheckIsH264FrameCompleted(rtp_packet_h264,
-                                rtp_packet_h264.FuAStart(),
-                                rtp_packet_h264.FuAEnd());
-    }
+  const auto nalu_type = rtp_packet_h264.NalUnitType();
+  if (nalu_type == rtp::NALU) {
+    // GetFrameHeaderInfo already stripped the native wrapper. The payload
+    // contains the original Annex B start codes and NAL headers.
+    const auto* data = rtp_packet_h264.Payload();
+    const size_t size = rtp_packet_h264.PayloadSize();
+    const auto timestamp = rtp_packet_h264.Timestamp();
+    CommitPendingFrame(timestamp, CreateReceivedFrame(data, size, timestamp),
+                       IsH264KeyFrame(data, size),
+                       rtp_packet_h264.SequenceNumber(), false);
+  } else if (nalu_type == rtp::FU_A) {
+    CheckIsH264FrameCompleted(rtp_packet_h264, rtp_packet_h264.FuAStart(),
+                              rtp_packet_h264.FuAEnd());
   }
 }
 
@@ -629,10 +617,12 @@ bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
   uint16_t start_seq, end_seq;
   uint32_t packet_count;
 
-  const bool keyframe_start = is_start && IsH264KeyFrame(
-      rtp_packet_h264.Payload(), rtp_packet_h264.PayloadSize());
+  // Older senders have no fragment hint. Check their first payload as before.
+  const bool keyframe_hint = rtp_packet_h264.FuNalUnitType() == rtp::IDR ||
+      (is_start && IsH264KeyFrame(rtp_packet_h264.Payload(),
+                                  rtp_packet_h264.PayloadSize()));
   if (!StoreFrameFragment(incomplete_h264_frame_list_, rtp_packet_h264,
-                          keyframe_start, is_end)) return false;
+                          keyframe_hint, is_end)) return false;
 
   if (is_start) {
     fua_start_sequence_numbers_[timestamp] = seq;
@@ -672,18 +662,10 @@ bool RtpVideoReceiver::PopCompleteFrame(uint16_t start_seq, uint16_t end_seq,
     }
   }
 
-  const size_t required_capacity = complete_frame_size + 1;
-  EnsureFrameBufferCapacity(required_capacity);
-
+  // Like a single-packet frame, the concatenated fragments already contain
+  // the full Annex B access unit, including its first NAL header.
+  EnsureFrameBufferCapacity(complete_frame_size);
   uint8_t* dest = nv12_data_;
-  auto first_packet_it = incomplete_h264_frame_list_.find(start_seq);
-  if (first_packet_it != incomplete_h264_frame_list_.end()) {
-    auto& first_pkt = first_packet_it->second;
-    uint8_t header = (first_pkt.ForbiddenBit() << 7) |
-                     (first_pkt.NalRefIdc() << 5) |
-                     (uint8_t)first_pkt.FuNalUnitType();
-    *dest++ = header;
-  }
   for (uint32_t offset = 0; offset < packet_count; ++offset) {
     const uint16_t seq = SequenceNumberAt(start_seq, offset);
     auto packet_it = incomplete_h264_frame_list_.find(seq);
