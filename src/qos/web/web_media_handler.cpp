@@ -164,24 +164,34 @@ void WebMediaHandler::RegisterStream(
   }
   stream.reporter = std::move(reporter);
   stream.feedback = feedback;
-  // Reusing an SSRC across renegotiations must also preserve its sequence.
+  // Keep the sequence for the same SSRC even if RTX is temporarily disabled.
   if (feedback.rtx_ssrc) {
     auto config = std::make_shared<::rtc::RtpPacketizationConfig>(
         feedback.rtx_ssrc, stream.reporter ? stream.reporter->rtpConfig->cname : "",
         feedback.rtx_pt, 90000);
-    if (!stream.rtx_reporter ||
-        stream.rtx_reporter->rtpConfig->ssrc != feedback.rtx_ssrc)
+    if (stream.rtx_sequence_ssrc != feedback.rtx_ssrc) {
+      stream.rtx_sequence_ssrc = feedback.rtx_ssrc;
       stream.next_rtx_sequence = config->sequenceNumber;
+    }
     stream.rtx_reporter = std::make_shared<::rtc::RtcpSrReporter>(config);
+  } else {
+    stream.rtx_reporter.reset();
   }
 }
 
 int WebMediaHandler::QueueDelayLocked(int64_t now_ms) const {
   if (packets_.empty()) return 0;
+  // Repairs are prepended, media is appended in arrival order. Only the
+  // repair prefix and the first media packet can contain the oldest packet.
+  int64_t oldest_ms = packets_.front().enqueued_ms;
+  for (const auto& packet : packets_) {
+    oldest_ms = std::min(oldest_ms, packet.enqueued_ms);
+    if (!packet.repair) break;
+  }
   const int64_t drain_ms =
       queued_bytes_ * 8000 / std::max(1, budget_.network_bps);
   return static_cast<int>(std::min<int64_t>(
-      10000, std::max(drain_ms, now_ms - packets_.front().enqueued_ms)));
+      10000, std::max(drain_ms, now_ms - oldest_ms)));
 }
 
 int WebMediaHandler::QueueDelayMs() {

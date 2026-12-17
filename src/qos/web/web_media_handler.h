@@ -67,6 +67,7 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
     std::shared_ptr<::rtc::RtcpSrReporter> reporter;
     WebVideoFeedback feedback;
     std::shared_ptr<::rtc::RtcpSrReporter> rtx_reporter;
+    uint32_t rtx_sequence_ssrc = 0;
     uint16_t next_rtx_sequence = 0;
     bool sequence_started = false;
     uint16_t next_sequence = 0;
