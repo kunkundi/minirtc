@@ -141,6 +141,7 @@ bool ValidConfig(const MediaCodecConfig& config) {
 
 // Resources that must move together when adopting a prepared HEVC stream.
 struct WmfTransform {
+  ComPtr<ID3D11Device> encoder_device_;
   ComPtr<IMFDXGIDeviceManager> device_manager_;
   ComPtr<IMFVideoSampleAllocatorEx> surface_allocator_;
   ComPtr<IMFTransform> encoder_;
@@ -175,6 +176,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     wmf::ShutdownTransform(encoder_);
     surface_allocator_.Reset();
     device_manager_.Reset();
+    encoder_device_.Reset();
     input_credit_ = 0;
     for (auto& header : parameter_sets_) header.clear();
     parser_.Reset();
@@ -478,6 +480,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       if (SUCCEEDED(hr)) hr = encoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
           reinterpret_cast<ULONG_PTR>(device_manager_.Get()));
       if (FAILED(hr)) return hr;
+      encoder_device_ = encoder_device;
     }
     DWORD inputs = 0, outputs = 0;
     hr = encoder_->GetStreamCount(&inputs, &outputs);
@@ -680,7 +683,23 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   HRESULT OpenCandidate(const wmf::EncoderCandidate& candidate) {
     auto* activation = candidate.activation.Get();
     ComPtr<ID3D11Device> encoder_device = capture_device_;
-    if (candidate.adapter) {
+    if (capture_vendor_ == kIntelAdapterVendorId &&
+        codec_ == VideoCodecType::H265 &&
+        config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
+      // Starting or restarting a Quick Sync HEVC MFT on the capture device
+      // can invalidate the capture pool's keyed mutexes. Each transform gets
+      // its own device on the same adapter, including a prepared replacement.
+      ComPtr<IDXGIDevice> dxgi_device;
+      ComPtr<IDXGIAdapter> adapter;
+      HRESULT hr = capture_device_.As(&dxgi_device);
+      if (SUCCEEDED(hr)) hr = dxgi_device->GetAdapter(&adapter);
+      if (FAILED(hr)) return hr;
+      hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                             D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                             D3D11_SDK_VERSION, encoder_device.ReleaseAndGetAddressOf(),
+                             nullptr, nullptr);
+      if (FAILED(hr)) return hr;
+    } else if (candidate.adapter) {
       const HRESULT hr = D3D11CreateDevice(candidate.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
           nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
           &encoder_device, nullptr, nullptr);
@@ -954,8 +973,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     return S_OK;
   }
 
-  // Give the asynchronous MFT its own pooled surface so the capture slot can
-  // immediately be reused or read by another viewer. Both devices are identical.
+  // Give the asynchronous MFT a private surface so the capture slot can be
+  // reused or read by another viewer immediately after the copy.
   HRESULT CreateSurfaceSample(const RawFrame& raw, LONGLONG time, LONGLONG duration,
                               ComPtr<IMFSample>& sample) {
     HRESULT hr = surface_allocator_->AllocateSample(&sample);
@@ -972,11 +991,11 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     target->GetDesc(&target_desc);
     ComPtr<ID3D11Device> target_device;
     target->GetDevice(&target_device);
-    if (target_device.Get() != capture_device_.Get() ||
+    if (target_device.Get() != encoder_device_.Get() ||
         target_desc.Format != DXGI_FORMAT_NV12 || target_desc.Width < raw.Width() ||
         target_desc.Height < raw.Height()) return E_INVALIDARG;
     ComPtr<ID3D11DeviceContext> context;
-    capture_device_->GetImmediateContext(&context);
+    target_device->GetImmediateContext(&context);
     if (const auto* native = raw.NativeFrame()) {
       if (native->type != MiniRtcNativeVideoFrameD3D11Nv12) return E_INVALIDARG;
       auto* texture = static_cast<ID3D11Texture2D*>(native->payload.d3d11_nv12.texture);
@@ -986,6 +1005,15 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       texture->GetDesc(&desc);
       if (device.Get() != capture_device_.Get() || desc.Format != DXGI_FORMAT_NV12 ||
           desc.Width != raw.Width() || desc.Height != raw.Height()) return E_INVALIDARG;
+      // Import only while the source frame owns the slot. No capture texture
+      // stays open on this device while the MFT is restarted or shut down.
+      ComPtr<ID3D11Texture2D> imported;
+      if (target_device.Get() != device.Get()) {
+        hr = target_device->OpenSharedResource(native->payload.d3d11_nv12.shared_handle,
+                                                IID_PPV_ARGS(&imported));
+        if (FAILED(hr)) return hr;
+        texture = imported.Get();
+      }
       ComPtr<IDXGIKeyedMutex> mutex;
       hr = texture->QueryInterface(IID_PPV_ARGS(&mutex));
       if (FAILED(hr)) return hr;
@@ -1001,7 +1029,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
                                  time, duration, sample);
       context->UpdateSubresource(target.Get(), index, nullptr, raw.Buffer(), raw.Width(), 0);
     }
-    hr = capture_device_->GetDeviceRemovedReason();
+    hr = target_device->GetDeviceRemovedReason();
     if (SUCCEEDED(hr)) hr = buffer->SetCurrentLength(static_cast<DWORD>(raw.Width() * raw.Height() * 3 / 2));
     if (SUCCEEDED(hr)) hr = sample->SetSampleTime(time);
     return SUCCEEDED(hr) ? sample->SetSampleDuration(duration) : hr;
