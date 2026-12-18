@@ -28,6 +28,9 @@ class NvidiaVideoEncoder : public MediaCodec {
 
   int Init(const MediaCodecConfig& config) override;
 
+  // Called by the factory before publishing this encoder to the media queue.
+  bool TemporalSvcEnabled() const { return temporal_svc_; }
+
   int Encode(const RawFrame& raw_frame,
              std::function<int(const EncodedFrame& encoded_frame)>
                  on_encoded_image) override;

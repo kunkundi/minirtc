@@ -194,16 +194,19 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsDefaultEncoder(
     std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config, VideoCodecType codec_type) {
 #if MINIRTC_HAS_CUDA_ENCODER
   if (CheckIsCudaEncodeSupported(codec_type)) {
-    // The bundled NVENC 12.0 API exposes temporal SVC for AVC only.
-    // NVIDIA's Windows HEVC transform also exposes it through CodecAPI.
-    if (codec_type == VideoCodecType::H265 &&
-        config.scalability_mode == ScalabilityMode::kL1T2) {
-      if (auto encoder = TryInitEncoder(
-              std::make_unique<WmfVideoEncoder>(clock, codec_type), config))
-        return encoder;
-    }
-    if (auto encoder = TryInitEncoder(std::make_unique<NvidiaVideoEncoder>(clock, codec_type), config))
+    if (auto encoder = TryInitEncoder(
+            std::make_unique<NvidiaVideoEncoder>(clock, codec_type), config)) {
+      // If NVENC could only start in single-layer mode, give the HEVC
+      // transform a chance to supply temporal layers.
+      if (codec_type == VideoCodecType::H265 &&
+          config.scalability_mode == ScalabilityMode::kL1T2 &&
+          !static_cast<NvidiaVideoEncoder&>(*encoder).TemporalSvcEnabled()) {
+        if (auto wmf = TryInitEncoder(
+                std::make_unique<WmfVideoEncoder>(clock, codec_type), config))
+          return wmf;
+      }
       return encoder;
+    }
   }
 #endif
   return CreateWindowsFallbackEncoder(clock, config, codec_type);

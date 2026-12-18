@@ -241,13 +241,13 @@ Layer IDs start at zero. Each video stream uses one SSRC. All spatial layers for
 
 | Mode | Encoder | Layer selection |
 | --- | --- | --- |
-| `L1T2` | OpenH264, NVENC H.264, Android MediaCodec H.264 | T0 typically retains half the frame rate at the same resolution |
+| `L1T2` | OpenH264, NVENC H.264 / H.265 / AV1, Android MediaCodec H.264 | T0 typically retains half the frame rate at the same resolution |
 | `L1T2` | Windows Media Foundation, AMD AMF or low-latency macOS 11.3+ VideoToolbox for H.264 / H.265 | Request two temporal layers where supported. Filter only pictures the bitstream or encoder identifies as non-reference |
 | `L1T2` | SVT-AV1 | All low-delay reference pictures belong to T0. Only higher-level non-reference pictures belong to T1. Available in default builds |
 | `L1T2` | Windows Media Foundation, AMD AMF and Android MediaCodec for AV1 | Request two temporal layers. Only filter a single displayed inter picture when its header confirms that it refreshes no reference slots |
 | `L2T2` | libaom AV1 with `MINIRTC_ENABLE_AOM` enabled | S0 has about half the input width and height. S1 preserves the full size. At low rates the sender suspends S1. It resumes from the current S0 base picture without an extra keyframe. Inputs with a short side below 180 pixels use `L1T2` |
 
-The bundled NVENC 12.0 API exposes a temporal SVC switch for H.264 only. Windows tries hardware Media Foundation first for layered H.265. Direct NVENC H.265 and AV1 retain their existing configurations and only enable filtering if the bitstream contains independently discardable frames. Video continues on devices without layering support. Check `video_encoder` in the statistics for the active mode.
+[NVENC 13.0](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/) probes temporal SVC support separately for H.264, H.265 and AV1. MiniRTC requests L1T2 when the device supports at least two layers and retries with a single layer if the driver rejects the configuration. Windows also tries Media Foundation when direct NVENC cannot enable layered H.265. The `video_encoder` statistic reports NVENC L1T2 only after the bitstream contains an independently discardable picture.
 
 Some Intel AV1 drivers emit extra keyframes during bitrate changes and can report an asynchronous error after accepting a new bitrate. Media Foundation reopens the encoder at the current bitrate and retries the frame. A startup error or a second failure in the same session disables the layering request on retry.
 

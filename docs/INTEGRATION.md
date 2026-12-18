@@ -241,13 +241,13 @@ int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
 
 | 模式 | 编码器 | 切层行为 |
 | --- | --- | --- |
-| `L1T2` | OpenH264、NVENC H.264、Android MediaCodec H.264 | 保持分辨率，T0 通常保留约一半帧率 |
+| `L1T2` | OpenH264、NVENC H.264 / H.265 / AV1、Android MediaCodec H.264 | 保持分辨率，T0 通常保留约一半帧率 |
 | `L1T2` | Windows Media Foundation、AMD AMF、macOS 11.3+ 低延迟 VideoToolbox 的 H.264 / H.265 | 支持时请求两个时域层。只过滤码流或编码器明确标识的非参考帧 |
 | `L1T2` | SVT-AV1 | 将低延迟编码的所有参考帧归入 T0，只有高层非参考帧归入 T1。默认构建即可使用 |
 | `L1T2` | Windows Media Foundation、AMD AMF、Android MediaCodec 的 AV1 | 请求两个时域层。仅当单帧码流明确不更新任何参考槽时，才允许过滤该帧。无法确认时保留原帧 |
 | `L2T2` | 启用 `MINIRTC_ENABLE_AOM` 的 libaom AV1 | S0 宽高约为输入的一半，S1 为完整尺寸。码率降低时暂停 S1，恢复时从当前 S0 的基础时域帧重建 S1 的参考关系，无需额外关键帧。输入短边小于 180 像素时使用 `L1T2` |
 
-当前捆绑的 NVENC 12.0 只为 H.264 提供时域 SVC 开关。Windows 发送分层 H.265 时优先尝试 Media Foundation 硬编。直连 NVENC 的 H.265 和 AV1 保留原有编码配置，仅在输出中检测到可独立丢弃的帧时启用过滤。硬件不支持分层时仍可发送视频。统计中的 `video_encoder` 会标出分层模式。
+[NVENC 13.0](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/) 分别查询 H.264、H.265 和 AV1 的时域 SVC 能力。设备支持至少两层时请求 L1T2。驱动拒绝该配置时，编码器会按单层重试。Windows 上直连 NVENC 无法启用 H.265 分层时，还会尝试 Media Foundation。仅在码流中检测到可独立丢弃的帧后，统计中的 `video_encoder` 才会标出 NVENC 的 L1T2 模式。
 
 部分 Intel AV1 驱动在调整码率时会额外产生关键帧，也可能在接受新码率后异步报错。Media Foundation 编码器会按当前码率重新打开并重试该帧。若启动即报错或同一会话再次报错，重试时不再请求分层。
 

@@ -291,8 +291,21 @@ int LoadNvEncodeApi() {
     return -1;
   }
 
+  // Negotiate before even the lightweight H.264 capability probe. A
+  // driver can export both entry points but predate these structure versions.
+  constexpr uint32_t required = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
+  uint32_t supported = 0;
+  if (NvEncodeAPIGetMaxSupportedVersion_ld(&supported) != NV_ENC_SUCCESS ||
+      supported < required) {
+    LOG_WARN("NVENC API {}.{} required, driver reports {}.{}; skipping NVENC",
+             NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, supported >> 4, supported & 15);
+    FreeLibraryHelper(reinterpret_cast<void**>(&nvencodeapi_dll));
+    ResetNvEncodeFunctions();
+    return -1;
+  }
   nvencode_api_loaded = true;
-  LOG_INFO("Load NVENC API success");
+  LOG_INFO("Loaded NVENC API {}.{} (driver supports {}.{})",
+           NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, supported >> 4, supported & 15);
   return 0;
 }
 

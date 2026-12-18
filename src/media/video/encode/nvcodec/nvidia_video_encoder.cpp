@@ -15,6 +15,18 @@
 namespace minirtc {
 namespace {
 
+bool IsRefreshPicture(const std::vector<uint8_t>& packet, bool hevc) {
+  size_t start = 0, prefix = 0;
+  while (h26x::FindStartCode(packet.data(), packet.size(), start, &start, &prefix)) {
+    start += prefix;
+    if (packet.size() - start < (hevc ? 3u : 2u)) return false;
+    const int type = hevc ? (packet[start] >> 1) & 63 : packet[start] & 31;
+    if (hevc && type <= 31) return type >= 16 && type <= 21;
+    if (!hevc && type >= 1 && type <= 5) return type == 5;
+  }
+  return false;
+}
+
 void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc) {
   // Keep the VBV near the desktop refresh allowance (180 ms), including
   // after a bandwidth cut. NVENC expresses both values in bits.
@@ -244,6 +256,11 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       ConfigureDesktopBuffer(encodeConfig.rcParams);
     }
     encodeConfig.rcParams.enableLookahead = 0;
+    // SDK 13 exposes SVC separately for each codec. The two newer codecs
+    // store the maximum as a zero-based index, unlike H.264.
+    temporal_svc_ = allow_layers && config.scalability_mode != ScalabilityMode::kL1T1 &&
+        encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_SUPPORT_TEMPORAL_SVC) &&
+        encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_NUM_MAX_TEMPORAL_LAYERS) >= 2;
     if (codec_ == VideoCodecType::AV1) {
       // Bound the sequence's advertised maximum dimensions and level to this
       // stream. A resize creates a new sequence and starts with a key frame.
@@ -255,7 +272,12 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       auto& av1 = encodeConfig.encodeCodecConfig.av1Config;
       encodeConfig.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
       av1.chromaFormatIDC = 1;
-      av1.inputPixelBitDepthMinus8 = av1.pixelBitDepthMinus8 = 0;
+      av1.inputBitDepth = av1.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+      if (temporal_svc_) {
+        av1.enableTemporalSVC = 1;
+        av1.numTemporalLayers = 2;
+        av1.maxTemporalLayersMinus1 = 1;
+      }
       av1.outputAnnexBFormat = 0;
       av1.disableSeqHdr = 0;
       av1.repeatSeqHdr = 1;
@@ -268,29 +290,34 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       auto& hevc = encodeConfig.encodeCodecConfig.hevcConfig;
       encodeConfig.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
       hevc.chromaFormatIDC = 1;
-      hevc.pixelBitDepthMinus8 = 0;
+      hevc.inputBitDepth = hevc.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+      if (temporal_svc_) {
+        hevc.enableTemporalSVC = 1;
+        hevc.numTemporalLayers = 2;
+        hevc.maxTemporalLayersMinus1 = 1;
+      }
       hevc.idrPeriod = encodeConfig.gopLength;
       hevc.disableSPSPPS = 0;
       hevc.repeatSPSPPS = 1;
       hevc.outputAUD = 1;
     } else {
       auto& h264 = encodeConfig.encodeCodecConfig.h264Config;
+      h264.chromaFormatIDC = 1;
+      h264.inputBitDepth = h264.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+      if (temporal_svc_) {
+        h264.enableTemporalSVC = 1;
+        h264.disableSVCPrefixNalu = 1;
+        h264.numTemporalLayers = h264.maxTemporalLayers = 2;
+        // Ampere with API 13 rejects even two temporal layers with fewer
+        // than four DPB slots, including the ultra-low-latency default.
+        h264.maxNumRefFrames = std::max(h264.maxNumRefFrames, 4u);
+      }
       h264.idrPeriod = encodeConfig.gopLength;
       h264.level = max_fps_ > 60 ? NV_ENC_LEVEL_AUTOSELECT : NV_ENC_LEVEL_H264_52;
       h264.disableSPSPPS = 0;
       h264.repeatSPSPPS = 1;
     }
 
-    if (allow_layers && codec_ == VideoCodecType::H264 &&
-        config.scalability_mode == ScalabilityMode::kL1T2 &&
-        encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_SUPPORT_TEMPORAL_SVC) &&
-        encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_NUM_MAX_TEMPORAL_LAYERS) >= 2) {
-      auto& avc = encodeConfig.encodeCodecConfig.h264Config;
-      avc.enableTemporalSVC = 1;
-      avc.disableSVCPrefixNalu = 1;
-      avc.numTemporalLayers = avc.maxTemporalLayers = 2;
-      temporal_svc_ = true;
-    }
     encoder_->CreateEncoder(&init_params);
   } catch (const NVENCException& exception) {
     if (temporal_svc_) {
@@ -493,16 +520,6 @@ int NvidiaVideoEncoder::EncodeHardware(
   }
 
   ++seq_;
-  // A forced IDR on a temporal enhancement slot may produce one last
-  // non-reference P picture. Never forward it labelled as a keyframe.
-  if (temporal_svc_ && key_frame && encoded_packets_.size() == 1 &&
-      h26x::IsDisposablePicture(encoded_packets_[0].data(),
-                                 encoded_packets_[0].size(), false)) {
-    next_frame_is_key_ = true;
-    if (!retry_idr)
-      NVENC_THROW_ERROR("NVENC did not produce the requested IDR", NV_ENC_ERR_GENERIC);
-    return EncodeHardware(raw_frame, on_encoded_image, false);
-  }
   next_frame_is_key_ = false;
   for (size_t packet_index = 0; packet_index < encoded_packets_.size();
        ++packet_index) {
@@ -512,13 +529,24 @@ int NvidiaVideoEncoder::EncodeHardware(
     if (codec_ == VideoCodecType::AV1) {
       Av1TemporalUnit unit;
       if (!ReadAv1TemporalUnit(packet.data(), packet.size(), av1_sequence_, unit) ||
-          !unit.has_picture || (key_frame && !unit.key_frame) ||
+          !unit.has_picture ||
           (unit.key_frame && !unit.has_sequence) ||
           (unit.has_sequence && !initial_config_.av1_level.Allows(
               av1_sequence_.level_index, av1_sequence_.high_tier)))
         NVENC_THROW_ERROR("Invalid AV1 temporal unit or level", NV_ENC_ERR_GENERIC);
       packet_type = unit.key_frame ? kVideoFrameKey : kVideoFrameDelta;
       av1_disposable = unit.disposable;
+    } else if (temporal_svc_) {
+      packet_type = IsRefreshPicture(packet, codec_ == VideoCodecType::H265)
+                        ? kVideoFrameKey : kVideoFrameDelta;
+    }
+    // On an enhancement slot the driver may defer a forced keyframe to
+    // the following base slot. Retry the same capture before publishing it.
+    if (key_frame && packet_type != kVideoFrameKey) {
+      next_frame_is_key_ = true;
+      if (!temporal_svc_ || !retry_idr || encoded_packets_.size() != 1)
+        NVENC_THROW_ERROR("NVENC did not produce the requested keyframe", NV_ENC_ERR_GENERIC);
+      return EncodeHardware(raw_frame, on_encoded_image, false);
     }
     if (on_encoded_image) {
       EncodedFrame encoded_frame(packet.data(), packet.size(),

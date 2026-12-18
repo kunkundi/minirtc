@@ -40,7 +40,7 @@ For native connections, pass `MiniRtcVideoCodecH265` to `MiniRtcCreatePeerWithVi
 
 The SVT-AV1 software encoder uses preset M10 in balanced mode above 60 FPS and M8 at lower targets. Frame-rate priority uses M10 and quality priority uses M8. M10 trades some compression efficiency for throughput. The achieved frame rate depends on scene content and CPU performance.
 
-Hardware paths require `hardware_acceleration=true`, a matching build, and device support. iOS does not build OpenH264: physical-device H.264 requires VideoToolbox; its simulator decode path can use VideoToolbox software decoding, without implying support for every simulator configuration. Apple AV1 decoding uses VideoToolbox on supported devices. NVENC builds use the Video Codec SDK 12.0 encode API and require a compatible NVIDIA driver.
+Hardware paths require `hardware_acceleration=true`, a matching build, and device support. iOS does not build OpenH264: physical-device H.264 requires VideoToolbox; its simulator decode path can use VideoToolbox software decoding, without implying support for every simulator configuration. Apple AV1 decoding uses VideoToolbox on supported devices. NVENC uses the [Video Codec SDK 13.0.19 encode API](https://github.com/FFmpeg/nv-codec-headers/blob/n13.0.19.0/README) and requires an NVIDIA driver supporting API 13.0 (570 or newer on Windows and Linux). The decoder probes NVDEC separately.
 
 Native streams support [scalable video coding](docs/INTEGRATION_EN.md#video-layers). OpenH264, SVT-AV1 and compatible hardware encoders can send two temporal layers. Enable `MINIRTC_ENABLE_AOM` on the sender for negotiated two-spatial-layer AV1. The receiver uses dav1d for this mode.
 
