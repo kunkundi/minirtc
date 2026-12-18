@@ -1289,13 +1289,17 @@ bool RtpVideoReceiver::Process() {
           last_complete_frame_ts_.has_value() &&
           !webrtc::AheadOf(it->first, *last_complete_frame_ts_);
       bool newer_complete_keyframe_available = false;
-      if ((assembling_keyframe || waiting_for_sync ||
-           it->second.recovery_escalated) &&
+      // A complete synchronization point supersedes a broken chain even
+      // before the repair warning. Keep playable deltas in decode order.
+      if ((!pending.is_complete || has_blocking_nacks || waiting_for_sync ||
+           pending.recovery_escalated || frame_age_ms > assembly_limit_ms) &&
           !(it->second.is_complete && it->second.is_keyframe)) {
         for (auto keyframe_it = std::next(it);
              keyframe_it != pending_frames_.end(); ++keyframe_it) {
           if (keyframe_it->second.is_complete &&
               keyframe_it->second.is_keyframe) {
+            if (nack_ && keyframe_it->second.last_sequence_number)
+              nack_->ClearUpTo(*keyframe_it->second.last_sequence_number);
             newer_complete_keyframe_available = true;
             break;
           }
@@ -1311,6 +1315,7 @@ bool RtpVideoReceiver::Process() {
         awaiting_keyframe_ = true;
         dropped_timestamp = it->first;
         dropped_frame = true;
+        MarkFrameDiscardedLocked(dropped_timestamp);
         pending_frames_.erase(it);
       } else if (it->second.is_complete && awaiting_keyframe_ &&
                  !it->second.is_keyframe) {
