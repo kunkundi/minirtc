@@ -281,12 +281,16 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
           const auto it = self->stream_senders_.find(packet.get_stream_name());
           if (it != self->stream_senders_.end() && it->second &&
               it->second->transceiver) {
-            if (packet.packet_type() == webrtc::RtpPacketMediaType::kVideo &&
-                packet.capture_time().IsFinite()) {
-              it->second->video_send_diagnostics.OnPacketDiscarded(
-                  packet.capture_time().us());
+            if (packet.packet_type() == webrtc::RtpPacketMediaType::kVideo) {
+              // A queue discard has no assigned media sequence number. Only
+              // actual socket failures can put originals into RTX history.
+              if (packet.capture_time().IsFinite() && it->second->ssrc == packet.Ssrc())
+                it->second->video_send_diagnostics.OnPacketDiscarded(
+                    packet.capture_time().us());
+            } else if (packet.packet_type() ==
+                       webrtc::RtpPacketMediaType::kRetransmission) {
+              it->second->transceiver->OnRtpPacketSendFailed(packet);
             }
-            it->second->transceiver->OnRtpPacketSendFailed(packet);
           }
         }
       });

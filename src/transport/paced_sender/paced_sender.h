@@ -110,11 +110,11 @@ class PacedSender : public webrtc::RtpPacketPacer,
   SendResult SendPacket(std::unique_ptr<webrtc::RtpPacketToSend> packet,
                         const webrtc::PacedPacketInfo& cluster_info) override {
     if (is_shutdown_.load()) {
-      NotifyRtxDropped(*packet, RtxDropReason::kShutdown);
+      NotifyPacketDiscarded(*packet, RtxDropReason::kShutdown);
       return SendResult::kDiscarded;
     }
     if (ShouldDropVideoPacket(*packet)) {
-      NotifyRtxDropped(*packet, VideoRtxDropReason(*packet));
+      NotifyPacketDiscarded(*packet, VideoRtxDropReason(*packet));
       return SendResult::kDiscarded;
     }
     if (packet->packet_type() == webrtc::RtpPacketMediaType::kRetransmission) {
@@ -126,7 +126,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
                                          clock_->CurrentTime().ms()))
         reason = RtxDropReason::kBudget;
       if (reason) {
-        NotifyRtxDropped(*packet, *reason);
+        NotifyPacketDiscarded(*packet, *reason);
         return SendResult::kDiscarded;
       }
     }
@@ -294,8 +294,8 @@ class PacedSender : public webrtc::RtpPacketPacer,
     kSuperseded, kPaused, kNotReady, kCongested, kExpired, kBudget,
     kDeferredOverflow, kQueueDiscard, kShutdown, kCount
   };
-  void NotifyRtxDropped(const webrtc::RtpPacketToSend& packet,
-                        RtxDropReason reason);
+  void NotifyPacketDiscarded(const webrtc::RtpPacketToSend& packet,
+                             RtxDropReason reason);
   // Called only after ShouldDropVideoPacket has established the drop.
   RtxDropReason VideoRtxDropReason(const webrtc::RtpPacketToSend& packet) const;
   void NotifyProbeAborted(int id, const char* reason);
