@@ -15,6 +15,7 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -365,6 +366,7 @@ class IceTransportController
     int64_t last_resolution_change_ms = 0;
     bool resolution_upgrade_probe_active = false;
     bool resolution_upgrade_probe_fast = false;
+    bool resolution_upgrade_probe_static = false;
     int resolution_upgrade_probe_base_width = 0;
     int resolution_upgrade_probe_base_height = 0;
     int resolution_upgrade_probe_target_width = 0;
@@ -516,8 +518,37 @@ class IceTransportController
       pending_mapped_candidates.clear();
     }
 
+    void BeginResolutionUpgrade(int width, int height, int max_pixels,
+                                int64_t now_ms, bool fast, bool still) {
+      resolution_upgrade_probe_static = still;
+      if (width == source_width && height == source_height) {
+        native_resolution_probe_attempted = true;
+      }
+      resolution_upgrade_probe_active = true;
+      resolution_upgrade_probe_fast = fast;
+      resolution_upgrade_probe_base_width = target_width.value_or(source_width);
+      resolution_upgrade_probe_base_height = target_height.value_or(source_height);
+      resolution_upgrade_probe_sample_count = 0;
+      resolution_upgrade_probe_started_ms = now_ms;
+      resolution_upgrade_probe_measurement_started_ms = 0;
+      target_width = width;
+      target_height = height;
+      // A keyframe retry can leave a non-native aspect ratio. Measure the
+      // even dimensions actually requested from the encoder.
+      std::tie(resolution_upgrade_probe_target_width,
+               resolution_upgrade_probe_target_height) =
+          FittedTarget(max_pixels);
+      encode_below_threshold_count = 0;
+      last_resolution_change_ms = now_ms;
+      ResetEncodedFrameRateTracking();
+      ResetEncoderQualityTracking();
+      ResetEncodeQueueDelayTracking();
+      post_upgrade_protection_until_ms = 0;
+    }
+
     void ClearResolutionUpgradeProbe() {
       resolution_upgrade_probe_active = false;
+      resolution_upgrade_probe_static = false;
       resolution_upgrade_probe_fast = false;
       resolution_upgrade_probe_base_width = 0;
       resolution_upgrade_probe_base_height = 0;

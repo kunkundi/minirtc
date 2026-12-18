@@ -2565,29 +2565,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         nh == context->keyframe_resolution_recovery->height) {
       context->keyframe_resolution_recovery.reset();
     }
-    if (nw == context->source_width && nh == context->source_height) {
-      context->native_resolution_probe_attempted = true;
-    }
-    context->resolution_upgrade_probe_active = true;
-    context->resolution_upgrade_probe_fast = fast_recovery;
-    context->resolution_upgrade_probe_base_width = bw;
-    context->resolution_upgrade_probe_base_height = bh;
-    context->resolution_upgrade_probe_sample_count = 0;
-    context->resolution_upgrade_probe_started_ms = now_ms;
-    context->resolution_upgrade_probe_measurement_started_ms = 0;
-    context->target_width = nw;
-    context->target_height = nh;
-    // A keyframe retry can leave a non-native aspect ratio. Measure the
-    // even dimensions actually requested from the encoder.
-    std::tie(context->resolution_upgrade_probe_target_width,
-             context->resolution_upgrade_probe_target_height) =
-        context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
-    context->encode_below_threshold_count = 0;
-    context->last_resolution_change_ms = now_ms;
-    context->ResetEncodedFrameRateTracking();
-    context->ResetEncoderQualityTracking();
-    context->ResetEncodeQueueDelayTracking();
-    context->post_upgrade_protection_until_ms = 0;
+    context->BeginResolutionUpgrade(nw, nh, resolution_adapter_->GetMaxPixelsForQuality(),
+                                    now_ms, fast_recovery, /*still=*/false);
     return;
   }
 
@@ -2887,7 +2866,9 @@ int IceTransportController::OnVideoEncoded(
         media_config_.video_degradation_preference ==
             MiniRtcVideoDegradationPreferenceBalanced;
     if (upgrade_keyframe) {
-      budget = std::min(budget, RemainingFrameBudget(paced_sender_->GetVideoBacklog()));
+      // Optional upgrades cannot borrow the decoder recovery allowance.
+      budget = std::min({budget, context->regular_keyframe_size_budget_bytes,
+                         RemainingFrameBudget(paced_sender_->GetVideoBacklog())});
     }
     if (enforce_budget && encoded_frame.Size() > budget) {
       bool startup_retry = false;
@@ -3023,6 +3004,12 @@ int IceTransportController::OnVideoEncoded(
         context->awaiting_budget_keyframe = true;
         return result;
       }
+      // A still page may never supply a full motion trial. Keep the rollback
+      // size until the new IDR has cleared both budget checks and enqueue.
+      if (context->resolution_upgrade_probe_static &&
+          int(encoded_frame.EncodedWidth()) == context->resolution_upgrade_probe_target_width &&
+          int(encoded_frame.EncodedHeight()) == context->resolution_upgrade_probe_target_height)
+        context->ResetResolutionUpgradeProbe();
       context->last_keyframe_enqueue_us = clock_->CurrentTimeUs();
       context->last_keyframe_allocation_bps =
           context->fec_protection.media_bitrate_bps;
@@ -4755,6 +4742,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
           // through bounded recovery; let the stream settle before retrying.
           const bool refresh_detail = idle_detail && !context->awaiting_budget_keyframe &&
               !context->resolution_upgrade_probe_active &&
+              now_ms >= context->next_resolution_upgrade_probe_ms &&
               (context->last_static_detail_refresh_ms < 0 ||
                now_ms - context->last_static_detail_refresh_ms >= kStaticDetailRefreshIntervalMs);
           if (context->freeze_resolution && refresh_detail &&
@@ -4764,13 +4752,26 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
             int width = std::min(target_width, *context->mapped_target_width);
             int height = std::min(target_height, *context->mapped_target_height);
             const auto& last = context->last_sent_keyframe;
-            if (last && last->expires_ms > now_ms && last->projected_bytes > 0) {
-              const int pixels = static_cast<int>(std::min<double>(kMaxVideoPixels,
-                  context->regular_keyframe_size_budget_bytes / last->projected_bytes *
-                      last->width * last->height));
-              std::tie(width, height) = FitVideoResolution(
-                  source_width, source_height, width, height, context->encoder_limits, pixels);
+            size_t refresh_budget = context->regular_keyframe_size_budget_bytes;
+            if (paced_sender_) {
+              const auto queue = paced_sender_->GetVideoBacklog();
+              if (queue.keyframe_ssrc ||
+                  std::max(queue.remaining, queue.oldest) > TimeDelta::Millis(20)) continue;
+              refresh_budget = std::min(refresh_budget, RemainingFrameBudget(queue));
+              if (!refresh_budget) continue;
             }
+            // A transient probe estimate can fund an entire UHD IDR on paper
+            // while the only proven picture is a few hundred pixels across.
+            // Bound the first step just as for a moving desktop.
+            const auto [bw, bh] =
+                context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
+            int pixels = std::clamp(4 * bw * bh, 1280 * 720, kMaxVideoPixels);
+            if (last && last->expires_ms > now_ms && last->projected_bytes > 0) {
+              pixels = static_cast<int>(std::min<double>(pixels,
+                  refresh_budget / last->projected_bytes * last->width * last->height));
+            }
+            std::tie(width, height) = FitVideoResolution(
+                source_width, source_height, width, height, context->encoder_limits, pixels);
             const int resume_fps =
                 VideoAdaptationPolicy::ReferenceFrameRate(media_config_.max_frame_rate);
             while (width > context->target_width.value_or(source_width) &&
@@ -4779,17 +4780,15 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
               std::tie(width, height) = resolution_adapter_->GetNextLowerResolution(
                   width, height, source_width, source_height);
             }
-            if (width > context->target_width.value_or(source_width) &&
-                height > context->target_height.value_or(source_height)) {
+            if (width > bw && height > bh &&
+                ((width == source_width && height == source_height) ||
+                 VideoAdaptationPolicy::IsMeaningfulBandwidthDownscale(
+                     int64_t(width) * height, int64_t(bw) * bh))) {
               context->last_static_detail_refresh_ms = now_ms;
-              context->target_width = width;
-              context->target_height = height;
+              context->BeginResolutionUpgrade(
+                  width, height, resolution_adapter_->GetMaxPixelsForQuality(),
+                  now_ms, /*fast=*/false, /*still=*/true);
               context->ResetPendingBandwidthMapping();
-              context->last_resolution_change_ms = now_ms;
-              context->ResetEncodedFrameRateTracking();
-              context->ResetEncoderQualityTracking();
-              context->ResetEncodeQueueDelayTracking();
-              context->post_upgrade_protection_until_ms = 0;
               LOG_INFO(
                   "Static-content resolution: channel={} target={}x{} native={}x{}",
                   channel_name, width, height, source_width, source_height);
