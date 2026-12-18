@@ -1647,7 +1647,13 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   const int upgrade_cooldown_ms =
       fast_recovery ? 200 : (screen_content ? 1000 : 3000);
   context->last_encoder_quality_stats = encoded_frame.QualityStats();
-  if (context->last_encoder_quality_stats.HasQp()) {
+  // HEVC thresholds use whole-picture averages. Quick Sync's sample QP
+  // tracks coded residuals and can stay high on an otherwise cheap desktop.
+  // Keep it in frame diagnostics without throttling admission or resizes.
+  const bool hevc = video_codec_type_ == VideoCodecType::H265;
+  const bool usable_qp = context->last_encoder_quality_stats.HasQp() &&
+                         (!hevc || context->last_encoder_quality_stats.is_average_qp);
+  if (usable_qp) {
     const float normalized_qp = std::clamp(
         context->last_encoder_quality_stats.NormalizedQp(), 0.0f, 1.0f);
     context->normalized_qp_ewma =
@@ -1655,6 +1661,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
             ? normalized_qp
             : context->normalized_qp_ewma * (1.0f - kQpEwmaAlpha) +
                   normalized_qp * kQpEwmaAlpha;
+  } else if (hevc) {
+    // A capture-adapter switch can replace an encoder between two frames.
+    context->normalized_qp_ewma = -1.0f;
   }
 
   const uint64_t capture_input_total =
@@ -1982,8 +1991,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   // Hold it through a resize trial so its IDR cannot invalidate the trial.
   if (screen_content && resolution_adapter_ && admission_window_updated &&
       !context->resolution_upgrade_probe_active) {
-    const bool usable = !spatial_svc && !context->freeze_resolution &&
-                        context->last_encoder_quality_stats.HasQp();
+    const bool usable = !spatial_svc && !context->freeze_resolution && usable_qp;
     const double delta_bits =
         usable ? context->video_rate_control.MeanDeltaBits(now_ms) : 0;
     context->observed_motion_cost = resolution_adapter_->UpdateMotionCost(

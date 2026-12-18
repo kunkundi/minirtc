@@ -153,6 +153,7 @@ struct WmfTransform {
   DWORD input_id_ = 0, output_id_ = 0;
   unsigned input_credit_ = 0;
   bool buffer_initialization_write_attempted_ = false;
+  bool sample_qp_disabled_ = false;
 };
 }  // namespace
 
@@ -191,6 +192,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     last_buffer_request_bitrate_ = 0;
     opening_bitrate_ = config_.init_bitrate;
     buffer_initialization_write_attempted_ = false;
+    sample_qp_disabled_ = false;
     buffer_control_requested_ = false;
     force_idr_ = true;
     sample_clock_.Reset();
@@ -967,8 +969,26 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     return S_OK;
   }
 
+  std::optional<int> ReadSampleQp(IMFSample* sample) {
+    if (sample_qp_disabled_) return std::nullopt;
+    UINT64 value = 0;
+    const HRESULT hr = sample->GetUINT64(MFSampleExtension_VideoEncodeQP, &value);
+    // Quick Sync reuses output samples and can leave an existing QP
+    // untouched. Consume only this attribute before returning the sample
+    // to the pool. If cleanup fails, later values on this MFT may be stale.
+    if (quick_sync_desktop_ && hr != MF_E_ATTRIBUTENOTFOUND &&
+        sample->DeleteItem(MFSampleExtension_VideoEncodeQP) != S_OK) {
+      sample_qp_disabled_ = true;
+      return std::nullopt;
+    }
+    if (hr != S_OK || value > 51) return std::nullopt;
+    return static_cast<int>(value);
+  }
+
   HRESULT ReadFrame(IMFSample* sample, const RawFrame& raw,
                     std::vector<EncodedFrame>& frames) {
+    // Consume even discarded outputs (e.g. a deferred IDR).
+    auto qp = quick_sync_desktop_ ? ReadSampleQp(sample) : std::nullopt;
     std::vector<uint8_t> bytes;
     HRESULT hr = wmf::ReadBytes(sample, bytes);
     if (FAILED(hr)) return hr;
@@ -986,17 +1006,12 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     frame.SetEncodedTimestamp(clock_->CurrentTime());
     if (codec_ == VideoCodecType::H264) {
       parser_.ParseBitstream(bytes.data(), bytes.size());
-      if (const auto qp = parser_.GetLastSliceQp()) {
-        frame.SetQp(*qp, 0, 51, false);
-      } else {
-        // Keep the sample fallback AVC-only. Quick Sync HEVC can report
-        // near-maximum QP even on a high-fidelity desktop stream.
-        UINT64 value = 0;
-        if (sample->GetUINT64(MFSampleExtension_VideoEncodeQP, &value) == S_OK &&
-            value <= 51)
-          frame.SetQp(static_cast<int>(value), 0, 51, false);
-      }
+      if (const auto slice_qp = parser_.GetLastSliceQp())
+        qp = slice_qp;
+      else if (!quick_sync_desktop_)
+        qp = ReadSampleQp(sample);
     }
+    if (qp) frame.SetQp(*qp, 0, 51, false);
     frames.push_back(std::move(frame));
     if (key) {
       last_keyframe_ms_ = clock_->CurrentTimeMs();
