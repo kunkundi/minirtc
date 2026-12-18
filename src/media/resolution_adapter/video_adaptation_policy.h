@@ -62,6 +62,32 @@ public:
   static constexpr int kBalancedFrameRate = 30;
   static constexpr int kBalancedMinimumFrameRate = 15;
 
+  // A probe or a temporary release of the pacing limit can raise the
+  // allocation for only a few frames. Bound the encoder's upward steps
+  // independently of feedback frequency. Always honor cuts immediately.
+  struct EncoderBudget {
+    int Apply(int64_t now_ms, int available_bps) {
+      if (available_bps <= 0 || applied_bps <= 0 || now_ms < last_ms ||
+          now_ms - last_ms > 1000) {
+        anchor_bps = std::max(0, available_bps);
+        start_ms = now_ms;
+      } else if (available_bps < anchor_bps || now_ms - start_ms >= 250) {
+        anchor_bps = std::min(available_bps, applied_bps);
+        start_ms = now_ms;
+      }
+      last_ms = now_ms;
+      const int64_t ceiling = int64_t(anchor_bps) + std::max(1, anchor_bps / 4);
+      applied_bps = static_cast<int>(std::min<int64_t>(ceiling, std::max(0, available_bps)));
+      return applied_bps;
+    }
+
+   private:
+    int64_t start_ms = -1;
+    int64_t last_ms = -1;
+    int anchor_bps = 0;
+    int applied_bps = 0;
+  };
+
   // High-detail resizes are visible to the receiver even if they fail.
   // Keep the lowest post-repair allocation over three seconds of healthy
   // delivery. Buckets make the window independent of feedback frequency.

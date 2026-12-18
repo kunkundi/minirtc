@@ -318,6 +318,7 @@ class IceTransportController
     int quality_frame_rate_limit = 0;
     VideoAdaptationPolicy::CadenceRecovery cadence_recovery;
     VideoAdaptationPolicy::UpgradeWindow upgrade_window;
+    VideoAdaptationPolicy::EncoderBudget encoder_budget;
     // Per-stream cost at the balanced cadence floor, relative to the
     // reference 60 fps payload rate. Zero means no usable sample yet.
     double observed_motion_cost = 0;

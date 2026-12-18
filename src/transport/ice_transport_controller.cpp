@@ -1149,6 +1149,7 @@ int IceTransportController::QueueVideoLocked(
       context->source_resolution_initialized_ms = clock_->CurrentTimeMs();
       context->quality_frame_rate_limit = 0;
       context->upgrade_window = {};
+      context->encoder_budget = {};
       context->cadence_recovery = {};
       context->observed_motion_cost = 0;
       context->last_static_detail_refresh_ms = -1;
@@ -4091,6 +4092,7 @@ int IceTransportController::SetVideoSendPaused(bool paused) {
     ++context->video_settings_generation;
     context->video_rate_control.Reset();
     context->upgrade_window = {};
+    context->encoder_budget = {};
     context->observed_motion_cost = 0;
     context->ResetStartup();
     context->video_send_diagnostics.EndAdmissionRun();
@@ -4272,6 +4274,7 @@ int IceTransportController::UpdateVideoSettings(
       context->admission_frame_rate.reset();
       context->quality_frame_rate_limit = 0;
       context->upgrade_window = {};
+      context->encoder_budget = {};
       context->cadence_recovery = {};
       context->observed_motion_cost = 0;
       // Frames already admitted remain valid on the same encoder. Preserve
@@ -5257,6 +5260,7 @@ void IceTransportController::ResetFecAdaptation(bool reset_feedback) {
     if (!item.second)
       continue;
     item.second->upgrade_window = {};
+    item.second->encoder_budget = {};
     item.second->fec_controller.Reset();
     item.second->audio_red_until_ms.store(0);
     if (item.second->type == StreamType::kAudio && item.second->transceiver)
@@ -5691,7 +5695,10 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
         continue;
       }
 
-      const int media_bps = static_cast<int>(context->fec_protection.media_bitrate_bps);
+      const int available_bps = static_cast<int>(context->fec_protection.media_bitrate_bps);
+      const int media_bps = resolution_adapter_->IsHighDetailBalancedHevc()
+                                ? context->encoder_budget.Apply(now_ms, available_bps)
+                                : available_bps;
       int delta_fps = 0;
       // Small deltas at the encoder's worst QP are not evidence of cheap
       // content. Only use the measured boost when quality is healthy.
