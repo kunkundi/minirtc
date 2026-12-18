@@ -5562,6 +5562,9 @@ void IceTransportController::ScheduleCongestionControl() {
           transport_feedback_adapter_.ExpireInFlight(msg.at_time, rtt);
           msg.data_in_flight = transport_feedback_adapter_.GetOutstandingData();
         }
+        if (paced_sender_ && media_config_.video_content_type ==
+                                 MiniRtcVideoContentTypeScreenContent)
+          msg.pacer_queue = paced_sender_->GetVideoBacklog().delta_backlog;
         UpdateCongestedState();
         PostUpdates(controller_->OnProcessInterval(msg));
         ScheduleCongestionControl();

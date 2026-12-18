@@ -241,6 +241,8 @@ class PacedSender : public webrtc::RtpPacketPacer,
     // One stream with a queued IDR. A match is required for FIR suppression.
     uint32_t keyframe_ssrc = 0;
     webrtc::DataRate pacing_rate = webrtc::DataRate::Zero();
+    // Total wire backlog only while ordinary video is waiting.
+    webrtc::DataSize delta_backlog = webrtc::DataSize::Zero();
   };
   VideoBacklog GetVideoBacklog() const;
 
@@ -269,6 +271,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
           expected_queue_time(webrtc::TimeDelta::Zero()) {}
     webrtc::Timestamp oldest_packet_enqueue_time;
     webrtc::DataSize queue_size;
+    bool delta_waiting = false;
     webrtc::TimeDelta expected_queue_time;
     uint32_t keyframe_ssrc = 0;
     webrtc::DataRate pacing_rate = webrtc::DataRate::Zero();

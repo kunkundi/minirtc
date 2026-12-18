@@ -699,7 +699,8 @@ PacedSender::VideoBacklog PacedSender::GetVideoBacklog() const {
   const auto wait = oldest.IsFinite()
       ? std::max(webrtc::TimeDelta::Zero(), clock_->CurrentTime() - oldest)
       : webrtc::TimeDelta::Zero();
-  return {wait, stats.expected_queue_time, stats.keyframe_ssrc, stats.pacing_rate};
+  return {wait, stats.expected_queue_time, stats.keyframe_ssrc, stats.pacing_rate,
+          stats.delta_waiting ? stats.queue_size : webrtc::DataSize::Zero()};
 }
 
 void PacedSender::OnStatsUpdated(const Stats& stats) {
@@ -834,6 +835,11 @@ void PacedSender::UpdateStats() {
       }
     }
   }
+  // A single refresh or a train of repairs/padding is not evidence of
+  // ongoing application demand. Sample the packet types with the byte count.
+  const auto& counts = pacing_controller_.SizeInPacketsPerRtpPacketMediaType();
+  new_stats.delta_waiting = !new_stats.keyframe_ssrc &&
+      counts[static_cast<size_t>(webrtc::RtpPacketMediaType::kVideo)] > 0;
   OnStatsUpdated(new_stats);
 }
 
