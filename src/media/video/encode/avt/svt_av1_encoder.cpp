@@ -131,7 +131,14 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
       (video_degradation_preference_ ==
            MiniRtcVideoDegradationPreferenceBalanced &&
        config.frame_rate_numerator > 60);
-  config.enc_mode = prefer_speed ? ENC_M10 : ENC_M8;
+  // Keep M8 on small desktops. Above a 720p30 pixel rate, use M9 to
+  // leave time for scaling and pacing without the full M10 quality tradeoff.
+  const bool busy_desktop =
+      video_content_type_ == MiniRtcVideoContentTypeScreenContent &&
+      video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced &&
+      int64_t(frame_width_) * frame_height_ * config.frame_rate_numerator >
+          1280 * 720 * 30;
+  config.enc_mode = prefer_speed ? ENC_M10 : (busy_desktop ? ENC_M9 : ENC_M8);
   // config.qp = 63;
   // config.sframe_dist = key_frame_interval_;
 
