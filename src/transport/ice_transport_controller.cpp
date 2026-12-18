@@ -948,6 +948,16 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
                           candidate ? 2 : 0);
 }
 
+int IceTransportController::MaxUpgradePixels(const StreamContext& context,
+                                              int64_t now_ms, size_t refresh_budget) const {
+  const int confirmed_bps = context.upgrade_window.ConfirmedBps(now_ms);
+  const int pixels = resolution_adapter_->MaxUpgradePixels(
+      confirmed_bps, context.observed_motion_cost, refresh_budget);
+  return resolution_adapter_->IsHighDetailBalancedHevc()
+             ? context.upgrade_failure.Limit(now_ms, confirmed_bps, pixels)
+             : pixels;
+}
+
 void IceTransportController::MaybeRefreshDesktopDetail() {
   // Called on the congestion-control queue. Share its 25 ms tick instead
   // of scheduling delayed work or retaining frames in timer callbacks.
@@ -1150,6 +1160,7 @@ int IceTransportController::QueueVideoLocked(
       context->quality_frame_rate_limit = 0;
       context->upgrade_window = {};
       context->encoder_budget = {};
+      context->upgrade_failure = {};
       context->cadence_recovery = {};
       context->observed_motion_cost = 0;
       context->last_static_detail_refresh_ms = -1;
@@ -1218,9 +1229,7 @@ int IceTransportController::QueueVideoLocked(
                                context->resolution_upgrade_probe_target_height;
         const size_t budget = std::min(context->regular_keyframe_size_budget_bytes,
                                        RemainingFrameBudget(paced_sender_->GetVideoBacklog()));
-        const int ceiling = resolution_adapter_->MaxUpgradePixels(
-            context->upgrade_window.ConfirmedBps(now_ms), context->observed_motion_cost,
-            budget);
+        const int ceiling = MaxUpgradePixels(*context, now_ms, budget);
         if (pixels > ceiling || (last && last->expires_ms > now_ms &&
             last->projected_bytes * pixels > double(budget) * last->width * last->height)) {
           context->target_width = context->resolution_upgrade_probe_base_width;
@@ -2628,9 +2637,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
     auto [budget_width, budget_height] = budget_resolution();
     if (!keyframe_recovery && resolution_adapter_->IsHighDetailBalancedHevc()) {
-      const int pixels = resolution_adapter_->MaxUpgradePixels(
-          context->upgrade_window.ConfirmedBps(now_ms), context->observed_motion_cost,
-          upgrade_budget);
+      const int pixels = MaxUpgradePixels(*context, now_ms, upgrade_budget);
       if (int64_t(budget_width) * budget_height > pixels) {
         std::tie(budget_width, budget_height) = FitVideoResolution(
             context->source_width, context->source_height, budget_width, budget_height,
@@ -4093,6 +4100,7 @@ int IceTransportController::SetVideoSendPaused(bool paused) {
     context->video_rate_control.Reset();
     context->upgrade_window = {};
     context->encoder_budget = {};
+    context->upgrade_failure = {};
     context->observed_motion_cost = 0;
     context->ResetStartup();
     context->video_send_diagnostics.EndAdmissionRun();
@@ -4275,6 +4283,7 @@ int IceTransportController::UpdateVideoSettings(
       context->quality_frame_rate_limit = 0;
       context->upgrade_window = {};
       context->encoder_budget = {};
+      context->upgrade_failure = {};
       context->cadence_recovery = {};
       context->observed_motion_cost = 0;
       // Frames already admitted remain valid on the same encoder. Preserve
@@ -5003,9 +5012,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
             const auto [bw, bh] =
                 context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
             int pixels = std::clamp(4 * bw * bh, 1280 * 720, kMaxVideoPixels);
-            pixels = std::min(pixels, resolution_adapter_->MaxUpgradePixels(
-                context->upgrade_window.ConfirmedBps(now_ms), context->observed_motion_cost,
-                refresh_budget));
+            pixels = std::min(pixels,
+                              MaxUpgradePixels(*context, now_ms, refresh_budget));
             if (last && last->expires_ms > now_ms && last->projected_bytes > 0) {
               pixels = static_cast<int>(std::min<double>(pixels,
                   refresh_budget / last->projected_bytes * last->width * last->height));
@@ -5261,6 +5269,7 @@ void IceTransportController::ResetFecAdaptation(bool reset_feedback) {
       continue;
     item.second->upgrade_window = {};
     item.second->encoder_budget = {};
+    item.second->upgrade_failure = {};
     item.second->fec_controller.Reset();
     item.second->audio_red_until_ms.store(0);
     if (item.second->type == StreamType::kAudio && item.second->transceiver)

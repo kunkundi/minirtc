@@ -126,6 +126,29 @@ public:
     std::array<int, kWindowMs / kBucketMs + 1> minimum{};
   };
 
+  // The ordinary cooldown only spaces out trials. After a rollback,
+  // require a sustained improvement before risking the same IDR again.
+  // Allow a materially smaller step and expire the estimate as content changes.
+  struct UpgradeFailure {
+    void Record(int64_t now_ms, int pixels, int64_t media_bps) {
+      failed_ms = now_ms;
+      failed_pixels = pixels;
+      required_bps = media_bps + media_bps / 4;
+    }
+
+    int Limit(int64_t now_ms, int confirmed_bps, int pixels) const {
+      if (failed_pixels <= 0 || now_ms < failed_ms || now_ms - failed_ms >= 30000 ||
+          confirmed_bps >= required_bps) return pixels;
+      return std::min(pixels, static_cast<int>(
+          int64_t(failed_pixels) * kMeaningfulDownscaleAreaPercent / 100));
+    }
+
+   private:
+    int64_t failed_ms = -1;
+    int64_t required_bps = 0;
+    int failed_pixels = 0;
+  };
+
   // A busy high-detail screen can exhaust the entire cadence ladder while
   // its pixel budget still assumes cheap motion. Permit one spatial step
   // per episode, only after two complete windows of expensive motion.

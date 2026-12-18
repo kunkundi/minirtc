@@ -319,6 +319,8 @@ class IceTransportController
     VideoAdaptationPolicy::CadenceRecovery cadence_recovery;
     VideoAdaptationPolicy::UpgradeWindow upgrade_window;
     VideoAdaptationPolicy::EncoderBudget encoder_budget;
+    VideoAdaptationPolicy::UpgradeFailure upgrade_failure;
+    int64_t resolution_upgrade_probe_bps = 0;
     // Per-stream cost at the balanced cadence floor, relative to the
     // reference 60 fps payload rate. Zero means no usable sample yet.
     double observed_motion_cost = 0;
@@ -583,6 +585,7 @@ class IceTransportController
         native_resolution_probe_attempted = true;
       }
       resolution_upgrade_probe_active = true;
+      resolution_upgrade_probe_bps = fec_protection.media_bitrate_bps;
       resolution_upgrade_probe_fast = fast;
       resolution_upgrade_probe_base_width = target_width.value_or(source_width);
       resolution_upgrade_probe_base_height = target_height.value_or(source_height);
@@ -606,6 +609,7 @@ class IceTransportController
 
     void ClearResolutionUpgradeProbe() {
       resolution_upgrade_probe_active = false;
+      resolution_upgrade_probe_bps = 0;
       resolution_upgrade_probe_static = false;
       resolution_upgrade_probe_fast = false;
       resolution_upgrade_probe_base_width = 0;
@@ -619,6 +623,11 @@ class IceTransportController
     }
 
     int BackoffResolutionUpgrade(int64_t now_ms) {
+      if (resolution_upgrade_probe_active && resolution_upgrade_probe_bps > 0) {
+        upgrade_failure.Record(now_ms, resolution_upgrade_probe_target_width *
+                                       resolution_upgrade_probe_target_height,
+                               resolution_upgrade_probe_bps);
+      }
       ClearResolutionUpgradeProbe();
       initial_resolution_recovery = false;
       resolution_upgrade_probe_failure_count =
@@ -720,6 +729,8 @@ class IceTransportController
     bool reliable;
   };
 
+  int MaxUpgradePixels(const StreamContext& context, int64_t now_ms,
+                       size_t refresh_budget) const;
   void MaybeRefreshDesktopDetail();
   int QueueVideoLocked(const std::string& channel_name,
                        const std::shared_ptr<StreamContext>& context,
