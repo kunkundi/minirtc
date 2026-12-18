@@ -1056,6 +1056,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       context->encoder_floor = {};
       context->source_resolution_initialized_ms = clock_->CurrentTimeMs();
       context->quality_frame_rate_limit = 0;
+      context->observed_motion_cost = 0;
       context->last_static_detail_refresh_ms = -1;
       context->initial_resolution_recovery = true;
       context->native_resolution_probe_attempted = false;
@@ -1122,7 +1123,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         int height = 0;
         const bool mapped = resolution_adapter_->GetResolution(
             static_cast<int>(frame_bitrate), source_width, source_height,
-            &width, &height) == 0;
+            &width, &height, context->observed_motion_cost) == 0;
         context->ApplyEncoderFloor(width, height);
         if (mapped && width < context->target_width.value_or(source_width) &&
             height < context->target_height.value_or(source_height)) {
@@ -1555,7 +1556,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     if (media_bps <= 0 || !resolution_adapter_ ||
         resolution_adapter_->GetResolution(
             static_cast<int>(std::min<int64_t>(media_bps, std::numeric_limits<int>::max())),
-            context->source_width, context->source_height, &width, &height) != 0) {
+            context->source_width, context->source_height, &width, &height,
+            context->observed_motion_cost) != 0) {
       return {};
     }
     return {width, height};
@@ -1913,7 +1915,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         "encoded_bps={} encoder_utilization={} keyframe_bytes={} pacer_queue_ms={} "
         "applied_target_bps={} encoder_input_fps={} encoder_network_utilization={} "
         "max_frame_bytes={} max_delta_frame_bytes={} max_keyframe_bytes={} "
-        "pacer_oldest_ms={} qp={} normalized_qp_ewma={} "
+        "pacer_oldest_ms={} qp={} normalized_qp_ewma={} motion_cost={} "
         "applied_input_fps={} pacer_rejected_total={} "
         "pacer_rejected_expected_queue_only_total={} "
         "pacer_rejected_oldest_wait_only_total={} pacer_rejected_both_total={} "
@@ -1948,7 +1950,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         context->video_rate_control.max_keyframe_bytes(now_ms),
         paced_sender_ ? paced_sender_->OldestPacketWaitTime().ms() : 0,
         context->last_encoder_quality_stats.qp, context->normalized_qp_ewma,
-        context->applied_input_frame_rate,
+        context->observed_motion_cost, context->applied_input_frame_rate,
         context->pacer_rejected_frame_total.load(std::memory_order_relaxed),
         context->pacer_rejected_expected_queue_only_total.load(
             std::memory_order_relaxed),
@@ -1976,6 +1978,19 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   const bool h264_screen = screen_content && video_codec_type_ == VideoCodecType::H264;
   const float admission_qp =
       h264_screen && healthy_queues ? 34.0f / 51 : kMaxNormalizedQpForUpgrade;
+  // Learn the cost of this stream's motion once per admission window.
+  // Hold it through a resize trial so its IDR cannot invalidate the trial.
+  if (screen_content && resolution_adapter_ && admission_window_updated &&
+      !context->resolution_upgrade_probe_active) {
+    const bool usable = !spatial_svc && !context->freeze_resolution &&
+                        context->last_encoder_quality_stats.HasQp();
+    const double delta_bits =
+        usable ? context->video_rate_control.MeanDeltaBits(now_ms) : 0;
+    context->observed_motion_cost = resolution_adapter_->UpdateMotionCost(
+        encoder_width, encoder_height, delta_bits, context->observed_motion_cost,
+        healthy_queues && context->normalized_qp_ewma <= admission_qp);
+  }
+
   // The resize IDR briefly raises QP. At or below balanced cadence let
   // the trial judge it before the governor cuts another frame-rate rung.
   // Otherwise successive successful resizes can ratchet 30 fps down to 15.
@@ -2380,6 +2395,15 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
     if (upgrade_budget && (context->keyframe_limited_upgrade || check_pacer)) {
       const auto& last = context->last_sent_keyframe;
+      // A low-rate bootstrap IDR can be smaller than a single delta at
+      // the recovered rate. Leave room for intra coding at the new size.
+      double refresh_bytes_per_pixel = 0;
+      if (initial_fast_recovery && check_pacer && !keyframe_recovery &&
+          bw > 0 && bh > 0) {
+        refresh_bytes_per_pixel =
+            2.0 * context->video_rate_control.max_delta_frame_bytes(now_ms) /
+            (int64_t(bw) * bh);
+      }
       auto fits = [&](int width, int height) {
         const int64_t pixels = int64_t(width) * height;
         const int64_t failed_pixels = context->keyframe_failed_pixels;
@@ -2395,6 +2419,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
                   static_cast<double>(upgrade_budget) * failed_pixels)
             return false;
         }
+        if (refresh_bytes_per_pixel * pixels > upgrade_budget)
+          return false;
         return !check_pacer || !last || last->expires_ms <= now_ms ||
                last->projected_bytes * pixels <=
                    static_cast<double>(upgrade_budget) * last->width * last->height;
@@ -2427,13 +2453,22 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     // The startup IDR records the fitted picture. A 324x182 budget can
     // produce 322x182 after aspect-ratio and NV12 alignment.
     const auto fitted = context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
+    const bool startup_picture = context->startup.sent_pixels > 0 &&
+        int64_t(fitted.first) * fitted.second <= context->startup.sent_pixels;
+    const int ceiling = resolution_adapter_->MaxMediaBitrate(bw, bh);
+    // A subsequent FIR clears the startup IDR record. A small encoder
+    // running at its ceiling can itself put the link in ALR. Permit one
+    // step within the trial's QP tolerance if the next ceiling is funded.
+    const bool capped_picture =
+        context->freeze_resolution &&
+        context->video_rate_control.target_bitrate_bps() >= ceiling &&
+        (h264_screen || resolution_adapter_->IsHighDetailBalancedHevc()) &&
+        context->normalized_qp_ewma <= (h264_screen ? 37.0f / 51 : 0.68f);
     const bool can_upgrade_after_startup =
-        initial_fast_recovery && context->startup.sent_pixels > 0 &&
-        int64_t(fitted.first) * fitted.second <= context->startup.sent_pixels &&
+        initial_fast_recovery && (startup_picture || capped_picture) &&
         context->resolution_upgrade_probe_failure_count == 0 && healthy_queues &&
         !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 &&
-        context->fec_protection.media_bitrate_bps >
-            resolution_adapter_->MaxMediaBitrate(bw, bh) &&
+        context->fec_protection.media_bitrate_bps > ceiling &&
         context->fec_protection.media_bitrate_bps >=
             resolution_adapter_->MaxMediaBitrate(nw, nh);
     if (!can_upgrade_after_startup && context->normalized_qp_ewma > admission_qp) {
@@ -3749,6 +3784,7 @@ int IceTransportController::SetVideoSendPaused(bool paused) {
     // even if they finish after a quick pause/resume cycle.
     ++context->video_settings_generation;
     context->video_rate_control.Reset();
+    context->observed_motion_cost = 0;
     context->ResetStartup();
     context->video_send_diagnostics.EndAdmissionRun();
     if (!paused) {
@@ -3926,6 +3962,7 @@ int IceTransportController::UpdateVideoSettings(
       auto& context = prepared.context;
       context->admission_frame_rate.reset();
       context->quality_frame_rate_limit = 0;
+      context->observed_motion_cost = 0;
       // Frames already admitted remain valid on the same encoder. Preserve
       // its reference pictures, bitrate budget and pending recovery requests.
       if (prepared.apply_frame_rate_limit) continue;
@@ -4579,7 +4616,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
           int target_height = -1;
           if (resolution_adapter_->GetResolution(
                   sub_target_bitrate, source_width, source_height,
-                  &target_width, &target_height) != 0) {
+                  &target_width, &target_height, context->observed_motion_cost) != 0) {
             continue;
           }
           context->ApplyEncoderFloor(target_width, target_height);
@@ -5352,6 +5389,7 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
         context->ResetEncoderQualityTracking();
         context->ResetEncodeQueueDelayTracking();
         context->video_rate_control.Reset();
+        context->observed_motion_cost = 0;
       }
       context->desired_target_bitrate = per_video_bitrate;
       // Admission pauses at zero; avoid passing unsupported zero to codecs.

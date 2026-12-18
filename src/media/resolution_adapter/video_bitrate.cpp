@@ -10,16 +10,28 @@ namespace minirtc::video_bitrate {
 namespace {
 constexpr float kRealtimeAlpha = 0.822f;
 constexpr float kRealtimeCoeff = 10.025f;
-}  // namespace
 
-// Both content types use these resolutions. Rates describe SDR screen video
-// at 60 fps before packetization, audio and repair traffic.
-const std::array<Tier, 8> kTiers = {{
-    {320, 180, 350, 500},        {480, 270, 800, 1125},
-    {640, 360, 1600, 2000},      {960, 540, 3600, 5000},
-    {1280, 720, 8000, 10000},    {1920, 1080, 17000, 20000},
-    {2560, 1440, 34000, 40000},  {3840, 2160, 50000, 64000},
-}};
+// Model bits per frame as proportional to area, with diminishing cost per
+// pixel for larger pictures. A 4x area increase from 1080p costs ~3x as
+// many bits. Keep the 60 fps payload envelopes at 17/20 Mbps for 1080p
+// and 50/64 Mbps for UHD. The ceiling allows more detail at large sizes.
+constexpr int kReferencePixels = 1920 * 1080;
+constexpr double kRecommendedBps = 17'000'000;
+constexpr double kMaximumBps = 20'000'000;
+constexpr double kRecommendedDiscount = 0.12;
+constexpr double kMaximumDiscount = 1.0 / 12;
+
+double AreaCost(int pixels, double discount) {
+  const double area = double(std::clamp(pixels, kMinPixels, kMaxVideoPixels)) /
+                      kReferencePixels;
+  return area / (1 + discount * (area - 1));
+}
+
+double CadenceCost(int fps) {
+  const double cadence = std::clamp(fps, 1, kMaxVideoFrameRate) / 60.0;
+  return cadence <= 1 ? cadence : std::sqrt(cadence);
+}
+}  // namespace
 
 int MaxPixels(MiniRtcVideoQuality quality) {
   switch (quality) {
@@ -35,33 +47,26 @@ int EffectivePixels(MiniRtcVideoQuality quality, int width, int height) {
   return static_cast<int>(std::min<int64_t>(limit, int64_t(width) * height));
 }
 
-double ScreenScale(int fps) {
-  const double cadence = std::clamp(fps, 1, kMaxVideoFrameRate) / 60.0;
-  return 1000.0 * (cadence <= 1 ? cadence : std::sqrt(cadence));
+double ScreenRateAt60(int pixels) {
+  return kRecommendedBps * AreaCost(pixels, kRecommendedDiscount);
 }
 
 MiniRtcVideoBitrateEstimate ScreenRates(int pixels, int fps) {
-  // A small viewport still needs enough bandwidth for a full refresh.
-  const auto& first = kTiers.front();
-  int lower_pixels = first.width * first.height;
-  double recommended = first.recommended_kbps_60;
-  double maximum = first.maximum_kbps_60;
-  for (size_t i = 1; i < kTiers.size() && pixels > lower_pixels; ++i) {
-    const auto& tier = kTiers[i];
-    const int upper_pixels = tier.width * tier.height;
-    if (pixels < upper_pixels) {
-      const double weight = double(pixels - lower_pixels) / (upper_pixels - lower_pixels);
-      recommended += weight * (tier.recommended_kbps_60 - recommended);
-      maximum += weight * (tier.maximum_kbps_60 - maximum);
-      break;
-    }
-    lower_pixels = upper_pixels;
-    recommended = tier.recommended_kbps_60;
-    maximum = tier.maximum_kbps_60;
-  }
-  const double scale = ScreenScale(fps);
-  return {static_cast<int>(std::lround(recommended * scale)),
-          static_cast<int>(std::lround(maximum * scale))};
+  const double scale = CadenceCost(fps);
+  return {static_cast<int>(std::lround(ScreenRateAt60(pixels) * scale)),
+          static_cast<int>(std::lround(
+              kMaximumBps * AreaCost(pixels, kMaximumDiscount) * scale))};
+}
+
+int ScreenPixelsAt60(double bitrate_bps) {
+  // Invert AreaCost only on its supported domain, including for callers
+  // passing INT_MAX to ask for the full source.
+  const double cost = std::clamp(bitrate_bps, ScreenRateAt60(kMinPixels),
+                                 ScreenRateAt60(kMaxVideoPixels)) /
+                      kRecommendedBps;
+  const double area = cost * (1 - kRecommendedDiscount) /
+                      (1 - cost * kRecommendedDiscount);
+  return static_cast<int>(std::lround(kReferencePixels * area));
 }
 
 int RealtimeRate(int pixels) {

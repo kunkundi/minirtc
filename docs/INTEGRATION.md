@@ -278,7 +278,9 @@ MiniRtcVideoBitrateEstimate EstimateScreenVideo(void) {
 }
 ```
 
-结果单位为 bit/s。`recommended_bps` 是建议视频载荷码率，`maximum_bps` 是该内容的码率上限。屏幕共享按帧率缩放，最高按 144 fps 估算。相机视频使用 `MiniRtcVideoContentTypeRealtimeVideo`，按分辨率估算，`maximum_bps` 为 0 表示由传输层分配带宽。两个字段同时为 0 表示参数无效。
+结果单位为 bit/s。`recommended_bps` 是建议视频载荷码率，`maximum_bps` 是该内容的码率上限。屏幕共享按像素总数和帧率连续估算，最低按 320×180 的像素数计算，最高按 144 fps 计算。相机视频使用 `MiniRtcVideoContentTypeRealtimeVideo`，按分辨率估算，`maximum_bps` 为 0 表示由传输层分配带宽。两个字段同时为 0 表示参数无效。
+
+同样是 60 fps，1080p 的建议值和上限分别为 17 和 20 Mbps，4K（3840×2160）为 50 和 64 Mbps。其他尺寸按实际像素数计算。原生连接的平衡模式还会按流统计近期增量帧的大小，结合编码器量化参数（QP）和队列状态调整可用分辨率。此反馈只影响运行时选择，不改变查询结果。
 
 从旧版 `screen_bitrate.h` 迁移时，改为包含 `<minirtc.h>` 并链接新版 MiniRTC。查询仅返回视频载荷估值，不测量带宽。应用调用 `MiniRtcUpdateVideoBitrateLimit` 设置每个远端的总视频预算时，需自行考虑多路视频、协议和重传冗余开销。
 

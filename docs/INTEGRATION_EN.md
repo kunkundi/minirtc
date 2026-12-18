@@ -278,7 +278,9 @@ MiniRtcVideoBitrateEstimate EstimateScreenVideo(void) {
 }
 ```
 
-Both fields are in bits per second. `recommended_bps` is the suggested video payload rate. `maximum_bps` is the ceiling for this content. Screen sharing scales with frame rate up to 144 fps. For cameras, pass `MiniRtcVideoContentTypeRealtimeVideo`. The estimate depends on resolution and `maximum_bps` is zero because the transport allocates bandwidth. Two zero fields indicate invalid input.
+Both fields are in bits per second. `recommended_bps` is the suggested video payload rate. `maximum_bps` is the ceiling for this content. Screen sharing uses a continuous estimate based on pixel count and frame rate, with a minimum area of 320×180 pixels and a maximum of 144 fps. For cameras, pass `MiniRtcVideoContentTypeRealtimeVideo`. The estimate depends on resolution and `maximum_bps` is zero because the transport allocates bandwidth. Two zero fields indicate invalid input.
+
+At 60 fps, the recommended rate and ceiling are 17 and 20 Mbps for 1080p and 50 and 64 Mbps for UHD (3840×2160). Other sizes use their actual pixel count within the preset limits. On native connections, balanced mode also uses recent delta frame sizes, encoder quantization parameters (QP) and queue health to adjust resolution per stream. This feedback only affects live adaptation. It leaves the estimate unchanged.
 
 To migrate from `screen_bitrate.h`, include `<minirtc.h>` and link the updated MiniRTC library. The query estimates payload rates only. When setting a per-peer video budget with `MiniRtcUpdateVideoBitrateLimit`, allow for multiple streams, packet overhead and repair traffic.
 

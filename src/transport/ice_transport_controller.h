@@ -296,6 +296,9 @@ class IceTransportController
     EncoderInputCadence encoder_input_cadence;
     std::optional<int> admission_frame_rate;
     int quality_frame_rate_limit = 0;
+    // Per-stream cost at the balanced cadence floor, relative to the
+    // reference 60 fps payload rate. Zero means no usable sample yet.
+    double observed_motion_cost = 0;
     int applied_input_frame_rate = 0;
     BitrateAllocator::Stream video_allocation;
     FecAdaptationController fec_controller;

@@ -147,6 +147,19 @@ class EncoderBitrateAdjuster {
     return false;
   }
 
+  // Do not mix a resize IDR or the previous prediction chain into the
+  // recurring cost of motion. Sparse updates cannot predict scrolling.
+  double MeanDeltaBits(int64_t now_ms) const {
+    double bits = 0;
+    int count = 0;
+    for (auto it = samples_.rbegin(); it != samples_.rend(); ++it) {
+      if (it->keyframe || now_ms - it->time_ms >= 1000) break;
+      bits += double(it->bytes) * 8;
+      ++count;
+    }
+    return count >= 10 ? bits / count : 0;
+  }
+
   // A few changing digits on a 4K screen can cost much less than a moving
   // picture. Only extrapolate from recent deltas in the same prediction chain.
   int DeltaFrameRateForBudget(int64_t now_ms, int media_bps) const {
