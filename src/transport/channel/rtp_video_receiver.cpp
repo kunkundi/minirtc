@@ -454,7 +454,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& media_packet,
   }
 
   if (io_statistics_ && !is_recovered) {
-    io_statistics_->UpdateVideoPacketLossCount(media_packet.SequenceNumber());
+    io_statistics_->UpdateVideoPacketLossCount(media_packet.SequenceNumber(), media_packet.Ssrc());
   }
 
   if (is_media_payload &&
