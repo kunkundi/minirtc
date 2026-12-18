@@ -952,7 +952,8 @@ int IceTransportController::MaxUpgradePixels(const StreamContext& context,
                                               int64_t now_ms, size_t refresh_budget) const {
   const int confirmed_bps = context.upgrade_window.ConfirmedBps(now_ms);
   const int pixels = resolution_adapter_->MaxUpgradePixels(
-      confirmed_bps, context.observed_motion_cost, refresh_budget);
+      confirmed_bps, context.upgrade_window.MotionCost(context.observed_motion_cost),
+      refresh_budget);
   return resolution_adapter_->IsHighDetailBalancedHevc()
              ? context.upgrade_failure.Limit(now_ms, confirmed_bps, pixels)
              : pixels;
@@ -5552,7 +5553,8 @@ void IceTransportController::UpdateFecProtection() {
                 TimeDelta::Millis(VideoAdaptationPolicy::kStaticContentMaxRttMs) &&
             (feedback.samples < 40 ||
              feedback.loss_rate() <= VideoAdaptationPolicy::kStaticContentMaxLossRate);
-        c->upgrade_window.Observe(now_ms, healthy ? int(config.media_bitrate_bps) : 0);
+        c->upgrade_window.Observe(now_ms, healthy ? int(config.media_bitrate_bps) : 0,
+                                  c->observed_motion_cost);
       }
       if (log && active) {
         const auto auxiliary = fec_feedback_snapshots_.find(rtx);

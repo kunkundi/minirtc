@@ -96,34 +96,50 @@ public:
     static constexpr int kWindowMs = 3000;
     static constexpr int kBucketMs = 250;
 
-    void Observe(int64_t now_ms, int bps) {
+    void Observe(int64_t now_ms, int bps, double motion_cost) {
       if (bps <= 0 || now_ms < last_ms || now_ms - last_ms > 500)
         started_ms = -1;
       if (bps <= 0) return;
       const auto tick = now_ms / kBucketMs;
       if (started_ms < 0) {
         started_ms = now_ms;
-        minimum.fill(bps);
+        samples.fill({bps, motion_cost});
       } else {
         // Advance even over a missed tick, without leaving stale buckets.
         for (auto i = last_ms / kBucketMs + 1; i <= tick; ++i)
-          minimum[i % minimum.size()] = bps;
+          samples[i % samples.size()] = {bps, motion_cost};
       }
       last_ms = now_ms;
-      auto& current = minimum[tick % minimum.size()];
-      current = std::min(current, bps);
+      auto& current = samples[tick % samples.size()];
+      current.bps = std::min(current.bps, bps);
+      current.motion_cost = std::max(current.motion_cost, motion_cost);
     }
 
     int ConfirmedBps(int64_t now_ms) const {
       if (started_ms < 0 || now_ms - started_ms < kWindowMs ||
           now_ms < last_ms || now_ms - last_ms > 500) return 0;
-      return *std::min_element(minimum.begin(), minimum.end());
+      int bps = samples.front().bps;
+      for (const auto& sample : samples) bps = std::min(bps, sample.bps);
+      return bps;
+    }
+
+    // Idle admission windows have no delta samples. Keep the recently
+    // measured cost of scrolling for the same period as the rate floor.
+    double MotionCost(double current) const {
+      if (started_ms < 0) return current;
+      for (const auto& sample : samples)
+        current = std::max(current, sample.motion_cost);
+      return current;
     }
 
    private:
+    struct Sample {
+      int bps;
+      double motion_cost;
+    };
     int64_t started_ms = -1;
     int64_t last_ms = -1;
-    std::array<int, kWindowMs / kBucketMs + 1> minimum{};
+    std::array<Sample, kWindowMs / kBucketMs + 1> samples{};
   };
 
   // The ordinary cooldown only spaces out trials. After a rollback,
