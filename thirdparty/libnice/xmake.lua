@@ -57,6 +57,11 @@ package("libnice")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "multi_exit_0.1.24.patch"),
         "2f72f0df29463b613df0df8f802c9855fedf975cdc4852ed98b02e16db1ffc03")
     add_configs("multi_exit_revision", {description = "Interleave ICE checks across observed exits", default = "2f72f0df2946", type = "string", readonly = true})
+    if is_plat("macosx", "iphoneos") then
+        add_patches("0.1.24", path.join(os.scriptdir(), "patches", "apple_sockaddr_length_0.1.24.patch"),
+            "66a3e346b893efda9e22fb56c5bf7563c60f67f28284b1065f664da8ee6bc27c")
+        add_configs("apple_sockaddr_length_revision", {description = "Initialize IPv4 and IPv6 socket address lengths on Apple platforms", default = "66a3e346b893", type = "string", readonly = true})
+    end
     if is_plat("macosx") then
         add_frameworks("SystemConfiguration", "CoreFoundation")
     end
