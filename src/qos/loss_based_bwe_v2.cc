@@ -349,6 +349,30 @@ void LossBasedBweV2::UpdateBandwidthEstimate(
   }
 }
 
+bool LossBasedBweV2::CanRecheckLossLimit() const {
+  // A short outage can lose many consecutive packets even at a low
+  // sending rate. Require repeated returns to baseline delay across a
+  // second of traffic before testing capacity. Dispersed losses and
+  // persistent queues still need the normal loss-based recovery.
+  constexpr int kWindows = 4;
+  if (!IsInLossLimitedState() || num_observations_ < kWindows ||
+      !partial_observation_.lost_packets.empty())
+    return false;
+  int packets = 0, lost = 0, adjacent = 0, reports = 0, low_delay = 0;
+  for (int age = 0; age < kWindows; ++age) {
+    const auto& obs = observations_[
+        (num_observations_ - age - 1) % config_.observation_window_size];
+    if (!obs.low_delay_reports) return false;
+    packets += obs.num_packets;
+    lost += obs.num_lost_packets;
+    adjacent += obs.adjacent_losses;
+    reports += obs.reports;
+    low_delay += obs.low_delay_reports;
+  }
+  return packets >= 20 && low_delay * 2 >= reports && lost * 12 <= packets &&
+         (lost == 0 || adjacent * 3 >= lost * 2);
+}
+
 void LossBasedBweV2::OnCleanAlrFeedback(
     std::optional<DataRate> validated_probe) {
   // A sparse screen may never fill a padding window. Repeatedly entering
@@ -356,16 +380,17 @@ void LossBasedBweV2::OnCleanAlrFeedback(
   // Keep the full history for fitting loss, but require only a recent
   // second of clean observations to permit a single measured recovery
   // step. Repeated short bursts can otherwise block every opportunity.
-  if (!IsReady() || !IsInLossLimitedState() ||
-      (!validated_probe && last_hold_info_.duration <= kInitHoldDuration * 2) ||
-      num_observations_ < config_.observation_window_size ||
-      !partial_observation_.lost_packets.empty())
-    return;
-  const int windows = std::min(config_.observation_window_size, 4);
-  for (int age = 0; age < windows; ++age) {
-    const auto& observation = observations_[
-        (num_observations_ - age - 1) % config_.observation_window_size];
-    if (observation.num_lost_packets) return;
+  if (!IsReady() || !IsInLossLimitedState()) return;
+  if (!validated_probe || !CanRecheckLossLimit()) {
+    if ((!validated_probe && last_hold_info_.duration <= kInitHoldDuration * 2) ||
+        num_observations_ < config_.observation_window_size ||
+        !partial_observation_.lost_packets.empty())
+      return;
+    for (int age = 0; age < 4; ++age) {
+      const auto& observation = observations_[
+          (num_observations_ - age - 1) % config_.observation_window_size];
+      if (observation.num_lost_packets) return;
+    }
   }
   auto& rate = loss_based_result_.bandwidth_estimate;
   if (validated_probe && *validated_probe > rate) {
@@ -839,6 +864,8 @@ bool LossBasedBweV2::PushBackObservation(
 
   // An all-correction report has no new send interval.
   if (!last_send_time.IsFinite()) return false;
+  ++partial_observation_.reports;
+  if (uncongested) ++partial_observation_.low_delay_reports;
   partial_observation_.uncongested &= uncongested;
   // This is the first packet report we have received.
   if (!IsValid(last_send_time_most_recent_observation_)) {
@@ -858,6 +885,9 @@ bool LossBasedBweV2::PushBackObservation(
   last_send_time_most_recent_observation_ = last_send_time;
 
   Observation observation;
+  observation.reports = partial_observation_.reports;
+  if (observation_duration <= TimeDelta::Millis(500))
+    observation.low_delay_reports = partial_observation_.low_delay_reports;
   observation.uncongested = partial_observation_.uncongested &&
                             observation_duration <= TimeDelta::Millis(500);
   observation.num_packets = partial_observation_.num_packets;

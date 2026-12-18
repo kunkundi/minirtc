@@ -116,7 +116,11 @@ class ProbeController {
   void Reset(Timestamp at_time);
 
   [[nodiscard]] std::vector<ProbeClusterConfig> Process(
-      Timestamp at_time, bool direct_recovery = false);
+      Timestamp at_time, bool direct_recovery = false,
+      bool recheck_loss_limit = false);
+  bool IsLossRecoveryProbe(int id) const {
+    return id == loss_recovery_probe_id_ && IsProbeResultValid(id);
+  }
 
  private:
   enum class State {
@@ -133,7 +137,7 @@ class ProbeController {
       Timestamp at_time);
   [[nodiscard]] std::vector<ProbeClusterConfig> InitiateProbing(
       Timestamp now, const std::vector<DataRate>& bitrates_to_probe,
-      bool probe_further);
+      bool probe_further, bool recheck_loss_limit = false);
   bool TimeForAlrProbe(Timestamp at_time) const;
   std::vector<ProbeClusterConfig> ContinueProbing(Timestamp at_time);
   const char* ProbeResultBlockReason(Timestamp at_time,
@@ -178,6 +182,7 @@ class ProbeController {
   int min_valid_probe_id_ = 1;
   int current_probe_start_id_ = 1;
   int last_probe_result_id_ = -1;
+  int loss_recovery_probe_id_ = -1;
   double last_probe_received_fraction_ = 0;
   DataSize direct_media_received_ = DataSize::Zero();
   bool relay_path_ = false;

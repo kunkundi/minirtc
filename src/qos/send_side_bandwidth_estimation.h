@@ -81,6 +81,9 @@ class SendSideBandwidthEstimation {
   void OnRouteChange(double loss_recovery_max_increase = 1.3);
 
   DataRate target_rate() const;
+  bool CanRecheckLossLimit() const {
+    return loss_based_bwe_->CanRecheckLossLimit();
+  }
   LossBasedState loss_based_state() const;
   // Return whether the current rtt is higher than the rtt limited configured in
   // RttBasedBackoff.

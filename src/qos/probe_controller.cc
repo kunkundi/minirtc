@@ -560,8 +560,8 @@ bool ProbeController::TimeForAlrProbe(Timestamp at_time) const {
   return false;
 }
 
-std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
-                                                        bool direct_recovery) {
+std::vector<ProbeClusterConfig> ProbeController::Process(
+    Timestamp at_time, bool direct_recovery, bool recheck_loss_limit) {
   if (!network_available_ || (require_video_ && !video_started_) ||
       video_paused_ || at_time < probe_hold_until_)
     return {};
@@ -638,6 +638,20 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
   const bool clean_direct = can_recover &&
       bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited;
   const auto age = at_time - time_last_probing_initiated_;
+  // Loss-limited padding cannot establish capacity when a sparse desktop
+  // repeatedly enters HOLD. Allow one bounded experiment, never a chain.
+  if (recheck_loss_limit && !relay_path_ && require_video_ && video_started_ &&
+      enable_periodic_alr_probing_ && age >= TimeDelta::Seconds(2) &&
+      bandwidth_limited_cause_ == BandwidthLimitedCause::kLossLimitedBwe &&
+      estimated_bitrate_ < max_bitrate_ &&
+      (max_total_allocated_bitrate_.IsZero() ||
+       estimated_bitrate_ < max_total_allocated_bitrate_)) {
+    auto probes = InitiateProbing(
+        at_time, {estimated_bitrate_ * config_.loss_limited_probe_scale},
+        /*probe_further=*/false, /*recheck_loss_limit=*/true);
+    if (!probes.empty()) loss_recovery_probe_id_ = probes.front().id;
+    return probes;
+  }
   const bool measured = require_video_ && enable_periodic_alr_probing_ &&
       age >= ProbeResultWaitTime() && !settled_lost_ &&
       last_probe_result_id_ == next_probe_cluster_id_ - 1 &&
@@ -706,7 +720,7 @@ ProbeClusterConfig ProbeController::CreateProbeClusterConfig(Timestamp at_time,
 
 std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
     Timestamp now, const std::vector<DataRate>& bitrates_to_probe,
-    bool probe_further) {
+    bool probe_further, bool recheck_loss_limit) {
   if (!network_available_ || (require_video_ && !video_started_) ||
       video_paused_ || now < probe_hold_until_)
     return {};
@@ -749,8 +763,10 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
   switch (bandwidth_limited_cause_) {
     case BandwidthLimitedCause::kRttBasedBackOffHighRtt:
     case BandwidthLimitedCause::kDelayBasedLimitedDelayIncreased:
-    case BandwidthLimitedCause::kLossLimitedBwe:
       return {};
+    case BandwidthLimitedCause::kLossLimitedBwe:
+      if (!recheck_loss_limit) return {};
+      [[fallthrough]];
     case BandwidthLimitedCause::kLossLimitedBweIncreasing:
       max_probe_bitrate =
           std::min(max_probe_bitrate,

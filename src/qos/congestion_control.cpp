@@ -218,22 +218,33 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
 
   // Publish the current estimate before evaluating periodic ALR probes.
   MaybeTriggerOnNetworkChanged(&update, msg.at_time);
+  const auto recent = loss_tracker_.recent();
   const bool direct_recovery =
       clean_direct_since_.IsFinite() &&
       msg.at_time - clean_direct_since_ >= kDirectRecoveryWindow &&
       msg.at_time >= last_feedback_time_ &&
       msg.at_time - last_feedback_time_ < kDirectFeedbackTimeout &&
       msg.at_time - last_video_send_ < kDirectFeedbackTimeout &&
-      !loss_tracker_.recent().lost && !last_estimated_fraction_loss_ &&
+      !recent.lost && !last_estimated_fraction_loss_ &&
       encoding_rate_ratio_ >= kMinEncodingRateRatio;
-  auto probes = probe_controller_->Process(msg.at_time, direct_recovery);
+  const bool recheck_loss_limit =
+      wait_for_video_ && !relay_path_ && recent.packets >= 20 &&
+      recent.lost * 20 <= recent.packets &&
+      msg.at_time >= last_feedback_time_ &&
+      msg.at_time - last_feedback_time_ < TimeDelta::Millis(100) &&
+      msg.at_time - last_video_send_ < TimeDelta::Millis(150) &&
+      last_wire_rtt_ <= TimeDelta::Millis(40) &&
+      last_wire_rtt_ <= direct_min_rtt_ + kLowQueueDelay &&
+      encoding_rate_ratio_ >= kMinEncodingRateRatio &&
+      bandwidth_estimation_->CanRecheckLossLimit();
+  auto probes = probe_controller_->Process(msg.at_time, direct_recovery,
+                                           recheck_loss_limit);
   update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
                                       probes.begin(), probes.end());
 
   if (msg.at_time - last_diagnostic_time_ >= TimeDelta::Seconds(1)) {
     last_diagnostic_time_ = msg.at_time;
     const auto ack = acknowledged_bitrate_estimator_->bitrate();
-    const auto loss = loss_tracker_.recent();
     const auto pacing = GetPacingRates(msg.at_time);
     LOG_DEBUG("BWE state: target_bps={} ack_bps={} in_alr={} limited_cause={} "
               "settled_lost={} settled_packets={} pacing_bps={} padding_bps={} "
@@ -241,7 +252,7 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
               last_loss_based_target_rate_.bps(), ack ? ack->bps() : 0,
               start_time_ms.has_value(),
               last_probe_limited_cause_ ? static_cast<int>(*last_probe_limited_cause_) : -1,
-              loss.lost, loss.packets, pacing.data_rate().bps(),
+              recent.lost, recent.packets, pacing.data_rate().bps(),
               pacing.pad_rate().bps(),
               last_wire_rtt_.IsFinite() ? last_wire_rtt_.ms() : -1,
               msg.pacer_queue.value_or(DataSize::Zero()).bytes(), pacer_limited_);
@@ -506,6 +517,20 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   }
   if (probe_bitrate && !probe_controller_->IsProbeResultValid(probe_id))
     probe_bitrate.reset();
+  const bool loss_recovery = probe_controller_->IsLossRecoveryProbe(probe_id);
+  // This extra probe tests for headroom only. A partial cluster or an
+  // isolated delayed tail must not cut the estimate of ordinary traffic.
+  if (probe_bitrate && loss_recovery) {
+    const auto loss = loss_tracker_.recent();
+    if (received_fraction < 1.0 || !direct_video || loss.packets < 20 ||
+        loss.lost * 20 > loss.packets ||
+        *probe_bitrate <= bandwidth_estimation_->target_rate() ||
+        min_wire_rtt > TimeDelta::Millis(40) ||
+        min_wire_rtt > direct_min_rtt_ + kDirectRttHeadroom ||
+        !bandwidth_estimation_->CanRecheckLossLimit()) {
+      probe_bitrate.reset();
+    }
+  }
   if (probe_bitrate)
     probe_controller_->OnProbeResult(probe_id, received_fraction);
   if (relay_path_ && relay_config_.probe_settle_ms > 0) {
@@ -739,8 +764,11 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
       !queue_growing && report.feedback_time >= burst_hold_until_ &&
       loss_tracker_.recent().packets >= 20;
   std::optional<DataRate> validated_probe;
-  if (clean_path && result.probe && received_fraction >= 0.95 &&
-      last_loss_base_state_ == LossBasedState::kIncreasing)
+  if (result.probe &&
+      ((clean_path && received_fraction >= 0.95 &&
+        last_loss_base_state_ == LossBasedState::kIncreasing) ||
+       (loss_recovery && no_pushback && low_delay &&
+        result.delay_detector_state == BandwidthUsage::kBwNormal)))
     validated_probe = result.target_bitrate;
   if (!report.packet_feedbacks.empty() || validated_probe) {
     const bool uncongested = direct_video && no_pushback && min_wire_rtt <= kDirectMaxRtt &&
