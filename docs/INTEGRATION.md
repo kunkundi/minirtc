@@ -237,6 +237,12 @@ int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
 
 ### 原生连接的可伸缩视频编码（SVC）
 
+SVC 是实验性功能，默认关闭。关闭时，本端使用 `L1T1` 发送视频，也不声明 AV1 空间分层的收发能力。带宽自适应仍可调整码率、帧率和分辨率。
+
+如需测试，在创建 Peer 后、开始协商前调用 `MiniRtcSetExperimentalSvc(peer, true)`。传入 `false` 可关闭。设置只影响该 Peer 后续协商的原生连接，已有连接保持原设置。使用 INI 初始化 ID 连接时，可在 `[video encoding]` 中设置 `experimental_svc = true`，显式配置的值在初始化时优先。IP 直连使用上述 API。
+
+时域分层仅需发送端开启。AV1 空间分层需要双方开启，且发送端须编入 libaom。`MiniRtcSetVideoLayerLimit` 只限制已启用的层，不能开启 SVC。
+
 层号从 0 开始。每路视频使用一个 SSRC，同一采集时刻的所有空间层共用一个 RTP 时间戳。发送端在分配 RTP 序号和生成纠错包之前过滤时域增强帧。发送队列积压时可暂时只发 T0，队列恢复后再发 T1。关键帧始终属于 T0。
 
 | 模式 | 编码器 | 切层行为 |
@@ -247,7 +253,7 @@ int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
 | `L1T2` | Windows Media Foundation、AMD AMF、Android MediaCodec 的 AV1 | 请求两个时域层。仅当单帧码流明确不更新任何参考槽时，才允许过滤该帧。无法确认时保留原帧 |
 | `L2T2` | 启用 `MINIRTC_ENABLE_AOM` 的 libaom AV1 | S0 宽高约为输入的一半，S1 为完整尺寸。码率降低时暂停 S1，恢复时从当前 S0 的基础时域帧重建 S1 的参考关系，无需额外关键帧。输入短边小于 180 像素时使用 `L1T2` |
 
-[NVENC 13.0](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/) 分别查询 H.264、H.265 和 AV1 的时域 SVC 能力。设备支持至少两层时请求 L1T2。驱动拒绝该配置时，编码器会按单层重试。Windows 上直连 NVENC 无法启用 H.265 分层时，还会尝试 Media Foundation。仅在码流中检测到可独立丢弃的帧后，统计中的 `video_encoder` 才会标出 NVENC 的 L1T2 模式。
+[NVENC 13.0](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/) 分别查询 H.264、H.265 和 AV1 的时域 SVC 能力。开启 SVC 且设备支持至少两层时请求 L1T2。驱动拒绝该配置时，编码器会按单层重试。Windows 上直连 NVENC 无法启用 H.265 分层时，还会尝试 Media Foundation。仅在码流中检测到可独立丢弃的帧后，统计中的 `video_encoder` 才会标出 NVENC 的 L1T2 模式。
 
 部分 Intel AV1 驱动在调整码率时会额外产生关键帧，也可能在接受新码率后异步报错。Media Foundation 编码器会按当前码率重新打开并重试该帧。若启动即报错或同一会话再次报错，重试时不再请求分层。
 

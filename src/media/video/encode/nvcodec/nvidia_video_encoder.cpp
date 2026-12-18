@@ -28,10 +28,9 @@ bool IsRefreshPicture(const std::vector<uint8_t>& packet, bool hevc) {
   return false;
 }
 
-void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, bool single_layer_hevc) {
-  // A single reference chain cannot shed an oversized enhancement picture.
-  // Keep its ordinary deltas within one 16 Hz update even after rate changes.
-  const unsigned divisor = single_layer_hevc ? 16u : 6u;
+void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, bool balanced_hevc) {
+  // Keep balanced desktop HEVC deltas within one 16 Hz update even after rate changes.
+  const unsigned divisor = balanced_hevc ? 16u : 6u;
   rc.vbvBufferSize = std::max(1u, rc.averageBitRate / divisor);
   rc.vbvInitialDelay = rc.vbvBufferSize;
 }
@@ -133,7 +132,7 @@ bool NvidiaVideoEncoder::UsesDesktopFrameBudget() const {
          initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
 }
 
-bool NvidiaVideoEncoder::PrefersSingleLayerHevc() const {
+bool NvidiaVideoEncoder::UsesBalancedDesktopHevc() const {
 #ifdef _WIN32
   return codec_ == VideoCodecType::H265 &&
          initial_config_.UseDesktopRealtimeRateControl() &&
@@ -147,12 +146,8 @@ bool NvidiaVideoEncoder::PrefersSingleLayerHevc() const {
 
 int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
                                     bool use_directx, bool allow_layers) {
-  // At desktop rates reference the preceding picture even when scrolling.
-  // Encoding a disposable picture and then throwing it away spends bits
-  // without improving the next reference frame.
-  const bool single_layer_hevc = PrefersSingleLayerHevc();
-  const auto layers = single_layer_hevc ? ScalabilityMode::kL1T1 : config.scalability_mode;
-  temporal_layers_.Reset(codec_, layers);
+  // Keep the preset, rate control and VBV independent of the SVC opt-in.
+  const bool balanced_hevc = UsesBalancedDesktopHevc();
   temporal_svc_ = false;
   frame_width_ = config.init_width;
   frame_height_ = config.init_height;
@@ -170,8 +165,8 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
   // cause the capture queue to drop frames.
   const bool use_p2 = codec_ == VideoCodecType::H264 &&
                       config.UseDesktopRealtimeRateControl() && max_fps_ <= 60;
-  const char* preset = single_layer_hevc ? "P4" : use_p2 ? "P2" : "P1";
-  preset_guid_ = single_layer_hevc ? NV_ENC_PRESET_P4_GUID
+  const char* preset = balanced_hevc ? "P4" : use_p2 ? "P2" : "P1";
+  preset_guid_ = balanced_hevc ? NV_ENC_PRESET_P4_GUID
                                   : use_p2 ? NV_ENC_PRESET_P2_GUID : NV_ENC_PRESET_P1_GUID;
   tuning_info_ = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
@@ -266,7 +261,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
                          MiniRtcVideoContentTypeScreenContent;
     const bool realtime = initial_config_.UseDesktopRealtimeRateControl();
     if (desktop) {
-      const bool single_pass = realtime && !single_layer_hevc;
+      const bool single_pass = realtime && !balanced_hevc;
       encodeConfig.rcParams.multiPass = single_pass ? NV_ENC_MULTI_PASS_DISABLED
                                                    : NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
       LOG_INFO("{}: {} for desktop {}x{} at {} fps, preset {}", GetEncoderName(),
@@ -296,7 +291,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       // QP, retaining a quality bound while subsequent deltas refine text.
       encodeConfig.rcParams.maxQP.qpIntra = codec_ == VideoCodecType::H264 ? 44 : 45;
       encodeConfig.rcParams.maxQP.qpInterP = max_delta_qp_;
-      ConfigureDesktopBuffer(encodeConfig.rcParams, single_layer_hevc);
+      ConfigureDesktopBuffer(encodeConfig.rcParams, balanced_hevc);
 #ifdef _WIN32
       // Leave room for headers and other streams within the 120 ms pacer
       // deadline. The next rate update restores the regular desktop VBV.
@@ -314,9 +309,10 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     encodeConfig.rcParams.enableLookahead = 0;
     // SDK 13 exposes SVC separately for each codec. The two newer codecs
     // store the maximum as a zero-based index, unlike H.264.
-    temporal_svc_ = allow_layers && layers != ScalabilityMode::kL1T1 &&
+    temporal_svc_ = allow_layers && config.scalability_mode != ScalabilityMode::kL1T1 &&
         encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_SUPPORT_TEMPORAL_SVC) &&
         encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_NUM_MAX_TEMPORAL_LAYERS) >= 2;
+    temporal_layers_.Reset(codec_, temporal_svc_ ? config.scalability_mode : ScalabilityMode::kL1T1);
     if (codec_ == VideoCodecType::AV1) {
       // Bound the sequence's advertised maximum dimensions and level to this
       // stream. A resize creates a new sequence and starts with a key frame.
@@ -715,7 +711,7 @@ int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
   encode_config.rcParams.maxBitRate = bitrate;
   if (UsesDesktopFrameBudget()) {
     encode_config.rcParams.maxQP.qpInterP = max_delta_qp;
-    ConfigureDesktopBuffer(encode_config.rcParams, PrefersSingleLayerHevc());
+    ConfigureDesktopBuffer(encode_config.rcParams, UsesBalancedDesktopHevc());
   }
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.forceIDR = 0;

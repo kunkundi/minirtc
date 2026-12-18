@@ -42,7 +42,7 @@ The SVT-AV1 software encoder uses preset M10 in balanced mode above 60 FPS and M
 
 Hardware paths require `hardware_acceleration=true`, a matching build, and device support. iOS does not build OpenH264: physical-device H.264 requires VideoToolbox; its simulator decode path can use VideoToolbox software decoding, without implying support for every simulator configuration. Apple AV1 decoding uses VideoToolbox on supported devices. NVENC uses the [Video Codec SDK 13.0.19 encode API](https://github.com/FFmpeg/nv-codec-headers/blob/n13.0.19.0/README) and requires an NVIDIA driver supporting API 13.0 (570 or newer on Windows and Linux). The decoder probes NVDEC separately.
 
-Native streams support [scalable video coding](docs/INTEGRATION_EN.md#video-layers). OpenH264, SVT-AV1 and compatible hardware encoders can send two temporal layers. Enable `MINIRTC_ENABLE_AOM` on the sender for negotiated two-spatial-layer AV1. The receiver uses dav1d for this mode.
+Native [scalable video coding](docs/INTEGRATION_EN.md#video-layers) is experimental and off by default. Call `MiniRtcSetExperimentalSvc(peer, true)` to request two temporal layers from OpenH264, SVT-AV1 or compatible hardware encoders. Two spatial layers for AV1 require both peers to opt in and the sender to be built with `MINIRTC_ENABLE_AOM`. The receiver uses dav1d for this mode.
 
 Native output varies by backend: CPU NV12, CUDA NV12, Apple `CVPixelBuffer`, or Android MediaCodec buffers. It does not imply zero-copy support on every path. See the [encoder](src/media/video/encode/video_encoder_factory.cpp), [decoder](src/media/video/decode/video_decoder_factory.cpp), and [frame ownership guide](docs/INTEGRATION_EN.md#frames).
 

@@ -308,6 +308,13 @@ MINIRTC_API int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char*
 MINIRTC_API int MiniRtcUpdateVideoBitrateLimit(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, int max_bitrate_bps);
 
+/** Opt in to experimental scalable video coding for future native connections.
+ * Off by default. Call before initialization or between negotiations. Temporal
+ * layering is local to the sender. AV1 spatial layering requires both peers.
+ * Active sessions retain their settings. Returns -1 for an invalid peer.
+ */
+MINIRTC_API int MiniRtcSetExperimentalSvc(MiniRtcPeerPtr* peer, bool enabled);
+
 /** Limit the outgoing spatial and temporal layers of one native video stream.
  * Each maximum ID is 0 (base only) or 1 (allow both, the default). The
  * encoder and network can select fewer layers. Single-layer encoders keep

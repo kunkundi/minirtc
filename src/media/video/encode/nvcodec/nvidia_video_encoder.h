@@ -30,7 +30,6 @@ class NvidiaVideoEncoder : public MediaCodec {
 
   // Called by the factory before publishing this encoder to the media queue.
   bool TemporalSvcEnabled() const { return temporal_svc_; }
-  bool PrefersSingleLayerHevc() const;
 
   int Encode(const RawFrame& raw_frame,
              std::function<int(const EncodedFrame& encoded_frame)>
@@ -113,6 +112,7 @@ class NvidiaVideoEncoder : public MediaCodec {
                   bool allow_layers = true);
   int ReconfigureRate(uint32_t bitrate, uint32_t fps, uint32_t max_delta_qp);
   bool UsesDesktopFrameBudget() const;
+  bool UsesBalancedDesktopHevc() const;
   void UpdateDesktopDetail(const RawFrame& frame, bool key_frame);
   MediaCodecConfig CurrentConfig(unsigned width, unsigned height) const;
   void ReleaseEncoderResources();

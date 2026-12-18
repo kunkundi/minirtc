@@ -196,12 +196,11 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsDefaultEncoder(
   if (CheckIsCudaEncodeSupported(codec_type)) {
     if (auto encoder = TryInitEncoder(
             std::make_unique<NvidiaVideoEncoder>(clock, codec_type), config)) {
-      // Try the HEVC transform only if the requested layers failed,
-      // not when NVENC deliberately uses a single reference chain.
+      // Try the HEVC transform only if the requested layers failed.
       const auto& nvenc = static_cast<const NvidiaVideoEncoder&>(*encoder);
       if (codec_type == VideoCodecType::H265 &&
           config.scalability_mode == ScalabilityMode::kL1T2 &&
-          !nvenc.PrefersSingleLayerHevc() && !nvenc.TemporalSvcEnabled()) {
+          !nvenc.TemporalSvcEnabled()) {
         if (auto wmf = TryInitEncoder(
                 std::make_unique<WmfVideoEncoder>(clock, codec_type), config))
           return wmf;

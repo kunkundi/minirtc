@@ -4328,11 +4328,6 @@ int IceTransportController::CreateCodecs(rtp::PAYLOAD_TYPE video_pt,
 
   hardware_acceleration_ = hardware_acceleration;
 
-  // Filtering non-reference pictures before RTP needs no receiver support.
-  // Only spatial AV1 changes decoder selection and requires negotiation.
-  if (media_config_.scalability_mode != ScalabilityMode::kL2T2)
-    media_config_.scalability_mode = ScalabilityMode::kL1T2;
-
   int ret = -1;
 
   if (rtp::PAYLOAD_TYPE::AV1 == video_pt) {

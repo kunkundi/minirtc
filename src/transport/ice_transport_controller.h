@@ -103,10 +103,9 @@ class IceTransportController
     audio_red_negotiated_ = audio_red;
   }
   void SetSrtpEnabled(bool enable_srtp) { enable_srtp_ = enable_srtp; }
-  void SetAv1Svc(bool send, bool receive) {
-    media_config_.scalability_mode =
-        send ? ScalabilityMode::kL2T2 : ScalabilityMode::kL1T1;
-    receive_av1_svc_ = receive;
+  void SetVideoScalability(ScalabilityMode mode, bool receive_av1_svc) {
+    media_config_.scalability_mode = mode;
+    receive_av1_svc_ = receive_av1_svc;
   }
   void SetAudioDataSrtpEnabled(bool enabled) {
     audio_data_srtp_enabled_ = enable_srtp_ && enabled;

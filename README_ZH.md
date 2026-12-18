@@ -42,7 +42,7 @@ SVT-AV1 软件编码在「平衡」模式下，目标超过 60 FPS 时使用 M10
 
 硬件路径要求 `hardware_acceleration=true`，并受构建配置和设备能力影响。iOS 不构建 OpenH264，真机 H.264 依赖 VideoToolbox；模拟器解码路径可使用 VideoToolbox 软件实现，但不代表所有模拟器配置都已验证。Apple 设备支持时使用 VideoToolbox 硬解 AV1。NVENC 编码使用 [Video Codec SDK 13.0.19 接口](https://github.com/FFmpeg/nv-codec-headers/blob/n13.0.19.0/README)，Windows 和 Linux 需要支持 API 13.0 的 NVIDIA 驱动（570 或更高版本）。NVDEC 解码能力单独检测。
 
-原生连接支持[可伸缩视频编码（SVC）](docs/INTEGRATION.md#video-layers)。OpenH264、SVT-AV1 和支持分层的硬件编码器可发送两个时域层。发送端启用 `MINIRTC_ENABLE_AOM` 后，双方还可协商 AV1 双空间层编码，接收端使用 dav1d 解码。
+原生连接的[可伸缩视频编码（SVC）](docs/INTEGRATION.md#video-layers)是实验性功能，默认关闭。调用 `MiniRtcSetExperimentalSvc(peer, true)` 后，OpenH264、SVT-AV1 和支持分层的硬件编码器可发送两个时域层。双方都开启 SVC 且发送端构建时启用 `MINIRTC_ENABLE_AOM` 后，还可协商 AV1 双空间层编码，接收端使用 dav1d 解码。
 
 原生输出随后端使用 CPU NV12、CUDA NV12、Apple `CVPixelBuffer` 或 Android MediaCodec 缓冲区，不代表每条路径都零拷贝。详见 [编码工厂](src/media/video/encode/video_encoder_factory.cpp)、[解码工厂](src/media/video/decode/video_decoder_factory.cpp) 和 [帧生命周期](docs/INTEGRATION.md#frames)。
 

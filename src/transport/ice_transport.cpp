@@ -377,7 +377,8 @@ int IceTransport::SetLocalCapabilities(
     std::vector<int>& video_payload_types,
     std::vector<int>& audio_payload_types,
     StartingBitrates starting_bitrates, bool disable_receiver_padding_probing,
-    bool desktop_realtime_rate_control) {
+    bool desktop_realtime_rate_control, bool experimental_svc) {
+  experimental_svc_ = experimental_svc;
   starting_bitrates_ = starting_bitrates;
   disable_receiver_padding_probing_ = disable_receiver_padding_probing;
   desktop_realtime_rate_control_ = desktop_realtime_rate_control;
@@ -1323,9 +1324,9 @@ void IceTransport::AppendLocalSenderSsrcAttributes(
 }
 
 void IceTransport::SetLocalAv1SvcCapabilities() {
-  receive_av1_svc_ = on_receive_video_ != nullptr;
+  receive_av1_svc_ = experimental_svc_ && on_receive_video_ != nullptr;
 #if defined(MINIRTC_ENABLE_AOM)
-  send_av1_svc_ = !video_stream_ids_.empty();
+  send_av1_svc_ = experimental_svc_ && !video_stream_ids_.empty();
 #if defined(__ANDROID__)
   // Native ICE also supports AV1 hardware encoding on Android.
   if (send_av1_svc_ && hardware_acceleration_ &&
@@ -1759,8 +1760,15 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
         receive_av1_svc_ = receive_av1_svc_ &&
             SupportsUniqueIceAttribute(video_section, "a=x-minirtc-av1-svc-send:",
                                        kAv1SvcSend);
-        ice_transport_controller_->SetAv1Svc(send_av1_svc_, receive_av1_svc_);
+      } else {
+        send_av1_svc_ = receive_av1_svc_ = false;
       }
+      // Temporal layers only affect sender-side filtering. Spatial layers
+      // change the AV1 decoder requirements and need explicit negotiation.
+      const auto mode = send_av1_svc_ ? ScalabilityMode::kL2T2
+                      : experimental_svc_ ? ScalabilityMode::kL1T2
+                                          : ScalabilityMode::kL1T1;
+      ice_transport_controller_->SetVideoScalability(mode, receive_av1_svc_);
       const auto rtx_pt =
           ParseVideoTransportCapabilities(video_section, negotiated_video_pt_).rtx_pt;
       ice_transport_controller_->SetFecEnabled(

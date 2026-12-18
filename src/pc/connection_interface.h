@@ -32,6 +32,7 @@ struct ConnectionInfo {
   StartingBitrates starting_bitrates;
   bool disable_receiver_padding_probing = false;
   bool desktop_realtime_rate_control = true;
+  bool experimental_svc = false;
   DirectIcePolicy direct_policy;
   std::function<void(MiniRtcDirectError)> direct_error;
   std::optional<IceServerConfiguration> ice_config;

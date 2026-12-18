@@ -48,7 +48,10 @@ int PeerConnection::InitDirect(PeerConnectionParams params,
   connection_callbacks_.on_receive_data_buffer = params.on_receive_data_buffer;
   connection_callbacks_.on_net_status_report = params.on_net_status_report;
   connection_callbacks_.user_data = params.user_data;
+  // Keep the peer's opt-in when resetting per-session ICE and media state.
+  const bool experimental_svc = connection_info_.experimental_svc;
   connection_info_ = {};
+  connection_info_.experimental_svc = experimental_svc;
   connection_info_.starting_bitrates = StartingBitrates::Normalize(
       params.direct_start_bitrate_bps, params.relay_start_bitrate_bps);
   connection_info_.disable_receiver_padding_probing =

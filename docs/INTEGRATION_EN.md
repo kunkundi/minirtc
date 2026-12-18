@@ -237,6 +237,12 @@ The initial `video_frame_rate` accepts 30, 60, 120 or 144 fps. Other values norm
 
 ### Scalable video coding (SVC) on native connections
 
+SVC is experimental and off by default. With SVC off, the sender uses `L1T1` and the peer advertises no spatial AV1 capabilities. Bandwidth adaptation can still change bitrate, frame rate and resolution.
+
+Call `MiniRtcSetExperimentalSvc(peer, true)` after peer creation and before negotiation to opt in. Pass `false` to opt out. Changes affect future native connections on this peer. Active connections keep their settings. For INI-based ID connections, an explicit `experimental_svc` value under `[video encoding]` takes precedence at initialization. Use the API for direct IP connections.
+
+Only the sender needs to opt in for temporal layering. Spatial AV1 requires both peers to opt in and a sender built with libaom. `MiniRtcSetVideoLayerLimit` only caps existing layers and cannot enable SVC.
+
 Layer IDs start at zero. Each video stream uses one SSRC. All spatial layers for a capture share one RTP timestamp. The sender filters temporal enhancement frames before assigning RTP sequence numbers or generating repair packets. When the pacing queue backs up, the sender can suspend T1 until the queue drains. Keyframes always belong to T0.
 
 | Mode | Encoder | Layer selection |
@@ -247,7 +253,7 @@ Layer IDs start at zero. Each video stream uses one SSRC. All spatial layers for
 | `L1T2` | Windows Media Foundation, AMD AMF and Android MediaCodec for AV1 | Request two temporal layers. Only filter a single displayed inter picture when its header confirms that it refreshes no reference slots |
 | `L2T2` | libaom AV1 with `MINIRTC_ENABLE_AOM` enabled | S0 has about half the input width and height. S1 preserves the full size. At low rates the sender suspends S1. It resumes from the current S0 base picture without an extra keyframe. Inputs with a short side below 180 pixels use `L1T2` |
 
-[NVENC 13.0](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/) probes temporal SVC support separately for H.264, H.265 and AV1. MiniRTC requests L1T2 when the device supports at least two layers and retries with a single layer if the driver rejects the configuration. Windows also tries Media Foundation when direct NVENC cannot enable layered H.265. The `video_encoder` statistic reports NVENC L1T2 only after the bitstream contains an independently discardable picture.
+[NVENC 13.0](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/) probes temporal SVC support separately for H.264, H.265 and AV1. With SVC enabled, MiniRTC requests L1T2 when the device supports at least two layers and retries with a single layer if the driver rejects the configuration. Windows also tries Media Foundation when direct NVENC cannot enable layered H.265. The `video_encoder` statistic reports NVENC L1T2 only after the bitstream contains an independently discardable picture.
 
 Some Intel AV1 drivers emit extra keyframes during bitrate changes and can report an asynchronous error after accepting a new bitrate. Media Foundation reopens the encoder at the current bitrate and retries the frame. A startup error or a second failure in the same session disables the layering request on retry.
 
