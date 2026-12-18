@@ -144,6 +144,8 @@ class MediaCodec {
     return 0;
   }
 
+  // A deferred decoder error may report nullptr after Decode returned.
+  // The transport consumes that signal and never forwards it to the viewer.
   virtual int Decode(
       std::unique_ptr<ReceivedFrame> received_frame,
       std::function<void(const DecodedFrame*)> on_receive_decoded_frame) {

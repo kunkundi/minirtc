@@ -746,8 +746,8 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
         [weak_self, channel_name, backlog](std::unique_ptr<ReceivedFrame> frame) {
           if (auto self = weak_self.lock()) {
             backlog->last_submission_ms = self->clock_->CurrentTimeMs();
-            self->OnReceiveCompleteFrame(std::move(frame), channel_name,
-                                         std::make_shared<DecodeReservation>(backlog));
+            auto slot = std::make_shared<DecodeReservation>(backlog, frame->IsKeyFrame());
+            self->OnReceiveCompleteFrame(std::move(frame), channel_name, std::move(slot));
           }
         });
     backlog->channel = video_channel;
@@ -3783,16 +3783,28 @@ void IceTransportController::OnReceiveCompleteFrame(
             user_data) != 0 && transceiver) {
       transceiver->RequestKeyFrame();
     }
+    // A failed decode may have left deltas in the task queue. Retire
+    // older queued work only with a replacement synchronization point.
+    if (!reservation->IsCurrent() ||
+        (reservation->reference < reservation->backlog->reference.load() &&
+         self->task_queue_decode_->CurrentTaskQueueDelayMs() >= 50)) return;
+    const bool keyframe = received_frame->IsKeyFrame();
     if (!codec) {
       const bool missed_frames = stream_context->next_codec_attempt_ms != 0;
       codec = self->CreateVideoCodec(stream_context);
       if (!codec) return;
-      if (missed_frames) transceiver->RequestKeyFrame();
+      if (missed_frames && !keyframe) {
+        if (reservation->Invalidate()) transceiver->RequestKeyFrame();
+        return;
+      }
     }
-    stream_context->decode_inputs_without_output.fetch_add(
-        1, std::memory_order_relaxed);
+    if (keyframe)
+      stream_context->decode_inputs_without_output.store(0, std::memory_order_relaxed);
+    if (stream_context->decode_inputs_without_output.fetch_add(
+            1, std::memory_order_relaxed) == 0)
+      stream_context->first_unanswered_decode_ms = self->clock_->CurrentTimeMs();
     const int limit = self->MaxPendingDecodes();
-    if (reservation->previously_pending >= limit &&
+    if (keyframe && reservation->previously_pending >= limit &&
         reservation->backlog->pending > limit) {
       codec->RecoverAtKeyFrame();
     }
@@ -3800,9 +3812,17 @@ void IceTransportController::OnReceiveCompleteFrame(
         std::move(received_frame),
         [weak_self, on_receive_video, remote_user_id, channel_name,
          user_data, weak_context = std::weak_ptr<StreamContext>(stream_context),
-         reservation = std::move(reservation)](const DecodedFrame* decoded_frame) {
+         reservation](const DecodedFrame* decoded_frame) {
           auto stream_context = weak_context.lock();
-          if (!decoded_frame || !stream_context) return;
+          if (!stream_context) return;
+          if (!decoded_frame) {
+            if (reservation->Invalidate()) {
+              if (auto channel = reservation->backlog->channel.lock())
+                channel->RequestKeyFrame();
+            }
+            return;
+          }
+          if (!reservation->AcceptOutput()) return;
           // Asynchronous decoders deliver here on their own thread, so keep
           // the reset atomic rather than tied to the Decode call.
           stream_context->decode_inputs_without_output.store(0, std::memory_order_relaxed);
@@ -3847,7 +3867,7 @@ void IceTransportController::OnReceiveCompleteFrame(
                            remote_user_id.size(), channel_name.data(),
                            channel_name.size(), user_data);
         });
-    if (num_frame_returned < 0 && transceiver) {
+    if (num_frame_returned < 0 && transceiver && reservation->Invalidate()) {
       LOG_WARN("Decoder failed for stream [{}], requesting key frame",
                channel_name);
       transceiver->RequestKeyFrame();
@@ -3861,10 +3881,16 @@ void IceTransportController::OnReceiveCompleteFrame(
       const int inputs_without_output =
           stream_context->decode_inputs_without_output.load(
               std::memory_order_relaxed);
-      if (inputs_without_output >= kInputsWithoutDecodedOutput) {
-        const int64_t now_ms = self->clock_->CurrentTimeMs();
+      // At caret/idle rates 30 inputs can take half a minute. Require
+      // multiple unanswered submissions as well as elapsed time so a
+      // single normal frame after a long pause does not cause a FIR.
+      const int64_t now_ms = self->clock_->CurrentTimeMs();
+      if (inputs_without_output >= kInputsWithoutDecodedOutput ||
+          (inputs_without_output >= 3 &&
+           now_ms - stream_context->first_unanswered_decode_ms >=
+               video_recovery::kDecodeOutputTimeoutMs)) {
         if (now_ms - stream_context->last_decode_stall_request_ms >=
-            kDecodeStallRequestIntervalMs) {
+                kDecodeStallRequestIntervalMs && reservation->Invalidate()) {
           stream_context->last_decode_stall_request_ms = now_ms;
           stream_context->decode_inputs_without_output.store(
               0, std::memory_order_relaxed);
