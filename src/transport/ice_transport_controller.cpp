@@ -4629,15 +4629,9 @@ int IceTransportController::CreateCodecs(rtp::PAYLOAD_TYPE video_pt,
   int ret = -1;
 
   if (rtp::PAYLOAD_TYPE::AV1 == video_pt) {
-#if defined(__APPLE__) || defined(__ANDROID__) || defined(__OHOS__)
+    // Probe independently in each factory. A GPU may decode AV1 but
+    // need SVT for encoding. Negotiated spatial SVC keeps its own path.
     ret = ConfigureStreamCodecs(hardware_acceleration_, VideoCodecType::AV1);
-#else
-    if (hardware_acceleration_) {
-      hardware_acceleration_ = false;
-      LOG_WARN("Only support software codec for AV1");
-    }
-    ret = ConfigureStreamCodecs(false, VideoCodecType::AV1);
-#endif
   } else if (video_pt == rtp::H265) {
     ret = ConfigureStreamCodecs(hardware_acceleration_, VideoCodecType::H265);
   } else if (rtp::PAYLOAD_TYPE::H264 == video_pt) {
