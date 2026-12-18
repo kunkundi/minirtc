@@ -623,11 +623,11 @@ class IceTransportController
       resolution_upgrade_probe_capture_start = 0;
     }
 
-    int BackoffResolutionUpgrade(int64_t now_ms) {
+    int BackoffResolutionUpgrade(int64_t now_ms, bool encode_overload = false) {
       if (resolution_upgrade_probe_active && resolution_upgrade_probe_bps > 0) {
-        upgrade_failure.Record(now_ms, resolution_upgrade_probe_target_width *
-                                       resolution_upgrade_probe_target_height,
-                               resolution_upgrade_probe_bps);
+        const int pixels = resolution_upgrade_probe_target_width *
+                           resolution_upgrade_probe_target_height;
+        upgrade_failure.Record(now_ms, pixels, resolution_upgrade_probe_bps, encode_overload);
       }
       ClearResolutionUpgradeProbe();
       initial_resolution_recovery = false;

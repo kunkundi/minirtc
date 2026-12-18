@@ -146,23 +146,30 @@ public:
   // require a sustained improvement before risking the same IDR again.
   // Allow a materially smaller step and expire the estimate as content changes.
   struct UpgradeFailure {
-    void Record(int64_t now_ms, int pixels, int64_t media_bps) {
+    void Record(int64_t now_ms, int pixels, int64_t media_bps, bool encode_overload) {
       failed_ms = now_ms;
       failed_pixels = pixels;
       required_bps = media_bps + media_bps / 4;
+      encoder_limited = encode_overload;
     }
 
     int Limit(int64_t now_ms, int confirmed_bps, int pixels) const {
-      if (failed_pixels <= 0 || now_ms < failed_ms || now_ms - failed_ms >= 30000 ||
-          confirmed_bps >= required_bps) return pixels;
-      return std::min(pixels, static_cast<int>(
-          int64_t(failed_pixels) * kMeaningfulDownscaleAreaPercent / 100));
+      if (failed_pixels <= 0 || required_bps <= 0 || now_ms < failed_ms ||
+          now_ms - failed_ms >= 30000) return pixels;
+      // Spare bandwidth cannot fix an overloaded encoder. After a network
+      // failure, price any larger retry at the failed rate per pixel plus
+      // headroom. A small recovery must not immediately unlock native 4K.
+      const int64_t ceiling = !encoder_limited && confirmed_bps >= required_bps
+          ? int64_t(failed_pixels) * confirmed_bps / required_bps
+          : int64_t(failed_pixels) * kMeaningfulDownscaleAreaPercent / 100;
+      return static_cast<int>(std::min<int64_t>(pixels, ceiling));
     }
 
    private:
     int64_t failed_ms = -1;
     int64_t required_bps = 0;
     int failed_pixels = 0;
+    bool encoder_limited = false;
   };
 
   // A busy high-detail screen can exhaust the entire cadence ladder while

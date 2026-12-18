@@ -2426,7 +2426,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       const int failed_height =
           context->resolution_upgrade_probe_target_height;
       if (context->resolution_upgrade_probe_fast) context->keyframe_resolution_recovery.reset();
-      const int backoff_ms = context->BackoffResolutionUpgrade(now_ms);
+      const int backoff_ms = context->BackoffResolutionUpgrade(now_ms, probe_backlogged);
 
       LOG_INFO(
           "Resolution upgrade probe failed: channel={} reason={} fps={} "
