@@ -147,6 +147,23 @@ class EncoderBitrateAdjuster {
     return false;
   }
 
+  // After a sharp cut, FrameDropper can keep discarding inputs long
+  // after the burst has drained. Reserve another delta of the last size
+  // against one second of actual output before letting a real update in.
+  bool CanResumeAfterDelta(int64_t now_ms, int media_bps) const {
+    if (media_bps <= 0 || samples_.empty() || rate_drops_.empty() ||
+        rate_drops_.back().time_ms != last_opportunity_ms_)
+      return false;
+    const auto& last = samples_.back();
+    const auto gap_ms = now_ms - last.time_ms;
+    if (last.keyframe || !last.bytes || gap_ms < 250 ||
+        last_opportunity_ms_ <= last.time_ms || now_ms - last_opportunity_ms_ > 250 ||
+        (!input_times_.empty() && input_times_.back() > last.time_ms))
+      return false;
+    return last.bytes <= static_cast<size_t>(gap_ms * media_bps / 8000) &&
+           OutputBitrate(now_ms) + int64_t(last.bytes) * 8 <= media_bps;
+  }
+
   // Predict only the next moving-screen delta. A refresh, a sparse update
   // or an old prediction chain must not block the next capture.
   size_t RecentDeltaBytes(int64_t now_ms) const {

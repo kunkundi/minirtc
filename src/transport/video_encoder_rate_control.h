@@ -61,7 +61,8 @@ class VideoEncoderRateControl {
   }
 
   bool DropFrame(int64_t now_us, int max_frame_rate, bool keyframe_pending,
-                 bool allow_refresh_recovery = false) {
+                 bool allow_refresh_recovery = false,
+                 bool allow_delta_recovery = false) {
     if (last_capture_us_ < 0 || now_us < last_capture_us_ ||
         now_us - last_capture_us_ > 1000000) {
       Reset();
@@ -82,12 +83,17 @@ class VideoEncoderRateControl {
     last_dropper_input_us_ = now_us;
     frame_dropper_.SetRates(target_bitrate_bps_ / 1000.0, input_fps);
     frame_dropper_.Leak(input_fps);
-    if (frame_dropper_.DropFrame() && !keyframe_pending &&
-        !(allow_refresh_recovery && cwnd_drop_interval_ == 0 &&
-          bitrate_adjuster_.CanResumeAfterRefresh(now_us / 1000, target_bitrate_bps_))) {
-      ++rate_dropped_frames_;
-      bitrate_adjuster_.OnFrameOpportunity(now_us / 1000, true);
-      return true;
+    if (frame_dropper_.DropFrame() && !keyframe_pending) {
+      const int64_t now_ms = now_us / 1000;
+      const bool resume = allow_refresh_recovery && cwnd_drop_interval_ == 0 &&
+          (bitrate_adjuster_.CanResumeAfterRefresh(now_ms, target_bitrate_bps_) ||
+           (allow_delta_recovery &&
+            bitrate_adjuster_.CanResumeAfterDelta(now_ms, target_bitrate_bps_)));
+      if (!resume) {
+        ++rate_dropped_frames_;
+        bitrate_adjuster_.OnFrameOpportunity(now_ms, true);
+        return true;
+      }
     }
     bitrate_adjuster_.OnFrameOpportunity(now_us / 1000, false);
     return false;

@@ -1102,9 +1102,13 @@ int IceTransportController::QueueVideoLocked(
       const bool allow_refresh_recovery =
           media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
           paced_sender_ && !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01;
+      const bool allow_delta_recovery =
+          allow_refresh_recovery && !repeat && video_codec_type_ == VideoCodecType::AV1 &&
+          resolution_adapter_ && resolution_adapter_->IsBalancedDesktop() &&
+          !context->resolution_upgrade_network_blocked;
       if (context->video_rate_control.DropFrame(
               clock_->CurrentTimeUs(), admission_fps, keyframe_pending,
-              allow_refresh_recovery)) {
+              allow_refresh_recovery, allow_delta_recovery)) {
         return 0;
       }
     }
