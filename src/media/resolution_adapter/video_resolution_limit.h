@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <utility>
 
@@ -36,13 +37,20 @@ inline std::pair<int, int> FitVideoResolution(int source_width, int source_heigh
   // Even the narrowest NV12 frame uses two rows or columns.
   const int max_width = std::min(limits.max_width, max_pixels / 2);
   const int max_height = std::min(limits.max_height, max_pixels / 2);
-  double scale = std::min({1.0, double(max_width) / source_width,
-                           double(max_height) / source_height});
-  const double pixels = double(source_width) * source_height;
-  if (pixels > max_pixels)
-    scale = std::min(scale, std::sqrt(max_pixels / pixels));
-  return {std::max(2, int(source_width * scale) & ~1),
-          std::max(2, int(source_height * scale) & ~1)};
+  // Compute each bound before rounding to NV12. Multiplying by a rounded
+  // scale can turn an exact 1920 into 1919.999... (e.g. 3296x1854), costing
+  // two columns and losing the exact 2:1 downscale of a UHD desktop.
+  auto fit_axis = [max_pixels](int axis, int other, int limit, int other_limit) {
+    int64_t bound = std::min(axis, limit);
+    bound = std::min(bound, int64_t(other_limit) * axis / other);
+    if (int64_t(axis) * other > max_pixels) {
+      const int64_t squared = int64_t(max_pixels) * axis / other;
+      bound = std::min(bound, static_cast<int64_t>(std::sqrt(squared)));
+    }
+    return std::max(2, static_cast<int>(bound) & ~1);
+  };
+  return {fit_axis(source_width, source_height, max_width, max_height),
+          fit_axis(source_height, source_width, max_height, max_width)};
 }
 
 // Prefer a delivered picture at the low end of the ladder. Before the first
