@@ -61,7 +61,10 @@ class WindowsCaptureEncoder final : public MediaCodec {
 
   int Encode(const RawFrame& raw,
              std::function<int(const EncodedFrame&)> callback) override {
-    SelectSource(raw, raw.Width(), raw.Height());
+    // PrepareEncodeResolutionForFrame already saw the capture source. A
+    // CPU-scaled copy of that texture is not a switch to CPU capture, even
+    // when opening the hardware encoder took longer than the grace period.
+    if (raw.NativeFrame()) SelectSource(raw, raw.Width(), raw.Height());
     auto active = Active();
     if (!active) {
       if (!RestoreDefault(raw.Width(), raw.Height())) return -1;

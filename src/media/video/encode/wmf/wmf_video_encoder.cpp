@@ -624,7 +624,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     // keeping the same per-pixel minimum and the driver-default retry.
     const int pixels = config_.init_width * config_.init_height;
     const bool limit_refresh =
-        IsFixedSizeDesktop() && config_.init_bitrate >= pixels;
+        (IsFixedSizeDesktop() || preference == MiniRtcVideoDegradationPreferenceBalanced) &&
+        config_.init_bitrate >= pixels;
     if (configure_buffer && quick_sync_desktop_ && codec_ == VideoCodecType::H265 &&
         (4LL * config_.init_bitrate < pixels || limit_refresh)) {
       constexpr int64_t kRefreshBufferMs = 480;
@@ -985,8 +986,16 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     frame.SetEncodedTimestamp(clock_->CurrentTime());
     if (codec_ == VideoCodecType::H264) {
       parser_.ParseBitstream(bytes.data(), bytes.size());
-      if (const auto qp = parser_.GetLastSliceQp())
+      if (const auto qp = parser_.GetLastSliceQp()) {
         frame.SetQp(*qp, 0, 51, false);
+      } else {
+        // Keep the sample fallback AVC-only. Quick Sync HEVC can report
+        // near-maximum QP even on a high-fidelity desktop stream.
+        UINT64 value = 0;
+        if (sample->GetUINT64(MFSampleExtension_VideoEncodeQP, &value) == S_OK &&
+            value <= 51)
+          frame.SetQp(static_cast<int>(value), 0, 51, false);
+      }
     }
     frames.push_back(std::move(frame));
     if (key) {
@@ -996,6 +1005,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       recent_delta_sizes_ = {};
     } else {
       delta_bytes_since_keyframe_ += bytes.size();
+      if (quick_sync_desktop_ && codec_ == VideoCodecType::H265)
+        last_delta_ms_ = clock_->CurrentTimeMs();
       recent_delta_sizes_ = {bytes.size(), recent_delta_sizes_[0],
                              recent_delta_sizes_[1]};
     }
@@ -1074,7 +1085,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   }
 
   bool HasDesktopDeltas() const {
-    return IsFixedSizeDesktop() && recent_delta_sizes_.back() != 0;
+    return quick_sync_desktop_ && codec_ == VideoCodecType::H265 &&
+           recent_delta_sizes_.back() != 0;
   }
 
   bool RecentDeltasFit(int bitrate, int fps) const {
@@ -1086,8 +1098,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
 
   bool CanKeepDesktopReference() const {
     const int64_t target = config_.init_bitrate;
-    if (!bitrate_read_only_ || !HasDesktopDeltas() || target <= 0 ||
-        target >= streaming_bitrate_ || force_idr_ ||
+    if (!bitrate_read_only_ || !IsFixedSizeDesktop() || !HasDesktopDeltas() ||
+        target <= 0 || target >= streaming_bitrate_ || force_idr_ ||
         sequence_ % config_.key_frame_interval == 0)
       return false;
     // Even a small IDR can be followed by a large first delta. For a
@@ -1232,6 +1244,21 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       // which reject live MeanBitRate updates. Use the applied rate otherwise.
       const int limit = FrameRateForBitrate(
           bitrate_restart ? config_.init_bitrate : streaming_bitrate_);
+      // A media-type change forces an IDR. Do not restart twice for a
+      // short bitrate dip after the first picture. A user ceiling cut or
+      // an already scheduled refresh can take effect immediately.
+      if (config_.video_degradation_preference ==
+              MiniRtcVideoDegradationPreferenceBalanced &&
+          !bitrate_restart && !force_idr_ && sequence_ % config_.key_frame_interval != 0 &&
+          streaming_fps_ <= config_.max_frame_rate) {
+        const int64_t now = clock_->CurrentTimeMs();
+        if (candidate_fps_ != limit || now < candidate_since_ms_) {
+          candidate_fps_ = limit;
+          candidate_since_ms_ = now;
+        }
+        if (limit != quality_fps_limit_ && now - candidate_since_ms_ < 500)
+          return false;
+      }
       if (limit != quality_fps_limit_) {
         quality_fps_limit_ = limit;
         quality_cadence_ = {};
@@ -1481,13 +1508,14 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     }
     if (!encoder_) return MF_E_NOT_INITIALIZED;
     int submission_fps = quality_fps_limit_;
-    // A nominal 15 fps MFT may produce just a few kilobytes per update.
-    // Follow the admitted cadence without reopening it when the last three
-    // useful deltas would all fit with 20% headroom. A large picture or an
-    // IDR immediately restores the motion limit.
-    const int update_fps = std::min(30, input_frame_rate_);
-    if (!preparing && !force_idr_ && submission_fps > 0 &&
-        submission_fps < update_fps &&
+    // Follow admission without reopening Quick Sync HEVC if the last three
+    // deltas all fit with 20% headroom. Do not extrapolate across an idle
+    // gap. Fixed-resolution sharing retains its conservative 30 fps limit.
+    const bool fixed = IsFixedSizeDesktop();
+    const int update_fps = std::min(fixed ? 30 : 60, input_frame_rate_);
+    if (!fixed && submission_fps > 0 && clock_->CurrentTimeMs() - last_delta_ms_ > 500)
+      recent_delta_sizes_ = {};
+    if (!preparing && !refresh && submission_fps > 0 && submission_fps < update_fps &&
         RecentDeltasFit(std::min(config_.init_bitrate, streaming_bitrate_),
                         update_fps))
       submission_fps = update_fps;
@@ -1715,6 +1743,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   int64_t last_rate_change_ms_ = 0, last_rate_restart_ms_ = -1;
   int64_t rate_change_bps_ = 0;
   int64_t rate_change_since_ms_ = -1, last_keyframe_ms_ = -1;
+  int64_t last_delta_ms_ = -1;
   int64_t standby_started_ms_ = -1;
   int64_t last_keyframe_bytes_ = 0, delta_bytes_since_keyframe_ = 0;
   std::array<size_t, 3> recent_delta_sizes_{};
