@@ -994,6 +994,7 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
       std::to_string(sample->component_id) + "/" + base + ":" +
       std::to_string(nice_address_get_port(&sample->base_addr));
   NatMappingAnalysis analysis;
+  const auto now = g_get_monotonic_time() / 1000;
   {
     std::lock_guard<std::mutex> lock(self->nat_mutex_);
     if (!self->nat_samples_.count(key) && self->nat_samples_.size() >= 64)
@@ -1003,7 +1004,7 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
     samples.push_back(
         {server_ip, static_cast<uint16_t>(server_port), mapped,
          static_cast<uint16_t>(nice_address_get_port(&sample->addr)),
-         sequence});
+         sequence, now});
     if (self->punch_config_.enabled() && PunchPlatformSupported()) {
       auto& snapshot = self->punch_snapshots_[key];
       if (!snapshot.socket) {
@@ -1030,9 +1031,10 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
           {snapshot.socket, snapshot.generation, server_ip, mapped,
            static_cast<uint16_t>(server_port),
            static_cast<uint16_t>(nice_address_get_port(&sample->addr)),
-           g_get_monotonic_time() / 1000, sequence});
+           now, sequence});
     }
-    analysis = AnalyzeNatMappings(samples);
+    analysis = AnalyzeNatMappings(samples, now,
+                                  self->punch_config_.mapping_sample_max_age_ms);
   }
   if (self->punch_config_.enabled() && analysis.samples >= 2) {
     self->DispatchIceCallback([self] {
@@ -1042,9 +1044,10 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
   }
   LOG_INFO(
       "ICE STUN sample: sequence={} samples={} mapping={} "
-      "port_pattern={} step={}",
+      "port_pattern={} step={} exits={} stable={} dependent={} insufficient={}",
       sequence, analysis.samples, analysis.mapping, analysis.port_pattern,
-      analysis.port_step);
+      analysis.port_step, analysis.exits(), analysis.stable_exits,
+      analysis.dependent_exits, analysis.insufficient_exits);
   LOG_DEBUG("ICE STUN sample session={:016x} base={} server={}:{} mapped={}:{}",
             self->punch_log_id_.load(), key, server_ip, server_port, mapped,
             nice_address_get_port(&sample->addr));

@@ -54,6 +54,9 @@ package("libnice")
             "d1db779e29c029209720905a21f1c397b1cd14455fa1f846a9eea416773d1b18")
         add_configs("desktop_wired_preference", {description = "Prefer Ethernet for direct ICE candidates", default = true, type = "boolean", readonly = true})
     end
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "multi_exit_0.1.24.patch"),
+        "2f72f0df29463b613df0df8f802c9855fedf975cdc4852ed98b02e16db1ffc03")
+    add_configs("multi_exit_revision", {description = "Interleave ICE checks across observed exits", default = "2f72f0df2946", type = "string", readonly = true})
     if is_plat("macosx") then
         add_frameworks("SystemConfiguration", "CoreFoundation")
     end

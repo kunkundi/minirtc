@@ -28,7 +28,18 @@ struct PunchMappingSnapshot {
   uint32_t component = 1;
   std::vector<PunchMappingSample> samples;
 };
-enum class PunchMapping { Unknown, StableObserved, DependentObserved };
+enum class PunchMapping {
+  Unknown,
+  StableObserved,
+  DependentObserved,
+  MultiExitObserved
+};
+// The negotiated plan binds both peers to a single IP. A stable subset
+// of a multi-exit observation cannot authorize that plan.
+inline bool IsSingleExitMapping(PunchMapping mapping) {
+  return mapping == PunchMapping::StableObserved ||
+         mapping == PunchMapping::DependentObserved;
+}
 PunchMapping ClassifyPunchMapping(const PunchMappingSnapshot&,
                                   uint64_t generation, int64_t now_ms,
                                   uint32_t max_age_ms = 15000);
