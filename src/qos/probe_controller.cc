@@ -138,9 +138,13 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateExponentialProbing(
     probes.push_back(config_.second_exponential_probe_scale * base);
   }
   auto result = InitiateProbing(at_time, probes, true);
-  if (!result.empty() && relay_path_ && relay_config_.initial_retry_limit > 0) {
-    initial_retry_deadline_ =
-        at_time + TimeDelta::Millis(relay_config_.initial_retry_window_ms);
+  if (!result.empty() &&
+      (relay_path_ ? relay_config_.initial_retry_limit > 0 : require_video_)) {
+    // Wi-Fi can deliver both startup clusters with zero receive span. A
+    // direct desktop at the startup rate may never enter ALR while scrolling.
+    initial_retry_deadline_ = at_time + (relay_path_
+        ? TimeDelta::Millis(relay_config_.initial_retry_window_ms)
+        : config_.alr_probing_interval);
     initial_probe_rate_ = result.back().target_data_rate;
     initial_retry_count_ = 0;
   }
@@ -600,8 +604,14 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
       if (!probe.empty()) return probe;
     }
   }
-  if (at_time < initial_retry_deadline_ &&
-      initial_retry_count_ < relay_config_.initial_retry_limit &&
+  // One direct retry needs a full clean feedback window. A valid result
+  // cancels it in OnProbeResult, even if it measured a slow path.
+  const bool retry_startup = relay_path_
+      ? initial_retry_count_ < relay_config_.initial_retry_limit
+      : direct_recovery && initial_retry_count_ == 0 && !settled_lost_ &&
+            estimated_bitrate_ < initial_probe_rate_ &&
+            bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited;
+  if (at_time < initial_retry_deadline_ && retry_startup &&
       at_time - time_last_probing_initiated_ >=
           ProbeResultWaitTime() &&
       at_time - last_feedback_time_ <= TimeDelta::Seconds(1)) {

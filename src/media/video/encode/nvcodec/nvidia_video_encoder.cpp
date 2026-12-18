@@ -143,8 +143,13 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
   try {
     if (LoadNvEncodeApi() != 0) return -1;
 #ifdef _WIN32
+    const bool resizing = use_directx && directx_ != nullptr;
     if (use_directx) {
-      directx_ = NvEncoderD3D11::Create(frame_width_, frame_height_).release();
+      auto replacement = resizing
+          ? directx_->Reopen(frame_width_, frame_height_)
+          : NvEncoderD3D11::Create(frame_width_, frame_height_);
+      if (resizing) ReleaseEncoderResources();
+      directx_ = replacement.release();
       if (!directx_) return -1;
       encoder_ = directx_;
     } else
@@ -255,6 +260,15 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       encodeConfig.rcParams.maxQP.qpIntra = codec_ == VideoCodecType::H264 ? 44 : 45;
       encodeConfig.rcParams.maxQP.qpInterP = max_delta_qp_;
       ConfigureDesktopBuffer(encodeConfig.rcParams);
+#ifdef _WIN32
+      // Leave room for headers and other streams within the 120 ms pacer
+      // deadline. The next rate update restores the regular desktop VBV.
+      if (resizing) {
+        auto& rc = encodeConfig.rcParams;
+        rc.vbvBufferSize = std::max(1u, rc.averageBitRate / 10);
+        rc.vbvInitialDelay = rc.vbvBufferSize;
+      }
+#endif
     }
     encodeConfig.rcParams.enableLookahead = 0;
     // SDK 13 exposes SVC separately for each codec. The two newer codecs
@@ -750,9 +764,9 @@ int NvidiaVideoEncoder::ResetEncodeResolution(unsigned int width,
 #ifdef _WIN32
   if (directx_ && (!support_dynamic_resolution_ || !directx_->Fits(width, height))) {
     auto config = CurrentConfig(width, height);
-    // All DirectX submissions are synchronous. Retire the old session first
-    // so a resolution switch also works at the driver's concurrent-session cap.
-    ReleaseEncoderResources();
+    // Admission has already published the trial cadence before Encode().
+    // Preserve it across the reopen until the next rate update.
+    if (UsesDesktopFrameBudget()) config.max_frame_rate = admission_fps_;
     if (InitBackend(config, true) != 0)
       NVENC_THROW_ERROR("Could not reopen Direct3D encoder at the requested size",
                         NV_ENC_ERR_ENCODER_NOT_INITIALIZED);
