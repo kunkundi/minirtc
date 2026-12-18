@@ -61,6 +61,25 @@ public:
   static constexpr int kBalancedFrameRate = 30;
   static constexpr int kBalancedMinimumFrameRate = 15;
 
+  // A busy high-detail screen can exhaust the entire cadence ladder while
+  // its pixel budget still assumes cheap motion. Permit one spatial step
+  // per episode, only after two complete windows of expensive motion.
+  struct CadenceRecovery {
+    static constexpr int kTargetFps = 20;
+    int pressure_windows = 0;
+    bool attempted = false;
+
+    bool Observe(int fps, int quality_limit, float qp, int encoded_fps,
+                 double delta_bits, int media_bps) {
+      if (fps >= kBalancedFrameRate && qp >= 0 && qp <= 0.60f) attempted = false;
+      const bool pressured = !attempted && fps == kBalancedMinimumFrameRate &&
+          quality_limit == fps && qp > 0.68f && encoded_fps * 5 >= fps * 4 &&
+          media_bps > 0 && delta_bits * fps >= media_bps * 0.6;
+      pressure_windows = pressured ? std::min(2, pressure_windows + 1) : 0;
+      return pressure_windows >= 2;
+    }
+  };
+
   // Step once per completed observation window. Zero means the ordinary
   // bandwidth limit applies. Hold between the low and high QP thresholds.
   static int QualityFrameRateLimit(int current_fps, int limit, float qp,

@@ -39,6 +39,7 @@
 #include "media_channel.h"
 #include "media_codec.h"
 #include "paced_sender.h"
+#include "resolution_adapter/video_adaptation_policy.h"
 #include "srtp_engine.h"
 #include "task_queue.h"
 #include "task_queue_lock_free.h"
@@ -296,6 +297,7 @@ class IceTransportController
     EncoderInputCadence encoder_input_cadence;
     std::optional<int> admission_frame_rate;
     int quality_frame_rate_limit = 0;
+    VideoAdaptationPolicy::CadenceRecovery cadence_recovery;
     // Per-stream cost at the balanced cadence floor, relative to the
     // reference 60 fps payload rate. Zero means no usable sample yet.
     double observed_motion_cost = 0;
@@ -560,6 +562,7 @@ class IceTransportController
     }
 
     void ResetFrameAdmissionTracking() {
+      cadence_recovery.pressure_windows = 0;
       frame_admission_window_started_ms = 0;
       frame_admission_window_capture_start =
           capture_input_frame_total.load(std::memory_order_acquire);

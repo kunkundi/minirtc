@@ -17,7 +17,6 @@
 #include "native_video_frame.h"
 #include "opus_red.h"
 #include "resolution_adapter.h"
-#include "video_adaptation_policy.h"
 #include "video_recovery_timing.h"
 #include "video_resolution_limit.h"
 #include "video_frame_wrapper.h"
@@ -1068,6 +1067,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       context->encoder_floor = {};
       context->source_resolution_initialized_ms = clock_->CurrentTimeMs();
       context->quality_frame_rate_limit = 0;
+      context->cadence_recovery = {};
       context->observed_motion_cost = 0;
       context->last_static_detail_refresh_ms = -1;
       context->initial_resolution_recovery = true;
@@ -2000,6 +2000,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   const bool h264_screen = screen_content && video_codec_type_ == VideoCodecType::H264;
   const float admission_qp =
       h264_screen && healthy_queues ? 34.0f / 51 : kMaxNormalizedQpForUpgrade;
+  bool recover_cadence = false;
   // Learn the cost of this stream's motion once per admission window.
   // Hold it through a resize trial so its IDR cannot invalidate the trial.
   if (screen_content && resolution_adapter_ && admission_window_updated &&
@@ -2010,6 +2011,24 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     context->observed_motion_cost = resolution_adapter_->UpdateMotionCost(
         encoder_width, encoder_height, delta_bits, context->observed_motion_cost,
         healthy_queues && context->normalized_qp_ewma <= admission_qp);
+    if (resolution_adapter_->IsHighDetailBalancedHevc() &&
+        media_config_.max_frame_rate >= VideoAdaptationPolicy::CadenceRecovery::kTargetFps) {
+      const bool sustained = context->cadence_recovery.Observe(
+          admission_fps, context->quality_frame_rate_limit,
+          context->normalized_qp_ewma, context->measured_encoded_frame_rate,
+          context->static_content_candidate ? 0 : delta_bits,
+          context->video_rate_control.target_bitrate_bps());
+      if (sustained && healthy_queues && paced_sender_ &&
+          !context->awaiting_budget_keyframe &&
+          VideoAdaptationPolicy::IsBandwidthStartupGraceElapsed(
+              now_ms, context->source_resolution_initialized_ms) &&
+          now_ms - context->last_resolution_change_ms >=
+              VideoAdaptationPolicy::kBandwidthResolutionCooldownMs) {
+        const auto queue = paced_sender_->GetVideoBacklog();
+        recover_cadence = !queue.keyframe_ssrc &&
+            std::max(queue.remaining, queue.oldest) <= TimeDelta::Millis(20);
+      }
+    }
   }
 
   // The resize IDR briefly raises QP. At or below balanced cadence let
@@ -2300,7 +2319,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   }
 
   // A low source cadence alone cannot be corrected by reducing pixels.
-  if (!startup_critical_encode_backlog && !sustained_encode_backlog) {
+  if (!recover_cadence && !startup_critical_encode_backlog && !sustained_encode_backlog) {
     if (!resources_ready || !context->target_width || !context->target_height ||
         !context->mapped_target_width || !context->mapped_target_height ||
         (!keyframe_recovery && now_ms < context->next_resolution_upgrade_probe_ms) ||
@@ -2537,7 +2556,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   }
 
   int downgrade_steps = 1;
-  if (!context->encoded_frame_rate_ready) {
+  if (recover_cadence) {
+    downgrade_steps = 1;
+  } else if (!context->encoded_frame_rate_ready) {
     downgrade_steps = startup_critical_encode_backlog ? 3 : 1;
   } else if (context->measured_encoded_frame_rate < 10 ||
              sustained_critical_encode_backlog) {
@@ -2566,12 +2587,26 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     return;
   }
 
+  if (recover_cadence) {
+    // Exchanging one spatial rung (~77% of the pixels) for 15 -> 20 fps
+    // keeps the pixel rate nearly constant. Let normal QP control back off
+    // again if the new size still proves too expensive.
+    const int bps = context->video_rate_control.target_bitrate_bps();
+    constexpr int kTargetFps = VideoAdaptationPolicy::CadenceRecovery::kTargetFps;
+    if (resolution_adapter_->FrameRateForBudget(bps, nw, nh, 0) < kTargetFps) return;
+    context->cadence_recovery.attempted = true;
+    context->quality_frame_rate_limit = kTargetFps;
+    context->next_resolution_upgrade_probe_ms = std::max(
+        context->next_resolution_upgrade_probe_ms,
+        now_ms + VideoAdaptationPolicy::kBandwidthResolutionCooldownMs);
+  }
+
   LOG_INFO(
       "Adaptive resolution downgrade: channel={} policy=balanced delay_avg_ms={} "
       "delay_p95_ms={} budget_ms={} encoded_fps={} capture_fps={} "
       "pacer_reject_percent={} encode_queue_drop_percent={} "
       "low_encoded={} low_capture={} high_pacer_reject={} "
-      "high_encode_queue_drop={} qp={} steps={} {}x{} -> {}x{}",
+      "high_encode_queue_drop={} qp={} steps={} {}x{} -> {}x{} cadence_recovery={}",
       channel_name, context->average_encode_queue_delay_ms,
       context->p95_encode_queue_delay_ms, frame_budget_ms,
       context->measured_encoded_frame_rate,
@@ -2581,7 +2616,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       sustained_low_encoded_frame_rate, sustained_low_capture_frame_rate,
       sustained_high_pacer_rejection,
       sustained_high_encode_queue_drop,
-      context->last_encoder_quality_stats.qp, downgrade_steps, bw, bh, nw, nh);
+      context->last_encoder_quality_stats.qp, downgrade_steps, bw, bh, nw, nh,
+      recover_cadence);
   context->target_width = nw;
   context->target_height = nh;
   context->last_resolution_change_ms = now_ms;
@@ -3986,6 +4022,7 @@ int IceTransportController::UpdateVideoSettings(
       auto& context = prepared.context;
       context->admission_frame_rate.reset();
       context->quality_frame_rate_limit = 0;
+      context->cadence_recovery = {};
       context->observed_motion_cost = 0;
       // Frames already admitted remain valid on the same encoder. Preserve
       // its reference pictures, bitrate budget and pending recovery requests.
