@@ -71,7 +71,12 @@ public:
 
     bool Observe(int fps, int quality_limit, float qp, int encoded_fps,
                  double delta_bits, int media_bps) {
-      if (fps >= kBalancedFrameRate && qp >= 0 && qp <= 0.60f) attempted = false;
+      // A pause can lift the admission cap to 60 while only a caret is
+      // changing. Re-arm only after real motion sustains balanced cadence,
+      // or every new scroll trades away another rung of text resolution.
+      if (fps >= kBalancedFrameRate && encoded_fps * 5 >= kBalancedFrameRate * 4 &&
+          delta_bits > 0 && qp >= 0 && qp <= 0.60f)
+        attempted = false;
       const bool pressured = !attempted && fps == kBalancedMinimumFrameRate &&
           quality_limit == fps && qp > 0.68f && encoded_fps * 5 >= fps * 4 &&
           media_bps > 0 && delta_bits * fps >= media_bps * 0.6;
