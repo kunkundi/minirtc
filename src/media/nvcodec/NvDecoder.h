@@ -382,6 +382,7 @@ class NvDecoder {
    * sequence params.
    */
   int ReconfigureDecoder(CUVIDEOFORMAT *pVideoFormat);
+  void ResetOutputFrames();
 
  private:
   CUcontext m_cuContext = NULL;
