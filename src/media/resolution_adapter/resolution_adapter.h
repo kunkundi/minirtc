@@ -12,8 +12,11 @@
 
 #include "minirtc_types.h"
 #include "raw_frame.h"
+#include "video_adaptation_policy.h"
 
 namespace minirtc {
+
+enum class VideoCodecType : uint8_t;
 
 class ResolutionAdapter {
  public:
@@ -23,7 +26,11 @@ class ResolutionAdapter {
                     MiniRtcVideoDegradationPreference video_degradation_preference =
                         MiniRtcVideoDegradationPreferenceMaintainResolution,
                     bool hevc = false);
+  ResolutionAdapter(MiniRtcVideoQuality quality, int fps, MiniRtcVideoContentType content,
+                    MiniRtcVideoDegradationPreference preference, VideoCodecType codec);
   ~ResolutionAdapter();
+
+  VideoAdaptationPolicy::DesktopProfile Profile() const;
 
  public:
   int GetResolution(int target_bitrate, int current_width, int current_height,
@@ -75,7 +82,7 @@ class ResolutionAdapter {
   double ScreenMotionScale(int fps) const;
   std::vector<uint8_t> tmp_buffer_;
   std::vector<uint8_t> scale_scratch_buffer_;
-  const bool hevc_;
+  const VideoCodecType codec_;
   MiniRtcVideoQuality video_quality_;
   int video_frame_rate_;
   MiniRtcVideoContentType video_content_type_;

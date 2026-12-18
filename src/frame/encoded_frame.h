@@ -30,7 +30,9 @@ struct EncoderQualityStats {
   int max_qp = 0;
   bool is_average_qp = false;
 
-  bool HasQp() const { return qp >= 0 && max_qp > min_qp; }
+  bool HasQp() const {
+    return qp >= 0 && qp >= min_qp && qp <= max_qp && max_qp > min_qp;
+  }
 
   float NormalizedQp() const {
     if (!HasQp()) {

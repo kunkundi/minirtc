@@ -172,6 +172,15 @@ public:
     bool encoder_limited = false;
   };
 
+  // QP thresholds use the codec's reported range, independent of any
+  // tighter per-session encoder limits. Motion is priced at 30 fps.
+  struct DesktopProfile {
+    float upgrade_qp;
+    float rollback_qp;
+    float resize_qp;
+    double motion_fraction;
+  };
+
   // A busy high-detail screen can exhaust the entire cadence ladder while
   // its pixel budget still assumes cheap motion. Permit one spatial step
   // per episode, only after two complete windows of expensive motion.
@@ -181,15 +190,16 @@ public:
     bool attempted = false;
 
     bool Observe(int fps, int quality_limit, float qp, int encoded_fps,
-                 double delta_bits, int media_bps) {
+                 double delta_bits, int media_bps, const DesktopProfile& profile) {
       // A pause can lift the admission cap to 60 while only a caret is
       // changing. Re-arm only after real motion sustains balanced cadence,
       // or every new scroll trades away another rung of text resolution.
       if (fps >= kBalancedFrameRate && encoded_fps * 5 >= kBalancedFrameRate * 4 &&
-          delta_bits > 0 && qp >= 0 && qp <= 0.60f)
+          delta_bits > 0 && qp >= 0 && qp <= profile.upgrade_qp)
         attempted = false;
       const bool pressured = !attempted && fps == kBalancedMinimumFrameRate &&
-          quality_limit == fps && qp > 0.68f && encoded_fps * 5 >= fps * 4 &&
+          quality_limit == fps && qp > profile.rollback_qp &&
+          encoded_fps * 5 >= fps * 4 &&
           media_bps > 0 && delta_bits * fps >= media_bps * 0.6;
       pressure_windows = pressured ? std::min(2, pressure_windows + 1) : 0;
       return pressure_windows >= 2;
@@ -199,17 +209,15 @@ public:
   // Step once per completed observation window. Zero means the ordinary
   // bandwidth limit applies. Hold between the low and high QP thresholds.
   static int QualityFrameRateLimit(int current_fps, int limit, float qp,
-                                   bool h264, bool healthy_queues) {
+                                   const DesktopProfile& profile, bool healthy_queues) {
     if (qp < 0) return 0;
-    const float high = h264 ? 37.0f / 51 : 0.68f;
-    const float low = h264 ? 34.0f / 51 : 0.60f;
-    if (qp > high) {
+    if (qp > profile.rollback_qp) {
       if (current_fps > kBalancedFrameRate) return kBalancedFrameRate;
       if (current_fps > 24) return 24;
       if (current_fps > 20) return 20;
       return kBalancedMinimumFrameRate;
     }
-    if (limit && healthy_queues && current_fps >= limit && qp <= low) {
+    if (limit && healthy_queues && current_fps >= limit && qp <= profile.upgrade_qp) {
       if (limit < 20) return 20;
       if (limit < 24) return 24;
       if (limit < kBalancedFrameRate) return kBalancedFrameRate;

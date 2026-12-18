@@ -10,6 +10,7 @@
 
 #include "libyuv.h"
 #include "log.h"
+#include "media_codec.h"
 #include "nv12_scaler.h"
 #include "video_resolution_limit.h"
 #include "video_adaptation_policy.h"
@@ -144,7 +145,15 @@ ResolutionAdapter::ResolutionAdapter(MiniRtcVideoQuality video_quality,
                                      MiniRtcVideoContentType video_content_type,
                                      MiniRtcVideoDegradationPreference
                                          video_degradation_preference, bool hevc)
-    : hevc_(hevc), video_quality_(video_quality),
+    : ResolutionAdapter(video_quality, video_frame_rate, video_content_type,
+                        video_degradation_preference,
+                        hevc ? VideoCodecType::H265 : VideoCodecType::H264) {}
+
+ResolutionAdapter::ResolutionAdapter(MiniRtcVideoQuality video_quality, int video_frame_rate,
+                                     MiniRtcVideoContentType video_content_type,
+                                     MiniRtcVideoDegradationPreference video_degradation_preference,
+                                     VideoCodecType codec)
+    : codec_(codec), video_quality_(video_quality),
       video_frame_rate_(std::clamp(video_frame_rate, 15, kMaxVideoFrameRate)),
       video_content_type_(video_content_type),
       video_degradation_preference_(video_degradation_preference) {}
@@ -165,7 +174,22 @@ bool ResolutionAdapter::IsHighDetailBalancedDesktop() const {
 }
 
 bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
-  return hevc_ && IsHighDetailBalancedDesktop();
+  return codec_ == VideoCodecType::H265 && IsHighDetailBalancedDesktop();
+}
+
+VideoAdaptationPolicy::DesktopProfile ResolutionAdapter::Profile() const {
+  // Initial estimates only. Measured deltas supersede them during motion.
+  // Keep the established AVC and HEVC thresholds. AOM and SVT report
+  // quantizers on a 0..63 scale, not AV1 bitstream qindex values.
+  switch (codec_) {
+    case VideoCodecType::AV1:
+      return {36.f / 63, 42.f / 63, 46.f / 63, 0.15};
+    case VideoCodecType::H264:
+      return {34.f / 51, 37.f / 51, 40.f / 51, 0.20};
+    case VideoCodecType::H265:
+      return {0.60f, 0.68f, 38.f / 51, 0.10};
+  }
+  return {0.60f, 0.68f, 38.f / 51, 0.20};
 }
 
 int ResolutionAdapter::MaxUpgradePixels(int confirmed_bps, double motion_cost,
@@ -212,7 +236,7 @@ double ResolutionAdapter::ScreenMotionScale(int fps) const {
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced;
   // Fractions of the 60 fps reference rate needed for 30 fps motion.
   const double fraction =
-      IsHighDetailBalancedHevc() ? 0.10 : (balanced ? 0.20 : 0.30);
+      IsHighDetailBalancedDesktop() ? Profile().motion_fraction : (balanced ? 0.20 : 0.30);
   const double cadence = double(std::clamp(fps, 1, kMaxVideoFrameRate)) /
                          VideoAdaptationPolicy::kBalancedFrameRate;
   return fraction * (cadence <= 1 ? cadence : std::sqrt(cadence));

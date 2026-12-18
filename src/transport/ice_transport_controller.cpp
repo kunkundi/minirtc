@@ -458,7 +458,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   resolution_adapter_ = std::make_unique<ResolutionAdapter>(
       video_quality_, media_config_.max_frame_rate,
       media_config_.video_content_type,
-      media_config_.video_degradation_preference, video_codec_type_ == VideoCodecType::H265);
+      media_config_.video_degradation_preference, video_codec_type_);
 
   {
     std::shared_lock lock(stream_senders_mutex_);
@@ -1832,7 +1832,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
             ? normalized_qp
             : context->normalized_qp_ewma * (1.0f - kQpEwmaAlpha) +
                   normalized_qp * kQpEwmaAlpha;
-  } else if (hevc) {
+  } else {
     // A capture-adapter switch can replace an encoder between two frames.
     context->normalized_qp_ewma = -1.0f;
   }
@@ -2187,8 +2187,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       context->frame_admission_metrics_ready &&
       context->encode_queue_delay_window_ready && !send_pressure && !encode_pressure;
   const bool h264_screen = screen_content && video_codec_type_ == VideoCodecType::H264;
-  const float admission_qp =
-      h264_screen && healthy_queues ? 34.0f / 51 : kMaxNormalizedQpForUpgrade;
+  const auto profile = resolution_adapter_->Profile();
+  const float admission_qp = screen_content && healthy_queues
+                                 ? profile.upgrade_qp : kMaxNormalizedQpForUpgrade;
   bool recover_cadence = false;
   // Learn the cost of this stream's motion once per admission window.
   // Hold it through a resize trial so its IDR cannot invalidate the trial.
@@ -2200,13 +2201,13 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     context->observed_motion_cost = resolution_adapter_->UpdateMotionCost(
         encoder_width, encoder_height, delta_bits, context->observed_motion_cost,
         healthy_queues && context->normalized_qp_ewma <= admission_qp);
-    if (resolution_adapter_->IsHighDetailBalancedHevc() &&
+    if (resolution_adapter_->IsHighDetailBalancedDesktop() &&
         media_config_.max_frame_rate >= VideoAdaptationPolicy::CadenceRecovery::kTargetFps) {
       const bool sustained = context->cadence_recovery.Observe(
           admission_fps, context->quality_frame_rate_limit,
           context->normalized_qp_ewma, context->measured_encoded_frame_rate,
           context->static_content_candidate ? 0 : delta_bits,
-          context->video_rate_control.target_bitrate_bps());
+          context->video_rate_control.target_bitrate_bps(), profile);
       if (sustained && healthy_queues && paced_sender_ &&
           !context->awaiting_budget_keyframe &&
           VideoAdaptationPolicy::IsBandwidthStartupGraceElapsed(
@@ -2230,7 +2231,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     // estimator would raise both pixel count and cadence on the same IDR.
     context->quality_frame_rate_limit = VideoAdaptationPolicy::QualityFrameRateLimit(
         admission_fps, context->quality_frame_rate_limit,
-        context->normalized_qp_ewma, h264_screen, healthy_queues);
+        context->normalized_qp_ewma, profile, healthy_queues);
     // A small startup picture at 60 fps can sit between the upgrade and
     // downgrade QP thresholds indefinitely. Spend a window on detail first.
     if (initial_fast_recovery && healthy_queues &&
@@ -2331,7 +2332,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       context->encoding_speed_priority_enabled &&
       context->average_encode_queue_delay_ms < delay_threshold_ms &&
       (context->normalized_qp_ewma < 0.0f ||
-       context->normalized_qp_ewma <= kMaxNormalizedQpForUpgrade);
+       context->normalized_qp_ewma <= admission_qp);
   if (balanced_pipeline_healthy) {
     if (set_encoding_speed_priority(false)) {
       return;
@@ -2389,12 +2390,11 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     // Keep separate admission and rollback thresholds to avoid flipping
     // between two sizes at full frame rate with an empty send queue.
     float rollback_qp = kMaxNormalizedQpForUpgrade;
-    if (h264_screen) {
-      rollback_qp = 37.0f / 51;
-    } else if (screen_content && !sustained_high_pacer_rejection &&
-               (context->keyframe_limited_upgrade ||
-                (resolution_adapter_ && resolution_adapter_->IsHighDetailBalancedHevc()))) {
-      rollback_qp = 0.68f;
+    if (h264_screen ||
+        (screen_content && !sustained_high_pacer_rejection &&
+         (context->keyframe_limited_upgrade ||
+          resolution_adapter_->IsHighDetailBalancedDesktop()))) {
+      rollback_qp = profile.rollback_qp;
     }
     const bool probe_qp_too_high =
         probe_window_ready && !insufficient_samples &&
@@ -2407,7 +2407,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         probe_qp_too_high && !probe_send_pressure && !insufficient_bitrate &&
         !probe_backlogged) {
       const bool qp_recovering =
-          resolution_adapter_->IsHighDetailBalancedHevc() && usable_qp &&
+          resolution_adapter_->IsHighDetailBalancedDesktop() && usable_qp &&
           context->last_encoder_quality_stats.NormalizedQp() <= rollback_qp &&
           context->resolution_upgrade_probe_sample_count <
               VideoAdaptationPolicy::kBalancedFrameRate &&
@@ -2756,8 +2756,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     const bool capped_picture =
         context->freeze_resolution &&
         context->video_rate_control.target_bitrate_bps() >= ceiling &&
-        (h264_screen || resolution_adapter_->IsHighDetailBalancedHevc()) &&
-        context->normalized_qp_ewma <= (h264_screen ? 37.0f / 51 : 0.68f);
+        (h264_screen || resolution_adapter_->IsHighDetailBalancedDesktop()) &&
+        context->normalized_qp_ewma >= 0 &&
+        context->normalized_qp_ewma <= profile.rollback_qp;
     const bool can_upgrade_after_startup =
         initial_fast_recovery && (startup_picture || capped_picture) &&
         context->resolution_upgrade_probe_failure_count == 0 && healthy_queues &&
@@ -3109,7 +3110,7 @@ int IceTransportController::OnVideoEncoded(
           context->encode_queue_delay_window_ready &&
           context->p95_encode_queue_delay_ms <= 33 &&
           context->normalized_qp_ewma >= 0 &&
-          context->normalized_qp_ewma <= kMaxNormalizedQpForUpgrade &&
+          context->normalized_qp_ewma <= resolution_adapter_->Profile().upgrade_qp &&
           static_cast<double>(encoded_frame.Size()) <= budget * 1.25;
       const bool retry_same_resolution =
           media_config_.video_degradation_preference ==
@@ -4226,7 +4227,7 @@ int IceTransportController::UpdateVideoSettings(
     const bool frame_rate_only = self->video_quality_ == quality &&
         current_config.video_degradation_preference == preference;
     ResolutionAdapter adapter(quality, frame_rate, current_config.video_content_type,
-                              preference, self->video_codec_type_ == VideoCodecType::H265);
+                              preference, self->video_codec_type_);
     for (auto& [name, context] : self->stream_senders_) {
       if (!context || context->type != StreamType::kVideo) continue;
       auto config = current_config;
@@ -5733,7 +5734,7 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
           video_network_estimate_ && !context->resolution_upgrade_probe_active &&
           !context->resolution_upgrade_network_blocked &&
           context->normalized_qp_ewma >= 0 &&
-          context->normalized_qp_ewma <= kMaxNormalizedQpForUpgrade &&
+          context->normalized_qp_ewma <= resolution_adapter_->Profile().upgrade_qp &&
           video_network_estimate_->round_trip_time <=
               TimeDelta::Millis(VideoAdaptationPolicy::kStaticContentMaxRttMs) &&
           !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 && paced_sender_ &&
