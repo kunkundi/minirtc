@@ -661,6 +661,13 @@ int PeerConnection::UpdateVideoBitrateLimit(const std::string& remote_id,
   return it->second->UpdateVideoBitrateLimit(max_bitrate_bps);
 }
 
+int PeerConnection::VideoSourceFrameRateLimit(const std::string& remote_id) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  auto it = peer_connection_map_.find(remote_id);
+  if (it == peer_connection_map_.end() || !it->second) return 0;
+  return it->second->VideoSourceFrameRateLimit();
+}
+
 int PeerConnection::SetVideoLayerLimit(const std::string& remote_id,
                                        const char* stream_id, int max_spatial_id,
                                        int max_temporal_id) {

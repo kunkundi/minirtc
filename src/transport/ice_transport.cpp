@@ -1992,6 +1992,11 @@ int IceTransport::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return ice_transport_controller_ ? ice_transport_controller_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
 }
 
+int IceTransport::VideoSourceFrameRateLimit() {
+  return ice_transport_controller_
+             ? ice_transport_controller_->VideoSourceFrameRateLimit() : 0;
+}
+
 int IceTransport::SetVideoLayerLimit(const char* stream_id, int max_spatial_id,
                                      int max_temporal_id) {
   return ice_transport_controller_ ? ice_transport_controller_->SetVideoLayerLimit(

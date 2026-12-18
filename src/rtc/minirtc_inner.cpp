@@ -417,6 +417,14 @@ int MiniRtcUpdateVideoBitrateLimit(MiniRtcPeerPtr* peer_ptr,
       std::string(remote_id, remote_id_size), max_bitrate_bps);
 }
 
+int MiniRtcGetVideoSourceFrameRateLimit(MiniRtcPeerPtr* peer_ptr,
+                                       const char* remote_id, size_t remote_id_size) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !remote_id || !remote_id_size)
+    return 0;
+  return peer_ptr->peer_connection->VideoSourceFrameRateLimit(
+      std::string(remote_id, remote_id_size));
+}
+
 int MiniRtcSetExperimentalSvc(MiniRtcPeerPtr* peer, bool enabled) {
   if (!peer || !peer->peer_connection) return -1;
   peer->peer_connection->SetExperimentalSvc(enabled);

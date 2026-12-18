@@ -126,6 +126,7 @@ class PeerConnection {
     std::lock_guard lock(connection_info_mutex_);
     connection_info_.experimental_svc = enabled;
   }
+  int VideoSourceFrameRateLimit(const std::string& remote_id);
   int SetVideoLayerLimit(const std::string& remote_id, const char* stream_id,
                          int max_spatial_id, int max_temporal_id);
   int SetVideoSendPaused(const std::string& remote_id, bool paused);

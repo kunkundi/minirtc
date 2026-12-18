@@ -308,6 +308,13 @@ MINIRTC_API int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char*
 MINIRTC_API int MiniRtcUpdateVideoBitrateLimit(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, int max_bitrate_bps);
 
+/** Advisory capture limit in FPS for this peer's active desktop streams.
+ * Zero means keep the requested rate (including unknown peers and WebRTC).
+ * For a shared source, take the highest effective request across all viewers.
+ */
+MINIRTC_API int MiniRtcGetVideoSourceFrameRateLimit(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size);
+
 /** Opt in to experimental scalable video coding for future native connections.
  * Off by default. Call before initialization or between negotiations. Temporal
  * layering is local to the sender. AV1 spatial layering requires both peers.

@@ -37,6 +37,7 @@ class MiniRtcConnection : public ConnectionInterface {
   int RequestVideoKeyFrame(const char* stream_id) override;
   int RequestAllVideoKeyFrames() override;
   int UpdateVideoBitrateLimit(int max_bitrate_bps) override;
+  int VideoSourceFrameRateLimit() override;
   int SetVideoLayerLimit(const char* stream_id, int max_spatial_id,
                          int max_temporal_id) override;
   int SetVideoSendPaused(bool paused) override;

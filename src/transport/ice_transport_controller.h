@@ -140,6 +140,7 @@ class IceTransportController
                        const std::string& channel_name);
 
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
+  int VideoSourceFrameRateLimit();
   int SetVideoLayerLimit(const std::string& channel_name, int max_spatial_id,
                          int max_temporal_id);
   int SetVideoSendPaused(bool paused);
@@ -403,6 +404,43 @@ class IceTransportController
     int upgrade_observed_frames = 0;
     std::array<int, 3> encoded_frame_rate_windows{};
     size_t encoded_frame_rate_valid_window_count = 0;
+    // Count source offers before cadence filtering, independently from
+    // admitted frames and synthetic detail repeats.
+    uint64_t source_frame_total = 0;
+    uint64_t window_source_start = 0;
+    int measured_source_frame_rate = 0;
+    int source_limit_fps = 0;
+    int64_t source_pressure_ms = 0;
+
+    void UpdateSourcePressure(int max_fps, int64_t window_ms) {
+      const int admitted = admission_frame_rate.value_or(max_fps);
+      // Keep at least 25% headroom for recovery. Only reduce a busy source
+      // after cadence filtering has discarded at least a third of its input.
+      const int limit = admitted <= 24 ? 30 : admitted <= 48 ? 60 : 0;
+      const bool busy = measured_source_frame_rate * 4 >= limit * 3;
+      const bool filtering = measured_source_frame_rate >= limit * 5 / 4 &&
+          measured_capture_input_frame_rate * 3 <= measured_source_frame_rate * 2;
+      const bool holding = source_limit_fps == limit && source_pressure_ms >= 2000;
+      if (!limit || limit >= max_fps || !busy || (!holding && !filtering) ||
+          window_ms > 1500 || startup.pending || resolution_upgrade_probe_active) {
+        source_limit_fps = 0;
+        source_pressure_ms = 0;
+        return;
+      }
+      if (source_limit_fps != limit) source_pressure_ms = 0;
+      source_limit_fps = limit;
+      source_pressure_ms = std::min<int64_t>(2000, source_pressure_ms + window_ms);
+    }
+
+    int SourceFrameRateLimit(int64_t now_ms) const {
+      if (source_pressure_ms < 2000 || !admission_frame_rate ||
+          *admission_frame_rate * 5 > source_limit_fps * 4 ||
+          now_ms - encoded_frame_rate_window_started_ms > 1500 ||
+          startup.pending || resolution_upgrade_probe_active ||
+          awaiting_budget_keyframe) return 0;
+      return source_limit_fps;
+    }
+
     std::atomic<uint64_t> capture_input_frame_total{0};
     std::atomic<uint64_t> pacer_rejected_frame_total{0};
     // Mutually exclusive causes, with the same stream lifetime as the total.
@@ -632,6 +670,9 @@ class IceTransportController
     }
 
     void ResetEncodedFrameRateTracking() {
+      source_limit_fps = 0;
+      source_pressure_ms = 0;
+      measured_source_frame_rate = 0;
       encoder_input_cadence.Reset();
       applied_input_frame_rate = 0;
       encoded_frame_rate_window_started_ms = 0;

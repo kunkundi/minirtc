@@ -934,6 +934,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   // Even a capture rejected by admission supersedes the previous image.
   context->detail_refresh.reset();
   if (video_send_paused_) return 0;
+  ++context->source_frame_total;
   const auto now_ms = clock_->CurrentTimeMs();
   const auto gap_ms = now_ms - context->last_capture_time.value_or(now_ms);
   context->last_capture_time = now_ms;
@@ -1886,6 +1887,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   bool encoded_frame_rate_window_updated = false;
   if (context->encoded_frame_rate_window_started_ms == 0) {
     context->encoded_frame_rate_window_started_ms = now_ms;
+    context->window_source_start = context->source_frame_total;
     context->encoded_frame_rate_window_capture_start = capture_input_total;
     // This frame is the interval boundary; count subsequent arrivals only.
     context->encoded_frame_rate_window_frame_count = 0;
@@ -1898,6 +1900,13 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           VideoAdaptationPolicy::FrameRateForWindow(
               capture_input_total - context->encoded_frame_rate_window_capture_start,
               frame_rate_window_ms);
+      context->measured_source_frame_rate =
+          VideoAdaptationPolicy::FrameRateForWindow(
+              context->source_frame_total - context->window_source_start,
+              frame_rate_window_ms);
+      context->window_source_start = context->source_frame_total;
+      if (screen_content)
+        context->UpdateSourcePressure(media_config_.max_frame_rate, frame_rate_window_ms);
       context->encoded_frame_rate_window_capture_start = capture_input_total;
       context->measured_encoded_frame_rate =
           VideoAdaptationPolicy::FrameRateForWindow(
@@ -2060,6 +2069,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     const auto [submit_avg, submit_p95] = context->encoder_submit_timing.Summary(since_ms);
     LOG_DEBUG(
         "Video frame health: channel={} encoded_fps={} low_windows={}/{} "
+        "source_fps={} source_limit_fps={} "
         "capture_fps={} admission_fps={} pacer_reject_percent={} "
         "encode_queue_drop_percent={} delay_avg_ms={} delay_p95_ms={} "
         "resolution={}x{} rate_dropped_total={} cwnd_dropped_total={} "
@@ -2078,6 +2088,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         channel_name, context->measured_encoded_frame_rate,
         low_frame_rate_window_count,
         context->encoded_frame_rate_valid_window_count,
+        context->measured_source_frame_rate, context->SourceFrameRateLimit(now_ms),
         context->measured_capture_input_frame_rate,
         context->admission_frame_rate.value_or(media_config_.max_frame_rate),
         context->measured_pacer_rejection_percent,
@@ -3987,6 +3998,26 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   }) ? 0 : -1;
 }
 
+int IceTransportController::VideoSourceFrameRateLimit() {
+  std::shared_lock lock(stream_senders_mutex_);
+  if (video_send_paused_ || !media_transport_ready_ ||
+      media_config_.video_content_type != MiniRtcVideoContentTypeScreenContent)
+    return 0;
+
+  // The same source clock may drive several displays. Any active display
+  // that still needs full cadence vetoes a reduction.
+  const auto now = clock_->CurrentTimeMs();
+  int limit = 0;
+  for (const auto& [_, stream] : stream_senders_) {
+    if (!stream || stream->type != StreamType::kVideo ||
+        !IsStreamActive(*stream, now)) continue;
+    const int fps = stream->SourceFrameRateLimit(now);
+    if (!fps) return 0;
+    limit = std::max(limit, fps);
+  }
+  return limit;
+}
+
 int IceTransportController::SetVideoLayerLimit(const std::string& channel_name,
                                                int max_spatial_id,
                                                int max_temporal_id) {
@@ -4211,6 +4242,8 @@ int IceTransportController::UpdateVideoSettings(
     for (auto& prepared : encoders) {
       const auto& name = prepared.name;
       auto& context = prepared.context;
+      context->source_pressure_ms = 0;
+      context->detail_refresh.reset();
       context->admission_frame_rate.reset();
       context->quality_frame_rate_limit = 0;
       context->cadence_recovery = {};
@@ -5497,7 +5530,7 @@ void IceTransportController::UpdateFecProtection() {
                    snapshot.expected_queue_max_ms, snapshot.oldest_wait_max_ms);
         }
         if (snapshot.HasActivity()) {
-          LOG_DEBUG("Video admission pressure: stream={} interval_ms={} "
+          LOG_DEBUG("Video admission pressure: stream={} interval_ms={} sent_fps={} "
                     "rejected={} reject_observed_span_max_ms={} "
                     "open_reject_observed_span_ms={} "
                     "queue_buckets_ms=lt80/80_149/150_299/ge300 "
@@ -5506,8 +5539,12 @@ void IceTransportController::UpdateFecProtection() {
                     "expected_queue_max_ms={} oldest_wait_max_ms={} "
                     "pending_frames={} discarded_frames={} expired_frames={} "
                     "untracked_frames={}",
-                    item.first, snapshot.interval_ms, snapshot.rejected,
-                    snapshot.reject_run_max_ms, snapshot.reject_ongoing_ms,
+                    item.first, snapshot.interval_ms,
+                    VideoAdaptationPolicy::FrameRateForWindow(
+                        snapshot.frames[0].last_packet.count +
+                            snapshot.frames[1].last_packet.count,
+                        snapshot.interval_ms),
+                    snapshot.rejected, snapshot.reject_run_max_ms, snapshot.reject_ongoing_ms,
                     snapshot.expected_queue[0], snapshot.expected_queue[1],
                     snapshot.expected_queue[2], snapshot.expected_queue[3],
                     snapshot.oldest_wait[0], snapshot.oldest_wait[1],
@@ -5663,6 +5700,8 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
         admission_fps = std::min(admission_fps, VideoAdaptationPolicy::kBalancedFrameRate);
       if (context->quality_frame_rate_limit > 0)
         admission_fps = std::min(admission_fps, context->quality_frame_rate_limit);
+      if (admission_fps * 5 > context->source_limit_fps * 4)
+        context->source_pressure_ms = 0;
       context->admission_frame_rate = admission_fps;
       // Prepare a smaller first refresh while the encoder is idle.
       // A capture can otherwise queue its IDR before a new allocation

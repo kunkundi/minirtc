@@ -110,6 +110,7 @@ class IceTransport {
 
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
+  int VideoSourceFrameRateLimit();
   int SetVideoLayerLimit(const char* stream_id, int max_spatial_id,
                          int max_temporal_id);
   int SetVideoSendPaused(bool paused);
