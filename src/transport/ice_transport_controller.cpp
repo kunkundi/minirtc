@@ -1267,13 +1267,14 @@ int IceTransportController::QueueVideoLocked(
         }
       }
 
-      // For high-detail HEVC, try the working size. The encoded IDR's actual
-      // bytes decide its retry size below; a transient estimate alone should
-      // not downscale all subsequent desktop frames.
+      // AV1 rate updates can require a synchronization frame even when
+      // motion is cheap. Price its actual size before sacrificing pixels.
       if (!startup_keyframe && UsesKeyframeSizeBudget(media_config_) &&
           !context->keyframe_same_resolution_retry &&
           force_i_frame && resolution_adapter_ &&
-          !resolution_adapter_->IsHighDetailBalancedHevc()) {
+          !resolution_adapter_->IsHighDetailBalancedHevc() &&
+          !(video_codec_type_ == VideoCodecType::AV1 &&
+            resolution_adapter_->IsBalancedDesktop())) {
         int width = 0;
         int height = 0;
         const bool mapped = resolution_adapter_->GetResolution(
@@ -1611,9 +1612,12 @@ bool IceTransportController::PrepareStartupKeyframe(
   context->keyframe_size_budget_bytes =
       context->regular_keyframe_size_budget_bytes;
   const bool high_detail = resolution_adapter_->IsHighDetailBalancedHevc();
+  const bool large_refresh = high_detail ||
+      (video_codec_type_ == VideoCodecType::AV1 &&
+       resolution_adapter_->IsHighDetailBalancedDesktop());
   const int64_t recovery_ms = high_detail ? 800 : kStartupKeyFrameBudgetMs;
   context->recovery_keyframe_budget_bytes = adaptive ? std::min<int64_t>(
-      high_detail ? kHighDetailKeyFrameMaxBytes : kStartupKeyFrameMaxBytes,
+      large_refresh ? kHighDetailKeyFrameMaxBytes : kStartupKeyFrameMaxBytes,
       frame_bitrate * recovery_ms / 8000) : 0;
 
   if ((first || retry) && startup.limit.pixels) {
@@ -3059,6 +3063,8 @@ int IceTransportController::OnVideoEncoded(
     bool at_floor = false;
     bool retry_delivered_size = false;
     const bool enforce_budget = budget > 0 && keyframe;
+    const bool balanced_av1 = video_codec_type_ == VideoCodecType::AV1 &&
+                              resolution_adapter_->IsBalancedDesktop();
     if (enforce_budget && encoded_frame.Size() > budget) {
       std::tie(floor_width, floor_height) = ResolutionAdapter::MinimumResolution(
           context->source_width, context->source_height);
@@ -3084,18 +3090,26 @@ int IceTransportController::OnVideoEncoded(
             DesktopStartup::kRelay.bytes);
         budget = std::max<size_t>(budget, floor_budget);
       }
-      if (!limited &&
-          (at_floor || balanced_refresh || resolution_adapter_->IsHighDetailBalancedHevc()) &&
-          paced_sender_ &&
-          paced_sender_->ExpectedQueueTime() < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
-          paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs)) {
-        // Charge a bounded recovery frame to the frame dropper and let
-        // normal queue admission pause captures while the pacer drains.
-        budget = std::max(budget, context->recovery_keyframe_budget_bytes);
-        retry_delivered_size = resolution_adapter_->IsHighDetailBalancedHevc() &&
-            last && last->expires_ms > now_ms && last->projected_bytes <= budget &&
-            last->width == static_cast<int>(encoded_frame.EncodedWidth()) &&
-            last->height == static_cast<int>(encoded_frame.EncodedHeight());
+      // A loss-triggered refresh is most needed when upgrades are blocked.
+      // Allow one bounded AV1 recovery frame on a drained pacer. Never
+      // borrow for an optional resize or stack it behind another keyframe.
+      const bool av1_recovery = balanced_av1 && !context->resolution_upgrade_probe_active;
+      if (!limited && paced_sender_ &&
+          (at_floor || balanced_refresh || av1_recovery ||
+           resolution_adapter_->IsHighDetailBalancedHevc())) {
+        const auto backlog = paced_sender_->GetVideoBacklog();
+        if (backlog.remaining < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
+            backlog.oldest < TimeDelta::Millis(kDesktopPacerQueueLimitMs) &&
+            (!balanced_av1 || !backlog.keyframe_ssrc)) {
+          // Charge a bounded recovery frame to the frame dropper and let
+          // normal queue admission pause captures while the pacer drains.
+          budget = std::max(budget, context->recovery_keyframe_budget_bytes);
+          retry_delivered_size = (resolution_adapter_->IsHighDetailBalancedHevc() ||
+                                  av1_recovery) &&
+              last && last->expires_ms > now_ms && last->projected_bytes <= budget &&
+              last->width == static_cast<int>(encoded_frame.EncodedWidth()) &&
+              last->height == static_cast<int>(encoded_frame.EncodedHeight());
+        }
       }
     }
     // The actual IDR size and the pacing rate can both change after the
@@ -3178,11 +3192,15 @@ int IceTransportController::OnVideoEncoded(
           std::min(1000, context->keyframe_budget_retry_count + 1);
       // A transient loss of pacing headroom invalidates this trial, not
       // the last working size. Its own refresh still has to fit the budget.
-      const int width = upgrade_keyframe
+      // A second AV1 keyframe (e.g. a FIR) may fail while measuring a
+      // trial whose first frame fit. Retry the last working size first.
+      const bool rollback = upgrade_keyframe ||
+          (balanced_av1 && context->resolution_upgrade_probe_active);
+      const int width = rollback
           ? context->resolution_upgrade_probe_base_width
           : std::max(floor_width,
                      static_cast<int>(encoded_frame.EncodedWidth() * scale) & ~1);
-      const int height = upgrade_keyframe
+      const int height = rollback
           ? context->resolution_upgrade_probe_base_height
           : std::max(floor_height,
                      static_cast<int>(encoded_frame.EncodedHeight() * scale) & ~1);
