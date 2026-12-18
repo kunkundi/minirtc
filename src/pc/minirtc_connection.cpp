@@ -311,6 +311,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
 
       if (info_.trickle_ice) {
         ice_transport_->SendOffer();
+        // Overlap local candidate gathering with the answer round-trip.
+        ice_transport_->GatherCandidates();
       } else {
         ice_transport_->GatherCandidates();
       }
@@ -406,10 +408,6 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           if (info_.direct_policy.enabled())
             on_ice_status_change_("failed", remote_user_id);
           break;
-        }
-
-        if (info_.trickle_ice) {
-          ice_transport_->GatherCandidates();
         }
       }
 
