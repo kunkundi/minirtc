@@ -244,7 +244,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
           ? kDesktopPacerQueueLimitMs
           : 2000));
   paced_sender_->SetAllowProbeWithoutMediaPacket(false);
-  std::weak_ptr<IceTransportController> weak_this = shared_from_this();
+  auto weak_this = weak_from_this();
   paced_sender_->SetProbeAbortedCallback(
       [weak_this](int id, webrtc::Timestamp at_time, const char* reason) {
         if (auto self = weak_this.lock()) {
@@ -738,7 +738,7 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
   }
 
   if (!context->transceiver) {
-    std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+    auto weak_self = weak_from_this();
     auto backlog = std::make_shared<DecodeBacklog>();
     auto video_channel = std::make_shared<VideoChannelReceive>(
         channel_name, ssrc, context->rtx_ssrc.value_or(0), clock_, ice_agent_,
@@ -796,7 +796,7 @@ uint32_t IceTransportController::AddAudioReceiveChannel(
   }
 
   if (!context->transceiver) {
-    std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+    auto weak_self = weak_from_this();
     context->transceiver = std::make_shared<AudioChannelReceive>(
         channel_name, ssrc, clock_, ice_agent_, ice_io_statistics_,
         [weak_self, channel_name](const char* data, size_t size, uint16_t sequence,
@@ -837,7 +837,7 @@ uint32_t IceTransportController::AddDataReceiveChannel(
   }
 
   if (!context->transceiver) {
-    std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+    auto weak_self = weak_from_this();
     context->transceiver = std::make_shared<DataChannelReceive>(
         reliable && IsBulkDataChannel(channel_name) ? bulk_data_queue_ : data_queue_,
         channel_name, ssrc, ice_agent_, ice_io_statistics_,
@@ -1256,7 +1256,7 @@ int IceTransportController::QueueVideoLocked(
       }
     }
 
-    std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+    auto weak_self = weak_from_this();
     std::weak_ptr<StreamContext> weak_context = context;
     std::shared_ptr<TaskQueueLockFree> encode_queue = task_queue_encode_;
 
@@ -2231,7 +2231,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     // be waiting for this callback. Serialize it with Encode instead.
     const auto generation = context->video_settings_generation;
     context->encoding_speed_priority_update_generation = generation;
-    std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+    auto weak_self = weak_from_this();
     std::weak_ptr<StreamContext> weak_context = context;
     std::weak_ptr<MediaCodec> weak_codec = context->codec;
     task_queue_encode_->PostTask([weak_self, weak_context, weak_codec,
@@ -3494,7 +3494,7 @@ void IceTransportController::UpdateMediaTransportState() {
 
 std::function<int(const char*, size_t)>
 IceTransportController::CreateUnpacedSendFunction(StreamType type, bool bulk) {
-  std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+  auto weak_self = weak_from_this();
   // The sender serializes access to its channel-specific scratch buffer.
   return [weak_self, type, bulk, protected_packet = std::vector<uint8_t>()](
              const char* data, size_t size) mutable -> int {
@@ -3682,7 +3682,7 @@ void IceTransportController::OnReceiveCompleteFrame(
     return;
   }
 
-  std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+  auto weak_self = weak_from_this();
   task_queue_decode_->PostTask([weak_self, received_frame = std::move(received_frame),
                                 queued = std::move(reservation), channel_name]() mutable {
     // The task queue can retain its last callable while idle.
@@ -3994,7 +3994,7 @@ bool IceTransportController::InstallSrtpSessions() {
 int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   if (!is_running_.load() || !task_queue_cc_ || max_bitrate_bps < 0 ||
       max_bitrate_bps > 100'000'000) return -1;
-  std::weak_ptr<IceTransportController> weak = shared_from_this();
+  auto weak = weak_from_this();
   return task_queue_cc_->PostTask([weak, max_bitrate_bps] {
     auto self = weak.lock();
     if (!self || !self->is_running_.load()) return;
@@ -4151,7 +4151,7 @@ int IceTransportController::UpdateVideoSettings(
   }
   auto completion = std::make_shared<std::promise<int>>();
   auto result = completion->get_future();
-  std::weak_ptr<IceTransportController> weak = shared_from_this();
+  auto weak = weak_from_this();
   task_queue_encode_->PostTask([weak, quality, frame_rate, preference,
                                 completion] {
     auto self = weak.lock();
@@ -4656,7 +4656,8 @@ void IceTransportController::OnCongestionControlFeedback(
     if (!acks.empty() && task_queue_pacer_) {
       // Serialize with the socket send callback. Even a loopback ACK cannot
       // reach the history queue before the corresponding store operation.
-      std::weak_ptr<IceTransportController> weak = shared_from_this();
+      // Feedback can drain after the last owner has begun shutting down.
+      auto weak = weak_from_this();
       task_queue_pacer_->PostTask([weak, acks = std::move(acks)]() mutable {
         auto self = weak.lock();
         if (!self || !self->is_running_.load()) return;
@@ -5600,7 +5601,7 @@ void IceTransportController::UpdateFecProtection() {
   }
   if (!publish)
     return;
-  std::weak_ptr<IceTransportController> weak = shared_from_this();
+  auto weak = weak_from_this();
   if (!task_queue_pacer_->PostTask([weak] {
         auto self = weak.lock();
         if (!self)
@@ -5772,7 +5773,7 @@ void IceTransportController::PostVideoBitrateUpdate(
     return;
   }
 
-  std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+  auto weak_self = weak_from_this();
   std::weak_ptr<StreamContext> weak_context = context;
   std::weak_ptr<MediaCodec> weak_codec = codec;
   task_queue_encode_->PostTask(
