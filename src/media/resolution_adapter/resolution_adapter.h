@@ -56,7 +56,8 @@ class ResolutionAdapter {
   int MinimumMediaBitrate() const;
   int MaxMediaBitrate(int width, int height) const;
   bool IsHighDetailBalancedHevc() const;
-  int MaxUpgradePixels(int confirmed_bps, double motion_cost) const;
+  int MaxUpgradePixels(int confirmed_bps, double motion_cost,
+                       size_t refresh_budget) const;
 
   // Call under the transport's adaptation lock. Scaling scratch buffers and
   // the adapter lifetime remain untouched while the encoder queue uses them.

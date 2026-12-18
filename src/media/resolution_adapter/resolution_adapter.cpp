@@ -161,12 +161,22 @@ bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
          video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced;
 }
 
-int ResolutionAdapter::MaxUpgradePixels(int confirmed_bps, double motion_cost) const {
+int ResolutionAdapter::MaxUpgradePixels(int confirmed_bps, double motion_cost,
+                                         size_t refresh_budget) const {
   if (!IsHighDetailBalancedHevc()) return GetMaxPixelsForQuality();
   // Keep fast bootstrap through 1080p even without a full observation window.
-  const double cost = std::max(motion_cost, ScreenMotionScale(BalancedCadenceFloor()));
+  // Price resumed motion at up to 30 fps instead of the 15 fps spatial
+  // floor. A cheap idle delta must not qualify a large resize on its own.
+  const int fps = VideoAdaptationPolicy::ReferenceFrameRate(video_frame_rate_);
+  const double cost = std::max(ScreenMotionScale(fps),
+                               motion_cost * fps / BalancedCadenceFloor());
+  // Require 25% headroom for both sustained motion and an intra picture.
+  // The latter must cover at least one full-detail reference frame even
+  // when the last IDR was a very small, heavily quantized bootstrap.
+  const double motion = confirmed_bps / cost;
+  const double refresh = double(refresh_budget) * 8 * 60;
   return std::max(VideoAdaptationPolicy::UpgradeWindow::kBootstrapPixels,
-                  video_bitrate::ScreenPixelsAt60(confirmed_bps / cost));
+                  video_bitrate::ScreenPixelsAt60(std::min(motion, refresh) / 1.25));
 }
 
 int ResolutionAdapter::BalancedCadenceFloor() const {

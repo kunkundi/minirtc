@@ -1217,14 +1217,16 @@ int IceTransportController::QueueVideoLocked(
                                context->resolution_upgrade_probe_target_height;
         const size_t budget = std::min(context->regular_keyframe_size_budget_bytes,
                                        RemainingFrameBudget(paced_sender_->GetVideoBacklog()));
-        if (last && last->expires_ms > now_ms &&
-            last->projected_bytes * pixels > double(budget) * last->width * last->height) {
+        const int ceiling = resolution_adapter_->MaxUpgradePixels(
+            context->upgrade_window.ConfirmedBps(now_ms), context->observed_motion_cost,
+            budget);
+        if (pixels > ceiling || (last && last->expires_ms > now_ms &&
+            last->projected_bytes * pixels > double(budget) * last->width * last->height)) {
           context->target_width = context->resolution_upgrade_probe_base_width;
           context->target_height = context->resolution_upgrade_probe_base_height;
           context->ClearResolutionUpgradeProbe();
-          // No refresh went on the wire. Reconfirm the available budget
-          // without imposing the full interval between delivered IDRs.
-          context->last_static_detail_refresh_ms = -1;
+          // Retain the static refresh interval. Otherwise a deferred resize
+          // can spend the very next idle update on an even larger IDR.
           context->next_resolution_upgrade_probe_ms =
               now_ms + VideoAdaptationPolicy::kBandwidthMappingIncreaseStabilityMs;
           LOG_DEBUG("Defer still desktop resize: channel={} budget={}", channel_name, budget);
@@ -2612,10 +2614,22 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         std::tie(nw, nh) = FitVideoResolution(nw, nh, bw * 2, bh * 2);
       }
     }
+    size_t upgrade_budget = context->keyframe_size_budget_bytes;
+    const bool check_pacer = screen_content && paced_sender_;
+    if (check_pacer) {
+      const auto backlog = paced_sender_->GetVideoBacklog();
+      if (backlog.keyframe_ssrc ||
+          backlog.remaining >= TimeDelta::Millis(frame_budget_ms)) {
+        return;
+      }
+      upgrade_budget = std::min(upgrade_budget, RemainingFrameBudget(backlog));
+      if (upgrade_budget == 0) return;
+    }
     auto [budget_width, budget_height] = budget_resolution();
     if (!keyframe_recovery && resolution_adapter_->IsHighDetailBalancedHevc()) {
       const int pixels = resolution_adapter_->MaxUpgradePixels(
-          context->upgrade_window.ConfirmedBps(now_ms), context->observed_motion_cost);
+          context->upgrade_window.ConfirmedBps(now_ms), context->observed_motion_cost,
+          upgrade_budget);
       if (int64_t(budget_width) * budget_height > pixels) {
         std::tie(budget_width, budget_height) = FitVideoResolution(
             context->source_width, context->source_height, budget_width, budget_height,
@@ -2628,17 +2642,6 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
     if (int64_t(nw) * nh <= int64_t(bw) * bh) return;
 
-    size_t upgrade_budget = context->keyframe_size_budget_bytes;
-    const bool check_pacer = screen_content && paced_sender_;
-    if (check_pacer) {
-      const auto backlog = paced_sender_->GetVideoBacklog();
-      if (backlog.keyframe_ssrc ||
-          backlog.remaining >= TimeDelta::Millis(frame_budget_ms)) {
-        return;
-      }
-      upgrade_budget = std::min(upgrade_budget, RemainingFrameBudget(backlog));
-      if (upgrade_budget == 0) return;
-    }
     if (upgrade_budget && (context->keyframe_limited_upgrade || check_pacer)) {
       const auto& last = context->last_sent_keyframe;
       // A low-rate bootstrap IDR can be smaller than a single delta at
@@ -2665,9 +2668,6 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
                   static_cast<double>(upgrade_budget) * failed_pixels)
             return false;
         }
-        // A full-rate FIR is a poor predictor of a rate-limited resize
-        // on a quiet page. Still honor any recent failed-size estimate.
-        if (quiet_probe) return true;
         if (refresh_bytes_per_pixel * pixels > upgrade_budget)
           return false;
         return !check_pacer || !last || last->expires_ms <= now_ms ||
@@ -5001,7 +5001,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
                 context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
             int pixels = std::clamp(4 * bw * bh, 1280 * 720, kMaxVideoPixels);
             pixels = std::min(pixels, resolution_adapter_->MaxUpgradePixels(
-                context->upgrade_window.ConfirmedBps(now_ms), context->observed_motion_cost));
+                context->upgrade_window.ConfirmedBps(now_ms), context->observed_motion_cost,
+                refresh_budget));
             if (last && last->expires_ms > now_ms && last->projected_bytes > 0) {
               pixels = static_cast<int>(std::min<double>(pixels,
                   refresh_budget / last->projected_bytes * last->width * last->height));
