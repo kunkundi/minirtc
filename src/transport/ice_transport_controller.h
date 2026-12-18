@@ -251,12 +251,19 @@ class IceTransportController
   // reservation alive across asynchronous decode, including drops and resets.
   struct DecodeBacklog {
     std::atomic<int> pending{0};
+    std::atomic<bool> waiting{false};
+    std::weak_ptr<VideoChannelReceive> channel;
     int64_t last_submission_ms = 0;  // Accessed only on the RTP delivery thread.
   };
   struct DecodeReservation {
     explicit DecodeReservation(const std::shared_ptr<DecodeBacklog>& backlog)
         : backlog(backlog), previously_pending(backlog->pending.fetch_add(1)) {}
-    ~DecodeReservation() { --backlog->pending; }
+    ~DecodeReservation() {
+      --backlog->pending;
+      if (backlog->waiting.exchange(false)) {
+        if (auto channel = backlog->channel.lock()) channel->NotifyDecoderReady();
+      }
+    }
     std::shared_ptr<DecodeBacklog> backlog;
     const int previously_pending;
   };
