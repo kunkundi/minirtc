@@ -275,10 +275,19 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
     result.sent_packet = packet_feedback->sent;
     result.previously_reported_lost = packet_feedback->reported_lost;
     if (received) {
-      result.receive_time = packet_info.arrival_time_offset.IsFinite()
-                                ? report_offset - packet_info.arrival_time_offset
-                                : Timestamp::MinusInfinity();
-      result.arrival_time_offset = packet_info.arrival_time_offset;
+      // Keep the ACK even when its timestamp is unusable. An invalid ATO
+      // must not enter delay, throughput or probe samples. Fragments can
+      // share a report timestamp and reordered reports have no interval.
+      const auto ato = packet_info.arrival_time_offset;
+      const auto elapsed = feedback_receive_time - packet_feedback->sent.send_time;
+      const bool valid = ato.IsFinite() && ato >= TimeDelta::Zero() &&
+                         elapsed >= TimeDelta::Zero() &&
+                         ato <= elapsed + TimeDelta::Millis(2) &&
+                         (feedback_delta <= TimeDelta::Zero() ||
+                          ato <= feedback_delta + TimeDelta::Millis(10));
+      result.receive_time = valid ? report_offset - std::min(ato, elapsed)
+                                  : Timestamp::MinusInfinity();
+      result.arrival_time_offset = valid ? ato : TimeDelta::MinusInfinity();
       has_received_packet = true;
       supports_ecn &= packet_info.ecn != EcnMarking::kNotEct;
     }

@@ -750,6 +750,8 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
     return;
   }
 
+  // Preserve the ICE delivery time through decryption and FEC processing.
+  const int64_t arrival_us = clock_->CurrentTimeUs();
   int len = static_cast<int>(size);
   uint32_t ssrc = 0;
   const uint8_t* data = reinterpret_cast<const uint8_t*>(buffer);
@@ -795,7 +797,7 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
   }
 
   if (CheckIsVideoPacket(buffer, size)) {
-    ice_transport_controller_->OnReceiveVideoRtpPacket(buffer, size, ssrc);
+    ice_transport_controller_->OnReceiveVideoRtpPacket(buffer, size, ssrc, arrival_us);
   } else if (CheckIsAudioPacket(buffer, size)) {
     ice_transport_controller_->OnReceiveAudioRtpPacket(buffer, size, ssrc);
   } else if (CheckIsDataPacket(buffer, size)) {

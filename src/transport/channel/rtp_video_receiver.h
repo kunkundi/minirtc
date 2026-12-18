@@ -77,7 +77,10 @@ class RtpVideoReceiver : public ThreadBase {
   virtual ~RtpVideoReceiver();
 
  public:
-  void InsertRtpPacket(RtpPacket& rtp_packet);
+  void InsertRtpPacket(RtpPacket& packet) {
+    InsertRtpPacket(packet, clock_->CurrentTime());
+  }
+  void InsertRtpPacket(RtpPacket& packet, webrtc::Timestamp arrival);
   void SetFecEnabled(bool enabled);
   void SetTransportOverhead(size_t bytes) {
     feedback_->SetTransportOverhead(bytes);
@@ -146,7 +149,8 @@ class RtpVideoReceiver : public ThreadBase {
   void RequestKeyFrame();
 
  private:
-  void InsertMediaPacket(RtpPacket& packet, NackRequester::PacketSource source);
+  void InsertMediaPacket(RtpPacket& packet, NackRequester::PacketSource source,
+                         webrtc::Timestamp arrival);
   void ProcessH265RtpPacket(RtpPacket& packet);
   bool CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1);
 

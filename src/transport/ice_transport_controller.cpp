@@ -3499,18 +3499,17 @@ int IceTransportController::DecryptIncomingPacket(uint8_t* buffer, int* size,
   return 0;
 }
 
-int IceTransportController::OnReceiveVideoRtpPacket(const char* data,
-                                                    size_t size,
-                                                    uint32_t ssrc) {
-  if (ssrc_to_name_.find(ssrc) != ssrc_to_name_.end()) {
-    std::string channel_name = ssrc_to_name_[ssrc];
-    std::shared_lock lock(stream_receivers_mutex_);
-    if (stream_receivers_.find(channel_name) != stream_receivers_.end()) {
-      return stream_receivers_[channel_name]->transceiver->OnReceiveRtpPacket(
-          data, size);
-    }
-  }
-  return -1;
+int IceTransportController::OnReceiveVideoRtpPacket(
+    const char* data, size_t size, uint32_t ssrc, int64_t arrival_us) {
+  std::shared_lock lock(stream_receivers_mutex_);
+  const auto name = ssrc_to_name_.find(ssrc);
+  if (name == ssrc_to_name_.end()) return -1;
+  const auto it = stream_receivers_.find(name->second);
+  if (it == stream_receivers_.end() || !it->second ||
+      it->second->type != StreamType::kVideo || !it->second->transceiver)
+    return -1;
+  return std::static_pointer_cast<VideoChannelReceive>(it->second->transceiver)
+      ->OnVideoPacket(data, size, webrtc::Timestamp::Micros(arrival_us));
 }
 
 int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
