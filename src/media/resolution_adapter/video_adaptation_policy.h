@@ -62,6 +62,44 @@ public:
   static constexpr int kBalancedFrameRate = 30;
   static constexpr int kBalancedMinimumFrameRate = 15;
 
+  // High-detail resizes are visible to the receiver even if they fail.
+  // Keep the lowest post-repair allocation over three seconds of healthy
+  // delivery. Buckets make the window independent of feedback frequency.
+  struct UpgradeWindow {
+    static constexpr int kBootstrapPixels = 1920 * 1080;
+    static constexpr int kWindowMs = 3000;
+    static constexpr int kBucketMs = 250;
+
+    void Observe(int64_t now_ms, int bps) {
+      if (bps <= 0 || now_ms < last_ms || now_ms - last_ms > 500)
+        started_ms = -1;
+      if (bps <= 0) return;
+      const auto tick = now_ms / kBucketMs;
+      if (started_ms < 0) {
+        started_ms = now_ms;
+        minimum.fill(bps);
+      } else {
+        // Advance even over a missed tick, without leaving stale buckets.
+        for (auto i = last_ms / kBucketMs + 1; i <= tick; ++i)
+          minimum[i % minimum.size()] = bps;
+      }
+      last_ms = now_ms;
+      auto& current = minimum[tick % minimum.size()];
+      current = std::min(current, bps);
+    }
+
+    int ConfirmedBps(int64_t now_ms) const {
+      if (started_ms < 0 || now_ms - started_ms < kWindowMs ||
+          now_ms < last_ms || now_ms - last_ms > 500) return 0;
+      return *std::min_element(minimum.begin(), minimum.end());
+    }
+
+   private:
+    int64_t started_ms = -1;
+    int64_t last_ms = -1;
+    std::array<int, kWindowMs / kBucketMs + 1> minimum{};
+  };
+
   // A busy high-detail screen can exhaust the entire cadence ladder while
   // its pixel budget still assumes cheap motion. Permit one spatial step
   // per episode, only after two complete windows of expensive motion.

@@ -317,6 +317,7 @@ class IceTransportController
     std::optional<int> admission_frame_rate;
     int quality_frame_rate_limit = 0;
     VideoAdaptationPolicy::CadenceRecovery cadence_recovery;
+    VideoAdaptationPolicy::UpgradeWindow upgrade_window;
     // Per-stream cost at the balanced cadence floor, relative to the
     // reference 60 fps payload rate. Zero means no usable sample yet.
     double observed_motion_cost = 0;
@@ -635,6 +636,7 @@ class IceTransportController
     void RecordPacerRejection(bool expected_queue_full,
                               bool oldest_packet_expired, bool projected_full) {
       if (!expected_queue_full && !oldest_packet_expired && !projected_full) return;
+      upgrade_window = {};
       pacer_rejected_frame_total.fetch_add(1, std::memory_order_relaxed);
       if (!expected_queue_full && !oldest_packet_expired) {
         ++pacer_rejected_projected_total;

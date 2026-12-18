@@ -161,6 +161,14 @@ bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
          video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced;
 }
 
+int ResolutionAdapter::MaxUpgradePixels(int confirmed_bps, double motion_cost) const {
+  if (!IsHighDetailBalancedHevc()) return GetMaxPixelsForQuality();
+  // Keep fast bootstrap through 1080p even without a full observation window.
+  const double cost = std::max(motion_cost, ScreenMotionScale(BalancedCadenceFloor()));
+  return std::max(VideoAdaptationPolicy::UpgradeWindow::kBootstrapPixels,
+                  video_bitrate::ScreenPixelsAt60(confirmed_bps / cost));
+}
+
 int ResolutionAdapter::BalancedCadenceFloor() const {
   return std::min(video_frame_rate_, VideoAdaptationPolicy::kBalancedMinimumFrameRate);
 }

@@ -1148,6 +1148,7 @@ int IceTransportController::QueueVideoLocked(
       context->encoder_floor = {};
       context->source_resolution_initialized_ms = clock_->CurrentTimeMs();
       context->quality_frame_rate_limit = 0;
+      context->upgrade_window = {};
       context->cadence_recovery = {};
       context->observed_motion_cost = 0;
       context->last_static_detail_refresh_ms = -1;
@@ -2611,7 +2612,16 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         std::tie(nw, nh) = FitVideoResolution(nw, nh, bw * 2, bh * 2);
       }
     }
-    const auto [budget_width, budget_height] = budget_resolution();
+    auto [budget_width, budget_height] = budget_resolution();
+    if (!keyframe_recovery && resolution_adapter_->IsHighDetailBalancedHevc()) {
+      const int pixels = resolution_adapter_->MaxUpgradePixels(
+          context->upgrade_window.ConfirmedBps(now_ms), context->observed_motion_cost);
+      if (int64_t(budget_width) * budget_height > pixels) {
+        std::tie(budget_width, budget_height) = FitVideoResolution(
+            context->source_width, context->source_height, budget_width, budget_height,
+            context->encoder_limits, pixels);
+      }
+    }
     if (int64_t(budget_width) * budget_height < int64_t(nw) * nh) {
       nw = budget_width;
       nh = budget_height;
@@ -4080,6 +4090,7 @@ int IceTransportController::SetVideoSendPaused(bool paused) {
     context->detail_refresh.reset();
     ++context->video_settings_generation;
     context->video_rate_control.Reset();
+    context->upgrade_window = {};
     context->observed_motion_cost = 0;
     context->ResetStartup();
     context->video_send_diagnostics.EndAdmissionRun();
@@ -4260,6 +4271,7 @@ int IceTransportController::UpdateVideoSettings(
       context->detail_refresh.reset();
       context->admission_frame_rate.reset();
       context->quality_frame_rate_limit = 0;
+      context->upgrade_window = {};
       context->cadence_recovery = {};
       context->observed_motion_cost = 0;
       // Frames already admitted remain valid on the same encoder. Preserve
@@ -4988,6 +5000,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
             const auto [bw, bh] =
                 context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
             int pixels = std::clamp(4 * bw * bh, 1280 * 720, kMaxVideoPixels);
+            pixels = std::min(pixels, resolution_adapter_->MaxUpgradePixels(
+                context->upgrade_window.ConfirmedBps(now_ms), context->observed_motion_cost));
             if (last && last->expires_ms > now_ms && last->projected_bytes > 0) {
               pixels = static_cast<int>(std::min<double>(pixels,
                   refresh_budget / last->projected_bytes * last->width * last->height));
@@ -5241,6 +5255,7 @@ void IceTransportController::ResetFecAdaptation(bool reset_feedback) {
   for (const auto &item : stream_senders_) {
     if (!item.second)
       continue;
+    item.second->upgrade_window = {};
     item.second->fec_controller.Reset();
     item.second->audio_red_until_ms.store(0);
     if (item.second->type == StreamType::kAudio && item.second->transceiver)
@@ -5492,6 +5507,20 @@ void IceTransportController::UpdateFecProtection() {
       }
       config.version = version;
       c->fec_protection = config;
+      if (resolution_adapter_->IsHighDetailBalancedHevc()) {
+        // Use settled media feedback as well as GCC. A padding probe can
+        // lift the estimate while the current picture is still losing packets.
+        const bool healthy = active && !pressure && !controller_->IsPacerLimited() &&
+            cwnd_reduce_ratio_ <= 0.01 && queue_ms < kDesktopFrameAdmissionQueueMs &&
+            video_network_estimate_ &&
+            video_network_estimate_->loss_rate_ratio <=
+                VideoAdaptationPolicy::kStaticContentMaxLossRate &&
+            video_network_estimate_->round_trip_time <=
+                TimeDelta::Millis(VideoAdaptationPolicy::kStaticContentMaxRttMs) &&
+            (feedback.samples < 40 ||
+             feedback.loss_rate() <= VideoAdaptationPolicy::kStaticContentMaxLossRate);
+        c->upgrade_window.Observe(now_ms, healthy ? int(config.media_bitrate_bps) : 0);
+      }
       if (log && active) {
         const auto auxiliary = fec_feedback_snapshots_.find(rtx);
         const int64_t sent_repairs =
