@@ -1848,9 +1848,15 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   }
 
   int64_t queue_delay_sum_ms = 0;
+  int late_frames = 0;
+  int64_t first_late_ms = 0, last_late_ms = 0;
   std::vector<int> queue_delay_values;
   queue_delay_values.reserve(context->encode_queue_delay_samples.size());
-  for (const auto& [_, delay_ms] : context->encode_queue_delay_samples) {
+  for (const auto& [sample_ms, delay_ms] : context->encode_queue_delay_samples) {
+    if (delay_ms >= delay_threshold_ms) {
+      if (++late_frames == 1) first_late_ms = sample_ms;
+      last_late_ms = sample_ms;
+    }
     queue_delay_sum_ms += delay_ms;
     queue_delay_values.push_back(delay_ms);
   }
@@ -1891,14 +1897,28 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   update_since(frame_health.encode_queue_drop_high,
                context->high_encode_queue_drop_since_ms);
 
+  // At 10 fps one slow frame is the p95 for a full second. If every
+  // capture is being delivered, require separate late arrivals spanning
+  // the pressure interval before trading pixels for encoder throughput.
+  const bool keeping_up = screen_content && context->encoded_frame_rate_ready &&
+      context->measured_capture_input_frame_rate > 0 &&
+      context->measured_capture_input_frame_rate < reference_fps &&
+      context->measured_encoded_frame_rate >= context->measured_capture_input_frame_rate &&
+      !frame_health.encode_queue_drop_high;
+  const auto repeated_delay = [&](int duration_ms) {
+    return !keeping_up || (late_frames >= 3 && last_late_ms - first_late_ms >= duration_ms);
+  };
   const bool sustained_encode_backlog =
+      repeated_delay(kQueueBacklogSustainMs) &&
       context->encode_backlog_since_ms > 0 &&
       now_ms - context->encode_backlog_since_ms >= kQueueBacklogSustainMs;
   const bool sustained_severe_encode_backlog =
+      repeated_delay(kQueueBacklogSustainMs) &&
       context->severe_encode_backlog_since_ms > 0 &&
       now_ms - context->severe_encode_backlog_since_ms >=
           kQueueBacklogSustainMs;
   const bool sustained_critical_encode_backlog =
+      repeated_delay(kCriticalQueueBacklogSustainMs) &&
       context->critical_encode_backlog_since_ms > 0 &&
       now_ms - context->critical_encode_backlog_since_ms >=
           kCriticalQueueBacklogSustainMs;
@@ -2579,7 +2599,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   }
 
   int downgrade_steps = 1;
-  if (recover_cadence) {
+  if (recover_cadence || (keeping_up && !startup_critical_encode_backlog)) {
     downgrade_steps = 1;
   } else if (!context->encoded_frame_rate_ready) {
     downgrade_steps = startup_critical_encode_backlog ? 3 : 1;
