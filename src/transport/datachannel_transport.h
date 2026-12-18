@@ -22,6 +22,7 @@
 #include "media_channel.h"
 #include "media_codec.h"
 #include "minirtc_types.h"
+#include "resolution_adapter/video_adaptation_policy.h"
 #include "rtc/rtc.hpp"
 #include "rtc/websocket.hpp"
 #include "task_queue.h"
@@ -54,7 +55,10 @@ class Stream {
   uint64_t audio_sample_count_ = 0;
   uint32_t ssrc_ = 0;
   uint32_t rtx_ssrc_ = 0;
+  std::shared_ptr<ResolutionAdapter> resolution_adapter_;
   // Accessed only on this connection's encode queue.
+  VideoAdaptationPolicy::UpgradeWindow upgrade_window_;
+  VideoAdaptationPolicy::EncoderBudget encoder_budget_;
   int applied_bitrate_ = 0;
   int requested_frame_rate_ = 0;
   int adapted_width_ = 0;
@@ -153,7 +157,6 @@ class DataChannelTransport
   std::mutex video_settings_mutex_;
 
  private:
-  std::unique_ptr<ResolutionAdapter> resolution_adapter_;
   std::shared_ptr<WebMediaHandler> media_handler_;
   std::mutex feedback_mutex_;
   uint64_t feedback_sequence_ = 0;

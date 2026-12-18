@@ -34,6 +34,7 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
       WebVideoFeedback feedback = {});
   bool CanEncode(uint32_t ssrc);
   void SetFrameDeadline(int deadline_ms);
+  static size_t KeyframeBudgetBytes(int bitrate_bps);
   bool AdmitAudio(size_t payload_size);
   bool TakeKeyFrameRequest(uint32_t ssrc);
   WebQosController::Budget Budget(uint32_t ssrc = 0);

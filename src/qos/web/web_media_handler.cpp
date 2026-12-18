@@ -10,6 +10,7 @@
 namespace minirtc {
 namespace {
 constexpr size_t kMaxQueuedBytes = 1024 * 1024;
+constexpr int kKeyframeDeadlineMs = 2000;
 constexpr size_t kMaxCacheBytes = 2 * 1024 * 1024;
 constexpr size_t kPacketOverhead = 64;
 // Negotiated in DataChannelConnection::AddVideo. Timestamp at pacer departure,
@@ -235,6 +236,11 @@ bool WebMediaHandler::AdmitAudio(size_t payload_size) {
   return true;
 }
 
+size_t WebMediaHandler::KeyframeBudgetBytes(int bitrate_bps) {
+  return std::min<size_t>(kMaxQueuedBytes,
+                          int64_t(std::max(0, bitrate_bps)) * kKeyframeDeadlineMs / 8000);
+}
+
 void WebMediaHandler::SetFrameDeadline(int deadline_ms) {
   std::lock_guard lock(mutex_);
   frame_deadline_ms_ = std::clamp(deadline_ms, 250, 1000);
@@ -355,7 +361,7 @@ void WebMediaHandler::outgoing(::rtc::message_vector& messages,
     keyframe |= IsKeyFrame(*message);
   }
   auto it = streams_.find(ssrc);
-  const int deadline_ms = keyframe ? 2000 : frame_deadline_ms_;
+  const int deadline_ms = keyframe ? kKeyframeDeadlineMs : frame_deadline_ms_;
   bool accept = it != streams_.end() && bytes > 0 &&
                 (!it->second.waiting_for_keyframe || keyframe);
   if (accept &&
