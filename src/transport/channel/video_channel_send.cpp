@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "log.h"
+#include "rtp_packetizer_h265.h"
 #include "rtc_base/network/sent_packet.h"
 #include "video_recovery_timing.h"
 
@@ -114,7 +115,7 @@ void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
 
 void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                   std::shared_ptr<PacedSender> packet_sender,
-                                  rtp::PAYLOAD_TYPE rtx_pt) {
+                                  rtp::PAYLOAD_TYPE rtx_pt, bool hevc_aggregation) {
   rtx_pt_ = rtx_pt;
   const bool rtx_enabled = rtx_pt != rtp::UNDEFINED;
   paced_sender_ = packet_sender;
@@ -129,6 +130,8 @@ void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
         if (state->active.load()) state->sender.ResetForKeyframe();
       });
   rtp_packetizer_ = RtpPacketizer::Create(payload_type, ssrc_);
+  if (payload_type == rtp::H265 && hevc_aggregation)
+    static_cast<RtpPacketizerH265*>(rtp_packetizer_.get())->EnableAggregation();
   if (fec_enabled_ && rtx_enabled) rtp_packetizer_->SetMaxPayloadSize(1100);
   padding_packetizer_ = RtpPacketizer::Create(
       payload_type, rtx_enabled ? rtx_ssrc_ : ssrc_);

@@ -469,7 +469,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
           context->transceiver->SetAbsoluteSendTimeExtensionId(
               video_abs_send_time_ext_id_);
           std::static_pointer_cast<VideoChannelSend>(context->transceiver)
-              ->Initialize(video_codec_payload_type, paced_sender_, video_rtx_pt);
+              ->Initialize(video_codec_payload_type, paced_sender_, video_rtx_pt,
+                           hevc_aggregation_);
           // No repair generation before the first connection allocation.
           FecProtectionConfig initial;
           initial.source_ratio = 0;

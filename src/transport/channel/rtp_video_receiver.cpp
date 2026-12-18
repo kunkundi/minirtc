@@ -48,6 +48,28 @@ constexpr int64_t FrameAssemblyLimitMs(bool keyframe, bool sole_pending) {
   return sole_pending ? 8000 : video_recovery::kKeyframeAssemblyLimitMs;
 }
 
+// Native HEVC negotiates zero DONL. Validate the complete AP before
+// allowing any of its NALs to affect frame boundaries or synchronization.
+template <typename Visit>
+bool VisitHevcAggregation(const uint8_t* data, size_t size, Visit visit) {
+  size_t offset = 2;
+  size_t units = 0;
+  while (offset < size) {
+    if (size - offset < 2) return false;
+    const size_t length = (size_t(data[offset]) << 8) | data[offset + 1];
+    offset += 2;
+    if (length < 3 || length > size - offset) return false;
+    const uint8_t* nal = data + offset;
+    const uint8_t type = (nal[0] >> 1) & 63;
+    if ((nal[0] & 0x80) || !(nal[1] & 7) || type >= 48 ||
+        (units && type == 35)) return false;
+    visit(nal, length, type);
+    ++units;
+    offset += length;
+  }
+  return units >= 2;
+}
+
 bool IsH264KeyFrame(const uint8_t* data, size_t size) {
   if (!data) {
     return false;
@@ -549,16 +571,23 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet) {
   if (size < 3 || (payload[0] & 0x80) || !(payload[1] & 7)) return;
   const uint8_t type = (payload[0] >> 1) & 63;
   const bool fu = type == 49;
-  if (type >= 48 && !fu) return;
+  if (type > 49) return;
   if (fu &&
       (size < 4 || (payload[2] & 63) >= 48 || (payload[2] & 0xc0) == 0xc0))
     return;
   const uint32_t ts = packet.Timestamp();
   const uint16_t seq = packet.SequenceNumber();
   const uint8_t nal_type = fu ? payload[2] & 63 : type;
-  if (!StoreFrameFragment(incomplete_h265_packets_, packet,
-                          nal_type >= 16 && nal_type <= 21, packet.Marker())) return;
-  if (type == 35) fua_start_sequence_numbers_[ts] = seq;
+  bool starts_frame = type == 35;
+  bool has_irap = nal_type >= 16 && nal_type <= 21;
+  if (type == 48 &&
+      !VisitHevcAggregation(payload, size, [&](const uint8_t*, size_t, uint8_t nal) {
+        starts_frame |= nal == 35;
+        has_irap |= nal >= 16 && nal <= 21;
+      })) return;
+  if (!StoreFrameFragment(incomplete_h265_packets_, packet, has_irap, packet.Marker()))
+    return;
+  if (starts_frame) fua_start_sequence_numbers_[ts] = seq;
   if (packet.Marker()) fua_end_sequence_numbers_[ts] = seq;
 
   uint16_t start, end;
@@ -580,6 +609,16 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet) {
     auto& part = incomplete_h265_packets_.at(SequenceNumberAt(start, i));
     const auto* data = part.Payload();
     size_t length = part.PayloadSize();
+    if (((data[0] >> 1) & 63) == 48) {
+      if (open_fu ||
+          !VisitHevcAggregation(data, length,
+              [&](const uint8_t* bytes, size_t n, uint8_t nal) {
+                frame.insert(frame.end(), {0, 0, 0, 1});
+                frame.insert(frame.end(), bytes, bytes + n);
+                keyframe |= nal >= 16 && nal <= 21;
+              })) return;
+      continue;
+    }
     const bool fragment = ((data[0] >> 1) & 63) == 49;
     const uint8_t nal = fragment ? data[2] & 63 : (data[0] >> 1) & 63;
     const bool starts_nal = !fragment || (data[2] & 0x80);

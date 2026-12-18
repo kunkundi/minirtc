@@ -97,6 +97,7 @@ class IceTransportController
   // SRTP is negotiated from the local setting and the remote SDP before
   // Create() starts the media pipelines. Keep the controller in sync when the
   // remote peer does not advertise a DTLS fingerprint.
+  void SetHevcAggregation(bool enabled) { hevc_aggregation_ = enabled; }
   void SetFecEnabled(bool video, bool audio, bool audio_red = false) {
     video_fec_enabled_ = video;
     media_config_.audio_fec_enabled = audio;
@@ -724,6 +725,7 @@ class IceTransportController
   bool enable_srtp_;
   bool audio_data_srtp_enabled_ = false;
   bool video_rtx_enabled_ = false;
+  bool hevc_aggregation_ = false;
   bool video_fec_enabled_ = false;
   bool audio_red_negotiated_ = false;
   std::atomic<FecMode> fec_mode_{FecMode::kAdaptive};
