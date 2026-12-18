@@ -40,6 +40,7 @@
 #include "media_channel.h"
 #include "media_codec.h"
 #include "paced_sender.h"
+#include "raw_frame.h"
 #include "resolution_adapter/video_adaptation_policy.h"
 #include "srtp_engine.h"
 #include "task_queue.h"
@@ -285,6 +286,14 @@ class IceTransportController
     int source_height = 0;  // aspect-ratio anchor for further adaptation
     std::optional<int64_t> last_active_time;
     std::optional<int64_t> last_capture_time;
+    struct DetailRefresh {
+      RawFrame frame;
+      int64_t due_ms;
+      uint64_t generation;
+      std::pair<int, int> resolution;
+      int remaining;
+    };
+    std::optional<DetailRefresh> detail_refresh;
     std::optional<int> desired_target_bitrate;
     std::optional<int> applied_target_bitrate;
     bool bitrate_update_queued = false;
@@ -659,6 +668,12 @@ class IceTransportController
     bool reliable;
   };
 
+  void MaybeRefreshDesktopDetail();
+  int QueueVideoLocked(const std::string& channel_name,
+                       const std::shared_ptr<StreamContext>& context,
+                       const MiniRtcVideoFrame* video_frame,
+                       const MiniRtcNativeVideoFrame* native_frame,
+                       int remaining_refreshes);
   void PostVideoBitrateUpdate(
       const std::string& channel_name,
       const std::shared_ptr<StreamContext>& context,

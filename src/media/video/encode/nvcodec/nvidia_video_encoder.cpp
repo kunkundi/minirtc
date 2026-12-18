@@ -676,7 +676,13 @@ void NvidiaVideoEncoder::UpdateDesktopDetail(const RawFrame& frame, bool key_fra
         encoded_packets_.back().size() <= average_bitrate_ / (8 * budget_fps))
       qp = 40;
   }
-  if (can_refine && interval_ms >= 500) {
+  if (can_refine && frame.IsDetailRepeat() && UsesBalancedDesktopHevc()) {
+    // The transport has verified both silence and spare capacity. Restore
+    // motion settings on the very next real capture.
+    fps = std::min(fps, 15u);
+    qp = 38;
+    idle_signature_.reset();
+  } else if (can_refine && interval_ms >= 500) {
     // A static screen gets only one repeat per second. Verify it is
     // unchanged before spending more bits on the next repeat.
     const uint64_t signature = IdleSignature(frame);
