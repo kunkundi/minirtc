@@ -2416,7 +2416,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         context->normalized_qp_ewma > rollback_qp;
 
     // A pause can consume the observation window while the resize IDR
-    // still dominates the average. If HEVC deltas have recovered, allow
+    // still dominates the average. If deltas have recovered, allow
     // up to one balanced second of samples, without relaxing the QP limit.
     if (screen_content && context->resolution_upgrade_probe_fast &&
         probe_qp_too_high && !probe_send_pressure && !insufficient_bitrate &&
@@ -2531,7 +2531,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
 
   // A low source cadence alone cannot be corrected by reducing pixels.
   if (!recover_cadence && !startup_critical_encode_backlog && !sustained_encode_backlog) {
-    // Sparse HEVC updates rarely collect 15 new samples before the page
+    // Sparse desktop updates rarely collect 15 new samples before the page
     // changes again. Allow one measured step on a quiet, loss-free queue.
     // Keep the ordinary trial, IDR byte check and rollback on resumed motion.
     const auto windows = context->encoded_frame_rate_valid_window_count;
@@ -2853,6 +2853,13 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     if (resolution_adapter_->FrameRateForBudget(bps, nw, nh, 0) < kTargetFps) return;
     context->cadence_recovery.attempted = true;
     context->quality_frame_rate_limit = kTargetFps;
+  }
+
+  // A smaller frame can immediately drain the encode queue. Its first
+  // healthy samples do not prove the previous size was sustainable.
+  if (resolution_adapter_->IsBalancedDesktop()) {
+    context->initial_resolution_recovery = false;
+    context->upgrade_window = {};
     context->next_resolution_upgrade_probe_ms = std::max(
         context->next_resolution_upgrade_probe_ms,
         now_ms + VideoAdaptationPolicy::kBandwidthResolutionCooldownMs);
