@@ -4506,12 +4506,31 @@ void IceTransportController::OnCongestionControlFeedback(
     webrtc::Timestamp receive_time) {
   if (!task_queue_trans_fb_) return;
   task_queue_trans_fb_->PostTask([this, feedback, receive_time]() {
+    webrtc::TransportFeedbackAdapter::VideoAcks acks;
     std::optional<webrtc::TransportPacketsFeedback> feedback_msg;
     {
       std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
       feedback_msg =
           transport_feedback_adapter_.ProcessCongestionControlFeedback(
-              feedback, receive_time);
+              feedback, receive_time, &acks);
+    }
+    if (!acks.empty() && task_queue_pacer_) {
+      // Serialize with the socket send callback. Even a loopback ACK cannot
+      // reach the history queue before the corresponding store operation.
+      std::weak_ptr<IceTransportController> weak = shared_from_this();
+      task_queue_pacer_->PostTask([weak, acks = std::move(acks)]() mutable {
+        auto self = weak.lock();
+        if (!self || !self->is_running_.load()) return;
+        std::shared_lock lock(self->stream_senders_mutex_);
+        for (const auto& [_, stream] : self->stream_senders_) {
+          if (!stream || stream->type != StreamType::kVideo ||
+              !stream->ssrc || !stream->transceiver) continue;
+          const auto it = acks.find(*stream->ssrc);
+          if (it != acks.end())
+            std::static_pointer_cast<VideoChannelSend>(stream->transceiver)
+                ->OnPacketsAcknowledged(std::move(it->second));
+        }
+      });
     }
     if (feedback_msg.has_value() && task_queue_cc_) {
       task_queue_cc_->PostTask([this, feedback_msg]() mutable {

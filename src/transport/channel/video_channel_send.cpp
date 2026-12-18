@@ -313,6 +313,14 @@ void VideoChannelSend::OnReceiveNack(
   }
 }
 
+void VideoChannelSend::OnPacketsAcknowledged(
+    std::vector<webrtc::VideoPacketAck> acks) {
+  if (!task_queue_history_ || history_shutdown_.load()) return;
+  task_queue_history_->PostTask([this, acks = std::move(acks)] {
+    for (const auto& ack : acks) rtp_packet_history_.CullAcknowledgedPacket(ack);
+  });
+}
+
 void VideoChannelSend::OnRttUpdate(int64_t rtt_ms) {
   if (rtt_ms <= 0 || rtt_ms > 2000 || !task_queue_history_ ||
       history_shutdown_.load()) {

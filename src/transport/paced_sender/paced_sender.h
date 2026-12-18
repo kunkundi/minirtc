@@ -119,7 +119,8 @@ class PacedSender : public webrtc::RtpPacketPacer,
     }
     if (packet->packet_type() == webrtc::RtpPacketMediaType::kRetransmission) {
       std::optional<RtxDropReason> reason;
-      if (rtx_congested_) reason = RtxDropReason::kCongested;
+      if (packet->rtx_cancelled()) reason = RtxDropReason::kSuperseded;
+      else if (rtx_congested_) reason = RtxDropReason::kCongested;
       else if (RtxExpired(*packet)) reason = RtxDropReason::kExpired;
       else if (rtx_budget_bps_ == 0 ||
                !rtx_send_budget_.Consume(packet->size() + 64,
