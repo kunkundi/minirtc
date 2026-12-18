@@ -117,7 +117,7 @@ class ProbeController {
 
   [[nodiscard]] std::vector<ProbeClusterConfig> Process(
       Timestamp at_time, bool direct_recovery = false,
-      bool recheck_loss_limit = false);
+      bool recheck_loss_limit = false, bool retry_unmeasured_startup = false);
   bool IsLossRecoveryProbe(int id) const {
     return id == loss_recovery_probe_id_ && IsProbeResultValid(id);
   }

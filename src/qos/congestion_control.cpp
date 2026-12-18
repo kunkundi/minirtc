@@ -227,18 +227,28 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
       msg.at_time - last_video_send_ < kDirectFeedbackTimeout &&
       !recent.lost && !last_estimated_fraction_loss_ &&
       encoding_rate_ratio_ >= kMinEncodingRateRatio;
-  const bool recheck_loss_limit =
-      wait_for_video_ && !relay_path_ && recent.packets >= 20 &&
-      recent.lost * 20 <= recent.packets &&
+  const bool drained_direct =
+      wait_for_video_ && !relay_path_ &&
       msg.at_time >= last_feedback_time_ &&
       msg.at_time - last_feedback_time_ < TimeDelta::Millis(100) &&
       msg.at_time - last_video_send_ < TimeDelta::Millis(150) &&
       last_wire_rtt_ <= TimeDelta::Millis(40) &&
       last_wire_rtt_ <= direct_min_rtt_ + kLowQueueDelay &&
-      encoding_rate_ratio_ >= kMinEncodingRateRatio &&
+      encoding_rate_ratio_ >= kMinEncodingRateRatio;
+  const bool recheck_loss_limit =
+      drained_direct && recent.packets >= 20 && recent.lost * 20 <= recent.packets &&
       bandwidth_estimation_->CanRecheckLossLimit();
+  // A full second of uninterrupted low RTT can be elusive on Wi-Fi.
+  // Only an unmeasured startup may use a shorter clean window. Require
+  // fresh, lossless delivery of ordinary video near the current estimate.
+  const bool retry_startup = drained_direct && !start_time_ms &&
+      recent.packets >= 40 && !recent.lost && !last_estimated_fraction_loss_ &&
+      clean_direct_since_.IsFinite() &&
+      msg.at_time - clean_direct_since_ >= TimeDelta::Millis(200) &&
+      acknowledged_bitrate_estimator_->bitrate().value_or(DataRate::Zero()) >=
+          last_loss_based_target_rate_ * 0.8;
   auto probes = probe_controller_->Process(msg.at_time, direct_recovery,
-                                           recheck_loss_limit);
+                                           recheck_loss_limit, retry_startup);
   update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
                                       probes.begin(), probes.end());
 

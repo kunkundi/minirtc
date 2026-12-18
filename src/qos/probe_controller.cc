@@ -561,7 +561,8 @@ bool ProbeController::TimeForAlrProbe(Timestamp at_time) const {
 }
 
 std::vector<ProbeClusterConfig> ProbeController::Process(
-    Timestamp at_time, bool direct_recovery, bool recheck_loss_limit) {
+    Timestamp at_time, bool direct_recovery, bool recheck_loss_limit,
+    bool retry_unmeasured_startup) {
   if (!network_available_ || (require_video_ && !video_started_) ||
       video_paused_ || at_time < probe_hold_until_)
     return {};
@@ -604,11 +605,12 @@ std::vector<ProbeClusterConfig> ProbeController::Process(
       if (!probe.empty()) return probe;
     }
   }
-  // One direct retry needs a full clean feedback window. A valid result
-  // cancels it in OnProbeResult, even if it measured a slow path.
+  // A valid result cancels the one direct retry in OnProbeResult, even if
+  // it measured a slow path. A shorter clean window permits one step only.
   const bool retry_startup = relay_path_
       ? initial_retry_count_ < relay_config_.initial_retry_limit
-      : direct_recovery && initial_retry_count_ == 0 && !settled_lost_ &&
+      : (direct_recovery || retry_unmeasured_startup) &&
+            initial_retry_count_ == 0 && !settled_lost_ &&
             estimated_bitrate_ < initial_probe_rate_ &&
             bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited;
   if (at_time < initial_retry_deadline_ && retry_startup &&
@@ -622,7 +624,7 @@ std::vector<ProbeClusterConfig> ProbeController::Process(
         at_time,
         {std::min(initial_probe_rate_,
                   estimated_bitrate_ * config_.first_exponential_probe_scale)},
-        true);
+        /*probe_further=*/relay_path_ || direct_recovery);
     if (!retry.empty()) {
       ++initial_retry_count_;
       LOG_DEBUG("Retry invalid startup probe: attempt={} target_bitrate_bps={}",
