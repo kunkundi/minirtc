@@ -130,6 +130,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       config.average_bitrate, static_cast<int>(max_bitrate_));
   admission_fps_ = max_fps_ = config.max_frame_rate;
   max_delta_qp_ = kMotionDeltaQp;
+  restore_desktop_buffer_ = false;
   last_input_ms_ = -1;
   idle_signature_.reset();
   // P2 preserves more scrolling text at a given AVC bitrate. Keep P1 for
@@ -144,6 +145,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     if (LoadNvEncodeApi() != 0) return -1;
 #ifdef _WIN32
     const bool resizing = use_directx && directx_ != nullptr;
+    const bool growing = resizing && !directx_->Fits(frame_width_, frame_height_);
     if (use_directx) {
       auto replacement = resizing
           ? directx_->Reopen(frame_width_, frame_height_)
@@ -265,7 +267,16 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       // deadline. The next rate update restores the regular desktop VBV.
       if (resizing) {
         auto& rc = encodeConfig.rcParams;
-        rc.vbvBufferSize = std::max(1u, rc.averageBitRate / 10);
+        // The HEVC resize IDR can overshoot its VBV on dense text. Target
+        // about half the queue deadline, with at least one frame of media.
+        // Restore the normal buffer for motion even if the rate stays flat.
+        restore_desktop_buffer_ = growing && single_pass &&
+            codec_ == VideoCodecType::H265 && config.video_degradation_preference ==
+                MiniRtcVideoDegradationPreferenceBalanced;
+        const uint32_t divisor = restore_desktop_buffer_
+                                     ? std::clamp(max_fps_, 10u, 16u)
+                                     : 10u;
+        rc.vbvBufferSize = std::max(1u, rc.averageBitRate / divisor);
         rc.vbvInitialDelay = rc.vbvBufferSize;
       }
 #endif
@@ -654,7 +665,8 @@ void NvidiaVideoEncoder::UpdateDesktopDetail(const RawFrame& frame, bool key_fra
     idle_signature_.reset();
   }
   last_input_ms_ = now_ms;
-  if (fps != max_fps_ || qp != max_delta_qp_)
+  if (fps != max_fps_ || qp != max_delta_qp_ ||
+      (restore_desktop_buffer_ && !key_frame))
     ReconfigureRate(average_bitrate_, fps, qp);
 }
 
@@ -682,6 +694,7 @@ int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
     average_bitrate_ = bitrate;
     max_fps_ = fps;
     max_delta_qp_ = max_delta_qp;
+    restore_desktop_buffer_ = false;
     return 0;
   } catch (const NVENCException& error) {
     LOG_WARN("NVENC rate reconfiguration failed: {}", error.what());

@@ -156,6 +156,7 @@ class NvidiaVideoEncoder : public MediaCodec {
   uint32_t admission_fps_ = 60;
   static constexpr uint32_t kMotionDeltaQp = 46;
   uint32_t max_delta_qp_ = kMotionDeltaQp;
+  bool restore_desktop_buffer_ = false;
   int64_t last_input_ms_ = -1;
   std::optional<uint64_t> idle_signature_;
   MediaCodecConfig initial_config_;
