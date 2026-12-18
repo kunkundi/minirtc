@@ -24,20 +24,13 @@
 namespace minirtc {
 namespace webrtc {
 
-void CongestionControlFeedbackTracker::ReceivedPacket(
+bool CongestionControlFeedbackTracker::ReceivedPacket(
     const RtpPacketReceived& packet) {
-  int64_t unwrapped_sequence_number =
-      unwrapper_.Unwrap(packet.SequenceNumber());
+  const auto unwrapped_sequence_number = unwrapper_.PeekUnwrap(packet.SequenceNumber());
   if (last_sequence_number_in_feedback_ &&
-      unwrapped_sequence_number < *last_sequence_number_in_feedback_ + 1) {
-    // LOG_INFO(
-    //     "Received packet unordered between feedback. SSRC: {} Seq: {} last "
-    //     "feedback: {}",
-    //     packet.Ssrc(), packet.SequenceNumber(),
-    //     static_cast<uint16_t>(*last_sequence_number_in_feedback_));
-
-    last_sequence_number_in_feedback_ = unwrapped_sequence_number - 1;
-  }
+      unwrapped_sequence_number <= *last_sequence_number_in_feedback_ - kReorderWindow)
+    return false;
+  unwrapper_.Unwrap(packet.SequenceNumber());
   auto it = history_.find(unwrapped_sequence_number);
   if (it == history_.end()) {
     history_.emplace(unwrapped_sequence_number,
@@ -50,6 +43,10 @@ void CongestionControlFeedbackTracker::ReceivedPacket(
       history_.erase(seq_to_remove);
     }
   } else {
+    const bool new_ce = packet.ecn() == EcnMarking::kCe &&
+                        it->second.ecn != EcnMarking::kCe;
+    if (!new_ce && packet.arrival_time() >= it->second.arrival_time)
+      return false;
     if (packet.arrival_time() < it->second.arrival_time) {
       it->second.arrival_time = packet.arrival_time();
       if (it->second.ecn != EcnMarking::kCe) it->second.ecn = packet.ecn();
@@ -60,6 +57,7 @@ void CongestionControlFeedbackTracker::ReceivedPacket(
   }
   packets_.push_back({packet.Ssrc(), unwrapped_sequence_number,
                       packet.arrival_time(), packet.ecn()});
+  return true;
 }
 
 void CongestionControlFeedbackTracker::AddPacketsToFeedback(
@@ -73,14 +71,14 @@ void CongestionControlFeedbackTracker::AddPacketsToFeedback(
               return std::tie(a.unwrapped_sequence_number, a.arrival_time) <
                      std::tie(b.unwrapped_sequence_number, b.arrival_time);
             });
-  if (!last_sequence_number_in_feedback_) {
-    last_sequence_number_in_feedback_ =
-        packets_.front().unwrapped_sequence_number - 1;
-  }
-
+  // Corrections can overlap a prior report but must never rewind its
+  // high-water mark. A correction-only report ends at the last correction.
   auto packet_it = packets_.begin();
-  uint32_t ssrc = packet_it->ssrc;
-  for (int64_t sequence_number = *last_sequence_number_in_feedback_ + 1;
+  const uint32_t ssrc = packet_it->ssrc;
+  int64_t begin = packet_it->unwrapped_sequence_number;
+  if (last_sequence_number_in_feedback_)
+    begin = std::min(begin, *last_sequence_number_in_feedback_ + 1);
+  for (int64_t sequence_number = begin;
        sequence_number <= packets_.back().unwrapped_sequence_number;
        ++sequence_number) {
     // RFC 8888: report the earliest copy, even across overlapping reports.
@@ -106,7 +104,9 @@ void CongestionControlFeedbackTracker::AddPacketsToFeedback(
     packet_feedback.push_back(
         {ssrc, seq, true, offset, ce ? EcnMarking::kCe : first->ecn});
   }
-  last_sequence_number_in_feedback_ = packets_.back().unwrapped_sequence_number;
+  const auto last = packets_.back().unwrapped_sequence_number;
+  last_sequence_number_in_feedback_ =
+      std::max(last_sequence_number_in_feedback_.value_or(last), last);
   packets_.clear();
 }
 
