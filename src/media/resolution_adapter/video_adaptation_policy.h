@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace minirtc {
 
@@ -239,6 +240,28 @@ public:
                                              int64_t target_area) {
     return current_area > 0 && target_area > 0 && target_area < current_area &&
            target_area * 100 <= current_area * kMeaningfulDownscaleAreaPercent;
+  }
+
+  // An integer reduction keeps scrolling glyphs on a repeating sampling
+  // grid. Prefer it only within the existing resize hysteresis, and only
+  // when it still makes a meaningful improvement over the current picture.
+  static std::pair<int, int> PreferIntegerScale(
+      int source_width, int source_height, int64_t current_pixels,
+      int width, int height, int64_t max_pixels) {
+    const int64_t proposed = int64_t(width) * height;
+    if (proposed <= current_pixels || proposed > max_pixels) return {width, height};
+    for (int divisor : {2, 3, 4}) {
+      if (source_width % (2 * divisor) || source_height % (2 * divisor))
+        continue;
+      const int w = source_width / divisor, h = source_height / divisor;
+      const int64_t pixels = int64_t(w) * h;
+      if (pixels <= max_pixels &&
+          IsMeaningfulBandwidthDownscale(pixels, current_pixels) &&
+          !IsMeaningfulBandwidthDownscale(std::max(pixels, proposed),
+                                          std::min(pixels, proposed)))
+        return {w, h};
+    }
+    return {width, height};
   }
 
   static bool ShouldApplyBandwidthResolutionDowngrade(

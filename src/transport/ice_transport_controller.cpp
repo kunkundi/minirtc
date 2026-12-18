@@ -1125,6 +1125,30 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       const bool startup_keyframe =
           PrepareStartupKeyframe(context, frame_bitrate, &force_i_frame);
 
+      // A still screen can take a second to supply the requested refresh.
+      // If pacing tightened meanwhile, keep sending deltas at the proven
+      // size instead of discarding an oversized IDR and forcing another.
+      if (context->resolution_upgrade_probe_static && paced_sender_ &&
+          resolution_adapter_->IsHighDetailBalancedHevc()) {
+        const auto& last = context->last_sent_keyframe;
+        const int64_t pixels = int64_t(context->resolution_upgrade_probe_target_width) *
+                               context->resolution_upgrade_probe_target_height;
+        const size_t budget = std::min(context->regular_keyframe_size_budget_bytes,
+                                       RemainingFrameBudget(paced_sender_->GetVideoBacklog()));
+        if (last && last->expires_ms > now_ms &&
+            last->projected_bytes * pixels > double(budget) * last->width * last->height) {
+          context->target_width = context->resolution_upgrade_probe_base_width;
+          context->target_height = context->resolution_upgrade_probe_base_height;
+          context->ClearResolutionUpgradeProbe();
+          // No refresh went on the wire. Reconfirm the available budget
+          // without imposing the full interval between delivered IDRs.
+          context->last_static_detail_refresh_ms = -1;
+          context->next_resolution_upgrade_probe_ms =
+              now_ms + VideoAdaptationPolicy::kBandwidthMappingIncreaseStabilityMs;
+          LOG_DEBUG("Defer still desktop resize: channel={} budget={}", channel_name, budget);
+        }
+      }
+
       // For high-detail HEVC, try the working size. The encoded IDR's actual
       // bytes decide its retry size below; a transient estimate alone should
       // not downscale all subsequent desktop frames.
@@ -2232,12 +2256,19 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         probe_window_ready && !insufficient_samples &&
         context->normalized_qp_ewma > rollback_qp;
 
-    // An IDR can consume most of the encoder's VBV budget. Give a fast
-    // trial one normal observation window to recover, without relaxing QP.
+    // A pause can consume the observation window while the resize IDR
+    // still dominates the average. If HEVC deltas have recovered, allow
+    // up to one balanced second of samples, without relaxing the QP limit.
     if (screen_content && context->resolution_upgrade_probe_fast &&
         probe_qp_too_high && !probe_send_pressure && !insufficient_bitrate &&
-        !probe_backlogged && probe_duration_ms < kNormalUpgradeProbeMs) {
-      return;
+        !probe_backlogged) {
+      const bool qp_recovering =
+          resolution_adapter_->IsHighDetailBalancedHevc() && usable_qp &&
+          context->last_encoder_quality_stats.NormalizedQp() <= rollback_qp &&
+          context->resolution_upgrade_probe_sample_count <
+              VideoAdaptationPolicy::kBalancedFrameRate &&
+          probe_duration_ms < kUpgradeProbeSampleWaitMs;
+      if (probe_duration_ms < kNormalUpgradeProbeMs || qp_recovering) return;
     }
 
     if (probe_start_timed_out || probe_send_pressure || insufficient_bitrate ||
@@ -2464,7 +2495,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       // Keep the tighter bound after an oversized keyframe.
       if (context->keyframe_limited_upgrade) {
         std::tie(nw, nh) = FitVideoResolution(nw, nh, bw * 3 / 2, bh * 3 / 2);
-      } else if (initial_fast_recovery) {
+      } else if (initial_fast_recovery ||
+                 (late_native_recovery && resolution_adapter_->IsHighDetailBalancedHevc())) {
         std::tie(nw, nh) = FitVideoResolution(nw, nh, bw * 2, bh * 2);
       }
     }
@@ -2529,6 +2561,23 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         const auto lower = resolution_adapter_->GetNextLowerResolution(
             nw, nh, context->source_width, context->source_height);
         std::tie(nw, nh) = lower.first > next_step.first ? lower : next_step;
+      }
+      if (resolution_adapter_->IsHighDetailBalancedHevc() && !keyframe_recovery &&
+          !quiet_probe && !video_resolution_width_ && !video_resolution_height_) {
+        // Respect both the confirmed ceiling and the current allocation.
+        // Never enlarge a step already limited by a failed refresh.
+        const int64_t max_pixels = context->keyframe_limited_upgrade
+            ? int64_t(nw) * nh
+            : std::min({int64_t(budget_width) * budget_height, int64_t(bw) * bh * 4,
+                        int64_t(*context->mapped_target_width) * *context->mapped_target_height});
+        const auto [w, h] = VideoAdaptationPolicy::PreferIntegerScale(
+            context->source_width, context->source_height, int64_t(bw) * bh,
+            nw, nh, max_pixels);
+        if ((w != nw || h != nh) && fits(w, h)) {
+          LOG_DEBUG("Prefer integer desktop scale: {}x{} -> {}x{}", nw, nh, w, h);
+          nw = w;
+          nh = h;
+        }
       }
     }
     if (nw * nh <= bw * bh) {
@@ -4787,6 +4836,12 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
             }
             std::tie(width, height) = FitVideoResolution(
                 source_width, source_height, width, height, context->encoder_limits, pixels);
+            if (resolution_adapter_->IsHighDetailBalancedHevc() &&
+                !video_resolution_width_ && !video_resolution_height_) {
+              std::tie(width, height) = VideoAdaptationPolicy::PreferIntegerScale(
+                  source_width, source_height, int64_t(bw) * bh,
+                  width, height, int64_t(width) * height);
+            }
             const int resume_fps =
                 VideoAdaptationPolicy::ReferenceFrameRate(media_config_.max_frame_rate);
             while (width > context->target_width.value_or(source_width) &&
