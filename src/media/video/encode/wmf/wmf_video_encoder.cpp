@@ -1448,6 +1448,12 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     const bool keep_reference = CanKeepDesktopReference();
     const bool bitrate_restart = ShouldRestartForBitrate(keep_reference);
     bool change_fps = !keep_reference && ShouldChangeFrameRate(bitrate_restart);
+    // An optional detail delta must not reopen the MFT or consume an IDR.
+    if (raw.IsDetailRepeat() &&
+        (bitrate_restart || change_fps || reconfigure_ || force_idr_ || standby_status_.valid() ||
+         sequence_ % config_.key_frame_interval == 0 ||
+         raw.Width() != static_cast<uint32_t>(config_.init_width) ||
+         raw.Height() != static_cast<uint32_t>(config_.init_height))) return S_FALSE;
     // A nominal cadence change also restarts a read-only encoder. Do not
     // bypass the restart cooldown while recovering from a transient dip.
     if (change_fps && !bitrate_restart && bitrate_read_only_ && !force_idr_ &&
@@ -1536,8 +1542,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       submission_fps = update_fps;
     const auto timing = sample_clock_.Next(
         raw.CapturedTimestamp(), clock_->CurrentTimeUs(),
-        std::min(input_frame_rate_, submission_fps > 0 ? submission_fps
-                                                        : config_.max_frame_rate));
+        std::min(raw.IsDetailRepeat() ? std::min(input_frame_rate_, 15) : input_frame_rate_,
+                 submission_fps > 0 ? submission_fps : config_.max_frame_rate));
     if (preparing && standby_status_.valid() && config_.init_bitrate < streaming_bitrate_) {
       // During a downshift the old MFT still spends its old per-picture budget.
       // Space its frames out until the lower-rate stream is ready.

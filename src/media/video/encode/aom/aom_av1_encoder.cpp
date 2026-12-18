@@ -285,6 +285,8 @@ int AomAv1Encoder::Encode(
   frame_for_encode_->stride[AOM_PLANE_U] = raw_frame.Width();
   frame_for_encode_->stride[AOM_PLANE_V] = 0;
 
+  if (raw_frame.IsDetailRepeat() &&
+      (force_i_frame_.load() || seq_ % key_frame_interval_ == 0)) return 0;
   const bool key = force_i_frame_.exchange(false) ||
                    seq_ % key_frame_interval_ == 0;
   ++seq_;

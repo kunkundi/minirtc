@@ -606,6 +606,11 @@ AndroidMediaCodec::Result AndroidMediaCodec::Encode(
   std::lock_guard<std::mutex> lock(mutex_);
   if (!encoder_ || !IsValidSize(frame.Width(), frame.Height()))
     return Result::InvalidInput;
+  // A detail repeat must not reconfigure the codec or wait behind
+  // normal captures for an input buffer.
+  if (frame.IsDetailRepeat() &&
+      (!state_ || width_ != int(frame.Width()) || height_ != int(frame.Height())))
+    return Result::Ok;
   if ((!state_ || width_ != int(frame.Width()) ||
        height_ != int(frame.Height())) &&
       !Configure(frame.Width(), frame.Height())) {
@@ -618,7 +623,10 @@ AndroidMediaCodec::Result AndroidMediaCodec::Encode(
     const size_t size = size_t(width_) * height_ * 3 / 2;
     if (!frame.Buffer() || frame.Size() < size) return Result::InvalidInput;
     if (!s.failed) {
-      const ssize_t index = AMediaCodec_dequeueInputBuffer(s.codec, 10000);
+      const ssize_t index =
+          AMediaCodec_dequeueInputBuffer(s.codec, frame.IsDetailRepeat() ? 0 : 10000);
+      if (frame.IsDetailRepeat() && index == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
+        return Result::Ok;
       if (index >= 0) {
         size_t capacity = 0;
         auto* input = AMediaCodec_getInputBuffer(s.codec, index, &capacity);

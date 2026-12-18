@@ -289,6 +289,7 @@ int OpenH264Encoder::Encode(
   Nv12ToI420((unsigned char*)raw_frame.Buffer(), raw_frame.Width(),
              raw_frame.Height(), yuv420p_frame_);
 
+  if (raw_frame.IsDetailRepeat() && seq_ % key_frame_interval_ == 0) return 0;
   if (0 == seq_++ % key_frame_interval_) {
     if (ForceIdr() != 0) {
       LOG_ERROR("Failed to request OpenH264 IDR frame");

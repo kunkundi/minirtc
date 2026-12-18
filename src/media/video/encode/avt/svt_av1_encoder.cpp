@@ -214,6 +214,8 @@ int SvtAv1Encoder::Encode(
   bool key_frame = force_idr_ ||
                    (key_frame_interval_ > 0 && seq_ % key_frame_interval_ == 0);
 
+  if (key_frame && raw_frame.IsDetailRepeat()) return 0;
+
   // SVT 3.0.2 copies RATE_CHANGE_EVENT during send_picture and applies it
   // only on a key frame. Coalesce requests between key frames.
   SvtAv1RateInfo rate_info{};

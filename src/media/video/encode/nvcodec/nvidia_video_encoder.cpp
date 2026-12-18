@@ -422,6 +422,7 @@ int NvidiaVideoEncoder::Encode(
       native && !SupportsNativeFrameInput(native->type)) {
     RawFrame cpu(*native);
     cpu.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
+    cpu.SetDetailRepeat(raw_frame.IsDetailRepeat());
     if (!cpu.MaterializeNativeFrame()) return -1;
     return Encode(cpu, std::move(on_encoded_image));
   }
@@ -504,6 +505,7 @@ int NvidiaVideoEncoder::EncodeHardware(
   }
 
   const bool key_frame = next_frame_is_key_ || seq_ % key_frame_interval_ == 0;
+  if (key_frame && raw_frame.IsDetailRepeat()) return 0;
   if (UsesDesktopFrameBudget()) UpdateDesktopDetail(raw_frame, key_frame);
   const VideoFrameType frame_type =
       key_frame ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta;
@@ -676,11 +678,14 @@ void NvidiaVideoEncoder::UpdateDesktopDetail(const RawFrame& frame, bool key_fra
         encoded_packets_.back().size() <= average_bitrate_ / (8 * budget_fps))
       qp = 40;
   }
-  if (can_refine && frame.IsDetailRepeat() && UsesBalancedDesktopHevc()) {
+  if (can_refine && frame.IsDetailRepeat() &&
+      initial_config_.UseDesktopRealtimeRateControl() &&
+      initial_config_.video_degradation_preference ==
+          MiniRtcVideoDegradationPreferenceBalanced) {
     // The transport has verified both silence and spare capacity. Restore
     // motion settings on the very next real capture.
     fps = std::min(fps, 15u);
-    qp = 38;
+    qp = codec_ == VideoCodecType::H264 ? 40 : 38;
     idle_signature_.reset();
   } else if (can_refine && interval_ms >= 500) {
     // A static screen gets only one repeat per second. Verify it is

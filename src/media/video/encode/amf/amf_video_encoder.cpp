@@ -227,6 +227,9 @@ class AmfVideoEncoder final : public MediaCodec {
       if (!raw.Buffer() || !GetNv12FrameSize(raw.Width(), raw.Height(), &bytes) || raw.Size() < bytes)
         return -1;
     }
+    if (raw.IsDetailRepeat() &&
+        (force_idr_ || frame_number_ % config_.key_frame_interval == 0 ||
+         !component_ || size_ != std::make_pair(width, height))) return 0;
     if (!EnsureConfigured(width, height)) return -1;
     amf::AMFSurfacePtr surface;
     if (!FillSurface(raw, surface)) {
@@ -234,7 +237,9 @@ class AmfVideoEncoder final : public MediaCodec {
       if (!raw.NativeFrame()) return FailEncoder("CPU frame upload failed");
       return -1;
     }
-    const auto timing = sample_clock_.Next(raw.CapturedTimestamp(), clock_->CurrentTimeUs(), frame_rate_);
+    const auto timing = sample_clock_.Next(raw.CapturedTimestamp(), clock_->CurrentTimeUs(),
+                                           raw.IsDetailRepeat() ? std::min(frame_rate_, 15)
+                                                                : frame_rate_);
     surface->SetPts(timing.time_100ns);
     surface->SetDuration(timing.duration_100ns);
     const bool key_requested = force_idr_ || frame_number_ % config_.key_frame_interval == 0;

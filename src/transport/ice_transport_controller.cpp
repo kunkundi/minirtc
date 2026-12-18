@@ -941,9 +941,9 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   // The Windows capturers offer a final update ~67 ms after motion.
   // Do not retain a surface per full-rate input or repeat idle keepalives.
   const bool candidate = gap_ms >= 45 && gap_ms <= 250 &&
-      video_codec_type_ == VideoCodecType::H265 &&
-      media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
-      media_config_.desktop_realtime_rate_control;
+      media_config_.UseDesktopRealtimeRateControl() &&
+      (video_codec_type_ == VideoCodecType::H265 ||
+       resolution_adapter_->IsBalancedDesktop());
   return QueueVideoLocked(channel_name, context, video_frame, native_frame,
                           candidate ? 2 : 0);
 }
@@ -962,7 +962,7 @@ int IceTransportController::MaxUpgradePixels(const StreamContext& context,
 void IceTransportController::MaybeRefreshDesktopDetail() {
   // Called on the congestion-control queue. Share its 25 ms tick instead
   // of scheduling delayed work or retaining frames in timer callbacks.
-  if (video_codec_type_ != VideoCodecType::H265 || !paced_sender_) return;
+  if (!paced_sender_) return;
   std::unique_lock lock(stream_senders_mutex_, std::try_to_lock);
   if (!lock.owns_lock()) return;
   const auto now = clock_->CurrentTimeMs();
@@ -971,6 +971,12 @@ void IceTransportController::MaybeRefreshDesktopDetail() {
         now < context->detail_refresh->due_ms) continue;
     const auto& refresh = *context->detail_refresh;
     const auto& quality = context->last_encoder_quality_stats;
+    const auto profile = resolution_adapter_->Profile();
+    const bool average = quality.HasQp() && quality.is_average_qp;
+    // A slice/sample QP is only a hint. With no whole-frame feedback
+    // allow a single attempt after a longer silence, never a repeat train.
+    const int64_t due_ms = refresh.due_ms + (!average && !refresh.resize ? 50 : 0);
+    if (now < due_ms) continue;
     const auto backlog = paced_sender_->GetVideoBacklog();
     const auto budget = context->desired_target_bitrate.value_or(0);
     // Ordinary deltas provide a size estimate. For a resize, wait for
@@ -981,15 +987,24 @@ void IceTransportController::MaybeRefreshDesktopDetail() {
         context->last_sent_keyframe &&
         context->last_sent_keyframe->width == refresh.resolution.first &&
         context->last_sent_keyframe->height == refresh.resolution.second &&
-        context->last_sent_keyframe->projected_bytes <= budget / (8 * 5) &&
-        quality.qp > 38;
+        context->last_sent_keyframe->projected_bytes <= budget / (8 * 5);
     const bool refine_delta = context->last_delta_bytes > 0 && budget > 0 &&
         context->last_delta_bytes <= static_cast<size_t>(budget / (8 * 15));
+    // Some backends (notably HEVC VideoToolbox and AV1 hardware) have
+    // no comparable QP. Only spend spare capacity on a substantial change
+    // under a constrained rate. Tiny keepalives need no refinement.
+    const bool needs_detail = quality.HasQp()
+        ? quality.NormalizedQp() > (refine_resize ? profile.resize_qp :
+                                   average ? profile.upgrade_qp : profile.rollback_qp)
+        : budget > 0 && budget < resolution_adapter_->MaxMediaBitrate(
+              refresh.resolution.first, refresh.resolution.second) / 2 &&
+          (refine_resize ? context->last_sent_keyframe->projected_bytes >= budget / (8 * 30)
+                         : context->last_delta_bytes >= static_cast<size_t>(budget / (8 * 120)));
     // The encoded timestamp ties the QP to this exact admitted capture.
     const bool allowed = !video_send_paused_ && !context->encode_frame_queued &&
         !context->detail_repeat_queued &&
         refresh.generation == context->video_settings_generation &&
-        now - refresh.due_ms < 75 &&
+        now - due_ms < 75 &&
         refresh.frame.CapturedTimestamp() == context->last_frame_capture_us &&
         refresh.resolution == context->FittedTarget(
             resolution_adapter_->GetMaxPixelsForQuality()) &&
@@ -998,9 +1013,7 @@ void IceTransportController::MaybeRefreshDesktopDetail() {
         cwnd_reduce_ratio_ <= 0.01 && backlog.remaining <= TimeDelta::Millis(10) &&
         !backlog.keyframe_ssrc && budget > 0 && (refine_resize || refine_delta) &&
         context->admission_frame_rate.value_or(media_config_.max_frame_rate) >= 10 &&
-        quality.HasQp() && quality.is_average_qp &&
-        quality.NormalizedQp() > kMaxNormalizedQpForUpgrade &&
-        video_network_estimate_ &&
+        needs_detail && video_network_estimate_ &&
         video_network_estimate_->loss_rate_ratio <=
             VideoAdaptationPolicy::kStaticContentMaxLossRate &&
         video_network_estimate_->round_trip_time <=
@@ -1010,7 +1023,7 @@ void IceTransportController::MaybeRefreshDesktopDetail() {
       continue;
     }
     // Reuse normal admission, rate control and pacing. Never force an IDR.
-    const int left = refresh.remaining - 1;
+    const int left = average ? refresh.remaining - 1 : 0;
     QueueVideoLocked(name, context, nullptr, nullptr, left);
     if (context->detail_refresh && context->detail_refresh->due_ms <= now)
       context->detail_refresh.reset();
@@ -1303,7 +1316,7 @@ int IceTransportController::QueueVideoLocked(
         (target_resolution.first != last->width || target_resolution.second != last->height) &&
         (!context->resolution_upgrade_probe_active || context->resolution_upgrade_probe_static) &&
         media_config_.desktop_realtime_rate_control &&
-        resolution_adapter_->IsHighDetailBalancedHevc();
+        resolution_adapter_->IsHighDetailBalancedDesktop();
     if (resize || (remaining_refreshes > 0 && !source_changed && !force_i_frame)) {
       context->detail_refresh.emplace(StreamContext::DetailRefresh{
           raw_frame, now_ms + (resize ? 150 : 100), settings_generation, target_resolution,
@@ -1474,9 +1487,11 @@ int IceTransportController::QueueVideoLocked(
         context->video_rate_control.OnEncoderInput(input_time_ms);
         // Publish a new budget ceiling before its first encode, including an
         // IDR. Waiting for a measured cadence leaves rate control at the old FPS.
-        input_frame_rate = context->encoder_input_cadence.Observe(
-            input_time_ms, self->media_config_.max_frame_rate,
-            context->admission_frame_rate);
+        if (!repeat) {
+          input_frame_rate = context->encoder_input_cadence.Observe(
+              input_time_ms, self->media_config_.max_frame_rate,
+              context->admission_frame_rate);
+        }
         // A 1 fps idle measurement gives VideoToolbox a full second of bits
         // per picture when motion resumes. The resulting drops can keep the
         // measured rate low even as capture returns to full speed.
