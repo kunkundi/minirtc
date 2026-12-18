@@ -2394,8 +2394,19 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           int64_t(context->resolution_upgrade_probe_target_width) *
               context->resolution_upgrade_probe_target_height;
     }
+    // Opening the new AV1 sequence can delay one queued input. At fewer
+    // than 20 samples that single wait is the entire P95. Let the trial
+    // collect the remaining samples, but retain all sustained pressure gates.
+    const bool isolated_av1_setup_delay =
+        video_codec_type_ == VideoCodecType::AV1 && resolution_adapter_->IsBalancedDesktop() &&
+        measurement_started && late_frames == 1 &&
+        first_late_ms >= context->resolution_upgrade_probe_measurement_started_ms &&
+        first_late_ms - context->resolution_upgrade_probe_measurement_started_ms <=
+            kCriticalQueueBacklogSustainMs &&
+        !frame_health.encode_queue_drop_high;
     const bool probe_backlogged =
-        (probe_window_ready && encode_pressure) || sustained_high_encode_queue_drop ||
+        (probe_window_ready && encode_pressure && !isolated_av1_setup_delay) ||
+        sustained_high_encode_queue_drop ||
         sustained_encode_backlog || sustained_severe_encode_backlog ||
         sustained_critical_encode_backlog ||
         (startup_critical_encode_backlog && probe_duration_ms >= kDowngradeCooldownMs);
