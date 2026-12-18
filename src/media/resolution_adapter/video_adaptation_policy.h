@@ -24,10 +24,12 @@ public:
     bool capture_frame_rate_low = false;
     bool pacer_rejection_high = false;
     bool encode_queue_drop_high = false;
+    bool rate_control_drop_high = false;
 
     bool Any() const {
       return encoded_frame_rate_low || capture_frame_rate_low ||
-             pacer_rejection_high || encode_queue_drop_high;
+             pacer_rejection_high || encode_queue_drop_high ||
+             rate_control_drop_high;
     }
   };
 
@@ -50,35 +52,40 @@ public:
   static constexpr int kMeaningfulDownscaleAreaPercent = 80;
   static constexpr int kPacerRejectionThresholdPercent = 10;
   static constexpr int kEncodeQueueDropThresholdPercent = 5;
+  // A resize needs spare capacity. Apply the same loss tolerance before
+  // and during a trial, counting only explicit rate-control decisions.
+  static constexpr int kRateControlDropThresholdPercent = 10;
   static constexpr int kMinimumPacerAdmissionSamples = 15;
   static constexpr size_t kLowFrameRateWindowCount = 3;
   static constexpr size_t kLowFrameRateRequiredWindows = 2;
   static constexpr int kBalancedFrameRate = 30;
+  static constexpr int kBalancedMinimumFrameRate = 15;
 
-  static int MinimumFrameRate(int configured_frame_rate,
-                              bool balanced = false) {
-    if (balanced) return std::min(configured_frame_rate, kBalancedFrameRate);
-    return configured_frame_rate <= 30 ? configured_frame_rate * 5 / 6
-                                       : configured_frame_rate * 3 / 4;
+  // Step once per completed observation window. Zero means the ordinary
+  // bandwidth limit applies. Hold between the low and high QP thresholds.
+  static int QualityFrameRateLimit(int current_fps, int limit, float qp,
+                                   bool h264, bool healthy_queues) {
+    if (qp < 0) return 0;
+    const float high = h264 ? 37.0f / 51 : 0.68f;
+    const float low = h264 ? 34.0f / 51 : 0.60f;
+    if (qp > high) {
+      if (current_fps > kBalancedFrameRate) return kBalancedFrameRate;
+      if (current_fps > 24) return 24;
+      if (current_fps > 20) return 20;
+      return kBalancedMinimumFrameRate;
+    }
+    if (limit && healthy_queues && current_fps >= limit && qp <= low) {
+      if (limit < 20) return 20;
+      if (limit < 24) return 24;
+      if (limit < kBalancedFrameRate) return kBalancedFrameRate;
+      return 0;
+    }
+    return limit;
   }
 
-  static int UpgradeFrameRate(int configured_frame_rate,
-                              bool balanced = false) {
-    // Balanced mode trades output above 30 fps for spatial detail.
-    if (balanced) return std::min(configured_frame_rate, kBalancedFrameRate);
-    // Keep substantially more headroom than the downgrade floor before
-    // probing a higher spatial rung. A 60 fps stream that only just reaches
-    // 45 fps at the lower resolution is very likely to fall below the floor
-    // immediately after an upgrade.
-    return configured_frame_rate <= 30 ? configured_frame_rate * 14 / 15
-                                       : configured_frame_rate * 11 / 12;
-  }
-
-  static bool IsUpgradeFrameRateHealthy(int configured_frame_rate,
-                                        int measured_frame_rate,
-                                        bool balanced = false) {
-    return measured_frame_rate >=
-           UpgradeFrameRate(configured_frame_rate, balanced);
+  // Used for queue deadlines and diagnostics, not upgrade eligibility.
+  static int ReferenceFrameRate(int configured_frame_rate) {
+    return std::min(configured_frame_rate, kBalancedFrameRate);
   }
 
   static int FrameRateForWindow(uint64_t frames, int64_t duration_ms) {
@@ -86,26 +93,15 @@ public:
     return static_cast<int>((frames * 1000 + duration_ms / 2) / duration_ms);
   }
 
-  static int RequiredUpgradeFrameRate(int nominal_rate, bool balanced_screen,
-                                      uint64_t capture_frames,
-                                      int64_t duration_ms) {
-    const int capture_rate = FrameRateForWindow(capture_frames, duration_ms);
-    if (!balanced_screen || capture_rate <= 0 || capture_rate >= nominal_rate)
-      return nominal_rate;
-    // An on-demand desktop may supply fewer frames than the nominal floor.
-    // One captured frame can still be in flight at the window boundary.
-    return std::max(1, FrameRateForWindow(capture_frames - 1, duration_ms));
-  }
-
   static size_t CountLowFrameRateWindows(
       int configured_frame_rate,
       const std::array<int, kLowFrameRateWindowCount>& frame_rates,
-      size_t valid_window_count, bool balanced = false) {
+      size_t valid_window_count) {
     const size_t count =
         valid_window_count < frame_rates.size() ? valid_window_count
                                                  : frame_rates.size();
     const int minimum_frame_rate =
-        MinimumFrameRate(configured_frame_rate, balanced);
+        ReferenceFrameRate(configured_frame_rate);
     size_t low_window_count = 0;
     for (size_t i = 0; i < count; ++i) {
       if (frame_rates[i] < minimum_frame_rate) {
@@ -118,44 +114,19 @@ public:
   static bool IsEncodedFrameRatePersistentlyLow(
       int configured_frame_rate,
       const std::array<int, kLowFrameRateWindowCount>& frame_rates,
-      size_t valid_window_count, bool balanced = false) {
+      size_t valid_window_count) {
     return valid_window_count >= kLowFrameRateWindowCount &&
            CountLowFrameRateWindows(configured_frame_rate, frame_rates,
-                                    valid_window_count,
-                                    balanced) >= kLowFrameRateRequiredWindows;
-  }
-
-  static bool IsCaptureLimited(int configured_frame_rate,
-                               bool admission_metrics_ready,
-                               int capture_frame_rate, int encoded_frame_rate,
-                               bool balanced = false) {
-    // The independently sampled one-second windows can differ by 1-2 frames.
-    // If encoding keeps up with a slow source, reducing encoded dimensions
-    // cannot create the missing input frames.
-    constexpr int kFrameRateMeasurementTolerance = 2;
-    return admission_metrics_ready && capture_frame_rate > 0 &&
-           capture_frame_rate <
-               MinimumFrameRate(configured_frame_rate, balanced) &&
-           encoded_frame_rate + kFrameRateMeasurementTolerance >=
-               capture_frame_rate;
-  }
-
-  static bool ShouldDowngradeForFrameHealth(
-      bool sustained_low_encoded_frame_rate, bool capture_limited,
-      bool sustained_pacer_rejection, bool sustained_encode_queue_drop) {
-    // Low capture FPS alone cannot be fixed by scaling after capture. Keep
-    // responding to real queue/network pressure even when the source is slow.
-    return (sustained_low_encoded_frame_rate && !capture_limited) ||
-           sustained_pacer_rejection || sustained_encode_queue_drop;
+                                    valid_window_count) >= kLowFrameRateRequiredWindows;
   }
 
   static FrameHealthSignals EvaluateFrameHealth(
       int configured_frame_rate, bool encoded_frame_rate_persistently_low,
       bool admission_metrics_ready, int capture_frame_rate,
       uint64_t capture_samples, uint64_t pacer_rejected_samples,
-      uint64_t encode_queue_dropped_samples, bool balanced = false) {
+      uint64_t encode_queue_dropped_samples, uint64_t rate_control_drops) {
     const int minimum_frame_rate =
-        MinimumFrameRate(configured_frame_rate, balanced);
+        ReferenceFrameRate(configured_frame_rate);
     FrameHealthSignals signals;
     signals.encoded_frame_rate_low = encoded_frame_rate_persistently_low;
     signals.capture_frame_rate_low =
@@ -170,6 +141,11 @@ public:
         capture_samples >= kMinimumPacerAdmissionSamples &&
         encode_queue_dropped_samples * 100 >=
             capture_samples * kEncodeQueueDropThresholdPercent;
+    signals.rate_control_drop_high =
+        admission_metrics_ready &&
+        capture_samples >= kMinimumPacerAdmissionSamples &&
+        rate_control_drops * 100 >=
+            capture_samples * kRateControlDropThresholdPercent;
     return signals;
   }
 

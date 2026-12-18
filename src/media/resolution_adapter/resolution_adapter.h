@@ -53,6 +53,7 @@ class ResolutionAdapter {
   int GetMaxPixelsForQuality() const;
   int FrameRateForBudget(int media_bps, int width, int height, int previous_fps,
                          int affordable_delta_fps = 0) const;
+  int MinimumMediaBitrate() const;
   int MaxMediaBitrate(int width, int height) const;
   bool IsHighDetailBalancedHevc() const;
 
@@ -68,6 +69,7 @@ class ResolutionAdapter {
   }
 
  private:
+  int BalancedCadenceFloor() const;
   std::vector<ResolutionBitrateLimits> GetBitrateLimits(int fps) const;
   int ScreenMotionBudget(double recommended_kbps_60, int pixels, int fps) const;
   std::vector<uint8_t> tmp_buffer_;

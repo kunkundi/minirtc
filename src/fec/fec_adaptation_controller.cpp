@@ -216,19 +216,42 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
   return current_;
 }
 
+namespace {
+constexpr int kMaxWireBps = 1'000'000'000;
+
+double SourceRatio(double ratio) {
+  return std::isfinite(ratio) ? std::clamp(ratio, 0.0, 0.25) : 0;
+}
+
+double PayloadFraction(double fraction) {
+  return std::isfinite(fraction) ? std::clamp(fraction, 0.05, 1.0) : 0.94;
+}
+
+double MediaFraction(double ratio, double measured) {
+  const double protection = std::max(std::isfinite(measured) ? measured : 0.0,
+                                     ratio / (1 + ratio));
+  return 1 - std::min(protection, 0.5);
+}
+}  // namespace
+
+int MaxWireBitrateForMedia(int media_bps, const FecProtectionConfig &config,
+                           double fraction, double measured_protection_fraction) {
+  const double media = std::ceil(std::max(0, media_bps) / PayloadFraction(fraction));
+  const double wire = std::ceil(media / MediaFraction(
+      SourceRatio(config.source_ratio), measured_protection_fraction));
+  return static_cast<int>(std::min<double>(wire, kMaxWireBps));
+}
+
 FecProtectionConfig AllocateFecBudget(FecProtectionConfig c, int64_t bps,
                                       double fraction,
                                       double measured_protection_fraction) {
-  bps = std::clamp<int64_t>(bps, 0, 1000000000);
-  c.source_ratio =
-      std::isfinite(c.source_ratio) ? std::clamp(c.source_ratio, 0.0, 0.25) : 0;
-  fraction = std::isfinite(fraction) ? std::clamp(fraction, 0.05, 1.0) : 0.94;
-  const double protection = std::clamp(
-      std::max(std::isfinite(measured_protection_fraction)
-                   ? measured_protection_fraction : 0.0,
-               c.source_ratio / (1 + c.source_ratio)), 0.0, 0.5);
+  bps = std::clamp<int64_t>(bps, 0, kMaxWireBps);
+  c.source_ratio = SourceRatio(c.source_ratio);
+  fraction = PayloadFraction(fraction);
+  const double media_fraction =
+      MediaFraction(c.source_ratio, measured_protection_fraction);
   const int64_t media = std::max(bps - bps / 2,
-                               static_cast<int64_t>(bps * (1 - protection)));
+                               static_cast<int64_t>(bps * media_fraction));
   // Keep the requested FEC/source ratio inside the combined allowance. The
   // remaining measured protection cost is reserved for retransmissions.
   c.fec_bitrate_bps = std::min<int64_t>(bps - media,

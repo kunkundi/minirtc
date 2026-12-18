@@ -110,6 +110,11 @@ FecProtectionConfig AllocateFecBudget(FecProtectionConfig config,
                                       double payload_fraction,
                                       double measured_protection_fraction = 0);
 
+// Convert a payload ceiling to a wire budget using the same costs as above.
+int MaxWireBitrateForMedia(int media_bps, const FecProtectionConfig &config,
+                           double payload_fraction,
+                           double measured_protection_fraction);
+
 // A bounded time budget shared by all repair streams in one pacer. No refund
 // for failed/dropped sends: this avoids feedback-driven retransmission bursts.
 class FecRateBudget {

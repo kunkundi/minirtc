@@ -82,15 +82,10 @@ void DataChannelTransport::SetVideoConfig(
       media_handler_->Budget().video_bps;
   media_config_.min_bitrate = 16000;
   media_config_.audio_fec_enabled = true;
-  // Quality priority lets large desktop updates drain while capture is paused.
-  media_handler_->SetFrameDeadline(
-      video_degradation_preference ==
-              MiniRtcVideoDegradationPreferenceMaintainResolution
-          ? 1000
-          : 250);
+  media_handler_->SetFrameDeadline(250);
   resolution_adapter_ = std::make_unique<ResolutionAdapter>(
       video_quality, media_config_.max_frame_rate, video_content_type,
-      video_degradation_preference);
+      media_config_.video_degradation_preference);
 }
 
 int DataChannelTransport::UpdateVideoSettings(
@@ -147,10 +142,7 @@ int DataChannelTransport::UpdateVideoSettings(
           if (self->shutdown_) return -1;
           self->media_config_ = config;
           self->video_quality_ = quality;
-          self->media_handler_->SetFrameDeadline(
-              preference == MiniRtcVideoDegradationPreferenceMaintainResolution
-                  ? 1000
-                  : 250);
+          self->media_handler_->SetFrameDeadline(250);
           for (auto& [stream, codec] : encoders) {
             stream->codec_.swap(codec);
             stream->applied_bitrate_ = stream->requested_frame_rate_ = 0;
@@ -315,12 +307,16 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
         raw_frame.Width(), raw_frame.Height(), keep_resolution);
     const auto preference = self->media_config_.video_degradation_preference;
     self->resolution_adapter_->SetPreferences(self->video_quality_, fps_limit, preference);
-    // Price the largest frame this stream can display at its cadence floor.
+    // Price the current picture, bounded by any new receiver limits.
     const auto budget_size = stream->video_limits_.Resolution(
         raw_frame.Width(), raw_frame.Height(), 1, codec->GetEncoderResolutionLimits(),
         self->resolution_adapter_->GetMaxPixelsForQuality());
     const int network_fps = self->resolution_adapter_->FrameRateForBudget(
-        budget.video_bps, budget_size.first, budget_size.second,
+        budget.video_bps,
+        stream->adapted_width_ > 0 ? std::min(stream->adapted_width_, budget_size.first)
+                                   : budget_size.first,
+        stream->adapted_height_ > 0 ? std::min(stream->adapted_height_, budget_size.second)
+                                    : budget_size.second,
         stream->network_frame_rate_);
     stream->network_frame_rate_ = network_fps;
     const int effective_fps = keep_resolution

@@ -699,7 +699,7 @@ PacedSender::VideoBacklog PacedSender::GetVideoBacklog() const {
   const auto wait = oldest.IsFinite()
       ? std::max(webrtc::TimeDelta::Zero(), clock_->CurrentTime() - oldest)
       : webrtc::TimeDelta::Zero();
-  return {wait, stats.expected_queue_time, stats.keyframe_ssrc};
+  return {wait, stats.expected_queue_time, stats.keyframe_ssrc, stats.pacing_rate};
 }
 
 void PacedSender::OnStatsUpdated(const Stats& stats) {
@@ -818,6 +818,7 @@ void PacedSender::MaybeProcessPackets(
 void PacedSender::UpdateStats() {
   Stats new_stats;
   new_stats.expected_queue_time = pacing_controller_.ExpectedQueueTime();
+  new_stats.pacing_rate = pacing_controller_.pacing_rate();
   new_stats.first_sent_packet_time = pacing_controller_.FirstSentPacketTime();
   new_stats.oldest_packet_enqueue_time =
       pacing_controller_.OldestPacketEnqueueTime();

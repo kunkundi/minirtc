@@ -4,6 +4,7 @@
 #include <chrono>
 
 #include "log.h"
+#include "video_adaptation_policy.h"
 #include "video_encoder_factory.h"
 #ifdef _WIN32
 #include "nv_encoder_d3d11.h"
@@ -685,9 +686,10 @@ bool NvidiaVideoEncoder::PrefersAdmissionFrameRate() const {
 int NvidiaVideoEncoder::SetInputFrameRate(int fps) {
   if (fallback_) return fallback_->SetInputFrameRate(fps);
   if (!encoder_ || !UsesDesktopFrameBudget() || fps <= 0) return -1;
-  // A temporary admission dip must not give a single picture the budget
-  // of a long idle interval when motion resumes.
-  const uint32_t rate = std::min(initial_config_.max_frame_rate, std::max(30, fps));
+  // Match the desktop admission ladder while bounding the per-picture
+  // budget after idle captures. A 30 fps floor defeats the 15/20/24 rungs.
+  const uint32_t rate = std::min(initial_config_.max_frame_rate,
+      std::max(VideoAdaptationPolicy::kBalancedMinimumFrameRate, fps));
   if (rate == admission_fps_) return 0;
   if (rate != max_fps_ && ReconfigureRate(average_bitrate_, rate, max_delta_qp_) != 0)
     return -1;

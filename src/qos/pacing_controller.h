@@ -225,7 +225,6 @@ class PacingController {
 
   // Updates the number of bytes that can be sent for the next time interval.
   void UpdateBudgetWithElapsedTime(TimeDelta delta);
-  void UpdateBudgetWithSentData(DataSize size);
   void UpdatePaddingBudgetWithSentData(DataSize size);
   void ClearProbingSendFailure(const char* trigger);
 
@@ -236,7 +235,7 @@ class PacingController {
       const PacedPacketInfo& pacing_info, Timestamp target_send_time,
       Timestamp now);
   void OnPacketSent(RtpPacketMediaType packet_type, DataSize packet_size,
-                    Timestamp send_time);
+                    Timestamp send_time, DataRate probe_rate = DataRate::Zero());
   void MaybeUpdateMediaRateDueToLongQueue(Timestamp now);
 
   Timestamp CurrentTime() const;

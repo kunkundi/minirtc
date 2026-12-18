@@ -169,6 +169,21 @@ bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
          video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced;
 }
 
+int ResolutionAdapter::BalancedCadenceFloor() const {
+  return std::min(video_frame_rate_, VideoAdaptationPolicy::kBalancedMinimumFrameRate);
+}
+
+int ResolutionAdapter::MinimumMediaBitrate() const {
+  const auto& first = video_bitrate::kTiers.front();
+  const int pixels = first.width * first.height;
+  if (video_content_type_ != MiniRtcVideoContentTypeScreenContent)
+    return static_cast<int>(video_bitrate::RealtimeRate(pixels) * kStartRatio);
+  const int required = ScreenMotionBudget(first.recommended_kbps_60, pixels,
+                                          BalancedCadenceFloor());
+  return IsHighDetailBalancedHevc() ? required
+                                  : static_cast<int>(required * kStartRatio);
+}
+
 int ResolutionAdapter::MaxMediaBitrate(int width, int height) const {
   if (video_content_type_ != MiniRtcVideoContentTypeScreenContent)
     return std::numeric_limits<int>::max();  // Camera uses its transport allocation.
@@ -201,9 +216,11 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
   const double recommended_kbps =
       video_bitrate::ScreenRates(pixels, 60).recommended_bps / 1000.0;
   const double fraction = IsHighDetailBalancedHevc() ? 1.0 : kStartRatio;
-  const int floor = std::min(video_frame_rate_,
+  // Reduce cadence before spending pixels. Price both decisions at the
+  // same lowest rung so a 30 fps request can fall to 24, 20 or 15 fps.
+  const int floor =
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced
-          ? VideoAdaptationPolicy::kBalancedFrameRate : 5);
+          ? BalancedCadenceFloor() : std::min(video_frame_rate_, 5);
   // Small desktop changes can sustain up to 30 fps at low rates. Allow
   // another step on faster links only with most of the motion budget in
   // hand, so a scroll can fall back without a large burst.
@@ -293,9 +310,8 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
   const bool balanced_screen = video_content_type_ == MiniRtcVideoContentTypeScreenContent &&
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced;
   // Balanced restores pixels at its cadence floor, then spends surplus on FPS.
-  auto limits = GetBitrateLimits(balanced_screen
-      ? std::min(video_frame_rate_, VideoAdaptationPolicy::kBalancedFrameRate)
-      : video_frame_rate_);
+  auto limits = GetBitrateLimits(balanced_screen ? BalancedCadenceFloor()
+                                                : video_frame_rate_);
   if (limits.empty()) {
     *target_width = -1;
     *target_height = -1;
