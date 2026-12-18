@@ -1280,7 +1280,7 @@ int IceTransportController::QueueVideoLocked(
       }
     }
 
-    auto weak_self = weak_from_this();
+    std::weak_ptr<IceTransportController> weak_self = weak_from_this();
     std::weak_ptr<StreamContext> weak_context = context;
     std::shared_ptr<TaskQueueLockFree> encode_queue = task_queue_encode_;
 
