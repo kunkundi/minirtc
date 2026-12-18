@@ -126,7 +126,7 @@ void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
   fec_state_->rtx_ssrc = rtx_ssrc_;
   paced_sender_->RegisterVideoSsrc(
       ssrc_, rtx_enabled ? rtx_ssrc_ : ssrc_, [state = fec_state_] {
-        if (state->active.load()) state->sender.Reset();
+        if (state->active.load()) state->sender.ResetForKeyframe();
       });
   rtp_packetizer_ = RtpPacketizer::Create(payload_type, ssrc_);
   if (fec_enabled_ && rtx_enabled) rtp_packetizer_->SetMaxPayloadSize(1100);
@@ -171,9 +171,10 @@ void VideoChannelSend::OnSentRtpPacket(
       const auto& stats = fec_state_->sender.Stats();
       LOG_DEBUG(
           "FEC send: channel={} source={} repair={} budget_skips={} "
-          "rejected={} codec_errors={}",
+          "rejected={} codec_errors={} delta_packets_skipped={}",
           channel_name_, stats.source_packets, stats.repair_packets,
-          stats.budget_skips, stats.rejected_packets, stats.codec_errors);
+          stats.budget_skips, stats.rejected_packets, stats.codec_errors,
+          stats.delta_packets_skipped);
       last_fec_stats_ms_ = now_ms;
     }
     EnqueueRepairs(fec_state_, std::move(repairs));

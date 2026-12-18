@@ -122,7 +122,9 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
   }
   // Urgent congestion/zero budget bypasses the normal control cadence.
   const bool urgent = n.congested || n.queue_ms >= 100 || n.transport_bps <= 0;
-  if (!urgent && last_update_ms_ >= 0 && n.now_ms - last_update_ms_ < 200)
+  const bool fast_rtx = n.rtx_available && n.rtt_ms > 0 && n.rtt_ms < 20;
+  if (!urgent && !(current_.keyframe_only && !fast_rtx) &&
+      last_update_ms_ >= 0 && n.now_ms - last_update_ms_ < 200)
     return current_;
   const bool falling =
       previous_bitrate_ > 0 && n.transport_bps < previous_bitrate_ * 8 / 10;
@@ -172,8 +174,6 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
                           : 0.25;
     if (p >= 0.005 && (n.rtt_ms >= 100 || f.max_loss_run >= 3))
       desired = std::min(0.25, desired + 0.05);
-    // A short RTT gives retransmission a chance, but never disables all
-    // protection solely on RTT. There is no remote playout deadline feedback.
     reason = desired == 0 ? FecDecision::kHealthy : FecDecision::kLoss;
     // rs-v1 repairs at most four erasures per block. When most losses are
     // in a single long run and RTX can return quickly, keep some parity for
@@ -212,6 +212,10 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
   current_.version = ++version_;
   current_.source_ratio = ratio_;
   current_.keyframe_priority = mode == FecMode::kAdaptive;
+  // Match WebRTC hybrid NACK/FEC's low-RTT delta policy. Keep protecting
+  // refreshes and restore delta parity if RTX or fresh feedback disappears.
+  current_.keyframe_only = mode == FecMode::kAdaptive && fast_rtx && fresh &&
+                           f.samples >= 40 && ratio_ > 0;
   current_.reason = reason;
   return current_;
 }
@@ -221,6 +225,13 @@ constexpr int kMaxWireBps = 1'000'000'000;
 
 double SourceRatio(double ratio) {
   return std::isfinite(ratio) ? std::clamp(ratio, 0.0, 0.25) : 0;
+}
+
+double PlannedRatio(const FecProtectionConfig& config) {
+  const double ratio = SourceRatio(config.source_ratio);
+  // A keyframe-only stream needs burst credit but should not reserve its
+  // peak block ratio for every delta. Reserve the smallest nonzero band.
+  return config.keyframe_only ? std::min(ratio, 0.05) : ratio;
 }
 
 double PayloadFraction(double fraction) {
@@ -238,7 +249,7 @@ int MaxWireBitrateForMedia(int media_bps, const FecProtectionConfig &config,
                            double fraction, double measured_protection_fraction) {
   const double media = std::ceil(std::max(0, media_bps) / PayloadFraction(fraction));
   const double wire = std::ceil(media / MediaFraction(
-      SourceRatio(config.source_ratio), measured_protection_fraction));
+      PlannedRatio(config), measured_protection_fraction));
   return static_cast<int>(std::min<double>(wire, kMaxWireBps));
 }
 
@@ -248,14 +259,15 @@ FecProtectionConfig AllocateFecBudget(FecProtectionConfig c, int64_t bps,
   bps = std::clamp<int64_t>(bps, 0, kMaxWireBps);
   c.source_ratio = SourceRatio(c.source_ratio);
   fraction = PayloadFraction(fraction);
+  const double planned = PlannedRatio(c);
   const double media_fraction =
-      MediaFraction(c.source_ratio, measured_protection_fraction);
+      MediaFraction(planned, measured_protection_fraction);
   const int64_t media = std::max(bps - bps / 2,
                                static_cast<int64_t>(bps * media_fraction));
   // Keep the requested FEC/source ratio inside the combined allowance. The
   // remaining measured protection cost is reserved for retransmissions.
   c.fec_bitrate_bps = std::min<int64_t>(bps - media,
-                                      media * c.source_ratio);
+                                      media * planned);
   c.rtx_bitrate_bps = bps - media - c.fec_bitrate_bps;
   c.media_bitrate_bps = static_cast<int64_t>(media * fraction);
   return c;

@@ -5199,7 +5199,7 @@ void IceTransportController::UpdateFecProtection() {
         LOG_DEBUG("FEC control: stream={} mode={} reason={} samples={} loss={} max_loss_run={} "
                  "rtt={} queue={} feedback_age={} ratio={} wire_bps={} media_bps={} "
                  "fec_bps={} rtx_bps={} sent_media_bps={} sent_fec_bps={} "
-                 "sent_rtx_bps={} protection_fraction={}",
+                 "sent_rtx_bps={} protection_fraction={} keyframe_only={}",
                  item.first, int(mode), FecDecisionName(config.reason),
                  feedback.samples, feedback.loss_rate(), feedback.max_loss_run,
                  rtt_ms, queue_ms,
@@ -5208,7 +5208,7 @@ void IceTransportController::UpdateFecProtection() {
                  config.fec_bitrate_bps,
                  config.rtx_bitrate_bps,
                  feedback.sent_bps[static_cast<size_t>(FecPacketKind::kMedia)],
-                 sent_repairs, sent_rtx, protection_fraction);
+                 sent_repairs, sent_rtx, protection_fraction, config.keyframe_only);
       }
       // Drain diagnostics even when no encoder output is considered active;
       // otherwise a fully starved stream would hide the rejection interval.

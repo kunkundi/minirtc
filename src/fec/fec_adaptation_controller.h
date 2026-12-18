@@ -85,6 +85,8 @@ struct FecProtectionConfig {
   int64_t recovery_window_ms = 150;
   bool keyframe_priority = false;
   FecDecision reason = FecDecision::kFixed;
+  // In hybrid mode source_ratio then applies only to keyframe blocks.
+  bool keyframe_only = false;
 };
 
 class FecAdaptationController {

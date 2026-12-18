@@ -37,6 +37,7 @@ struct FecTransportStats {
   uint64_t rejected_packets = 0;
   uint64_t budget_skips = 0;
   uint64_t codec_errors = 0;
+  uint64_t delta_packets_skipped = 0;
 };
 
 // Call after final sequence/extension assignment, before SRTP. A single sender
@@ -50,6 +51,7 @@ class RtpFecSender {
   int64_t PendingSinceMs() const { return pending_.empty() ? -1 : first_ms_; }
   int64_t RepairDeadlineMs() const { return repair_deadline_ms_; }
   void Reset();
+  void ResetForKeyframe();
   const FecTransportStats& Stats() const { return stats_; }
 
  private:
