@@ -35,6 +35,20 @@ void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc) {
   rc.vbvInitialDelay = rc.vbvBufferSize;
 }
 
+#ifdef _WIN32
+// HEVC resize IDRs can overshoot their VBV on dense text. Target about
+// half the queue deadline, with at least one frame at the admission rate.
+bool ConfigureHevcUpgradeBuffer(NV_ENC_RC_PARAMS& rc, VideoCodecType codec,
+                                const MediaCodecConfig& config, uint32_t fps) {
+  if (codec != VideoCodecType::H265 || !config.UseDesktopRealtimeRateControl() ||
+      config.video_degradation_preference != MiniRtcVideoDegradationPreferenceBalanced)
+    return false;
+  rc.vbvBufferSize = std::max(1u, rc.averageBitRate / std::clamp(fps, 10u, 16u));
+  rc.vbvInitialDelay = rc.vbvBufferSize;
+  return true;
+}
+#endif
+
 // Only sampled at idle cadence. A change vetoes refinement before the first
 // scroll after a pause. Never read back a GPU surface for this hint.
 uint64_t IdleSignature(const RawFrame& frame) {
@@ -267,17 +281,12 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       // deadline. The next rate update restores the regular desktop VBV.
       if (resizing) {
         auto& rc = encodeConfig.rcParams;
-        // The HEVC resize IDR can overshoot its VBV on dense text. Target
-        // about half the queue deadline, with at least one frame of media.
-        // Restore the normal buffer for motion even if the rate stays flat.
-        restore_desktop_buffer_ = growing && single_pass &&
-            codec_ == VideoCodecType::H265 && config.video_degradation_preference ==
-                MiniRtcVideoDegradationPreferenceBalanced;
-        const uint32_t divisor = restore_desktop_buffer_
-                                     ? std::clamp(max_fps_, 10u, 16u)
-                                     : 10u;
-        rc.vbvBufferSize = std::max(1u, rc.averageBitRate / divisor);
-        rc.vbvInitialDelay = rc.vbvBufferSize;
+        restore_desktop_buffer_ = growing &&
+            ConfigureHevcUpgradeBuffer(rc, codec_, initial_config_, max_fps_);
+        if (!restore_desktop_buffer_) {
+          rc.vbvBufferSize = std::max(1u, rc.averageBitRate / 10);
+          rc.vbvInitialDelay = rc.vbvBufferSize;
+        }
       }
 #endif
     }
@@ -799,6 +808,15 @@ int NvidiaVideoEncoder::ResetEncodeResolution(unsigned int width,
   init_params.encodeConfig = &encode_config;
   encoder_->GetInitializeParams(&init_params);
 
+#ifdef _WIN32
+  // A smaller picture can grow back inside an existing D3D11 allocation.
+  // It needs the same refresh budget as a newly opened session.
+  if (directx_ && (width > frame_width_ || height > frame_height_) &&
+      ConfigureHevcUpgradeBuffer(encode_config.rcParams, codec_, initial_config_, max_fps_)) {
+    reconfig_params.resetEncoder = 1;
+    restore_desktop_buffer_ = true;
+  }
+#endif
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.reInitEncodeParams.encodeWidth = width;
   reconfig_params.reInitEncodeParams.encodeHeight = height;
