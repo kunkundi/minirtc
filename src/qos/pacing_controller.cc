@@ -34,6 +34,7 @@
 namespace minirtc {
 namespace webrtc {
 namespace {
+constexpr TimeDelta kSendFailureBackoff = TimeDelta::Millis(5);
 constexpr TimeDelta kCongestedPacketInterval = TimeDelta::Millis(500);
 // TODO(sprang): Consider dropping this limit.
 // The maximum debt level, in terms of time, capped when sending packets.
@@ -181,6 +182,7 @@ void PacingController::SetProbeCompletedCallback(
 void PacingController::ResetPacingDebt() {
   // Keep queued packets, but charge only traffic sent on the new route.
   media_debt_ = padding_debt_ = DataSize::Zero();
+  send_retry_at_ = Timestamp::MinusInfinity();
   last_process_time_ = CurrentTime();
 }
 
@@ -366,6 +368,8 @@ Timestamp PacingController::NextSendTime() const {
     return apply_cluster_expiration(last_send_time_ + kPausedProcessInterval);
   }
 
+  if (now < send_retry_at_) return send_retry_at_;
+
   // If probing is active, that always takes priority.
   if (prober_.is_probing() && !probing_send_failure_) {
     Timestamp probe_time = prober_.NextProbeTime(now);
@@ -446,14 +450,21 @@ void PacingController::ProcessPackets() {
           packet_sender_->GeneratePadding(DataSize::Bytes(1));
       for (auto& packet : keepalive_packets) {
         packet->set_is_keepalive(true);
-        keepalive_data_sent += PacketSize(*packet);
-        packet_sender_->SendPacket(std::move(packet), PacedPacketInfo());
+        const auto size = PacketSize(*packet);
+        if (packet_sender_->SendPacket(std::move(packet), PacedPacketInfo()) !=
+            PacketSender::SendResult::kSent)
+          break;
+        keepalive_data_sent += size;
         for (auto& packet : packet_sender_->FetchFec()) {
           EnqueuePacket(std::move(packet));
         }
       }
     }
-    OnPacketSent(RtpPacketMediaType::kPadding, keepalive_data_sent, now);
+    // Advance the keepalive timer even when padding was unavailable.
+    if (keepalive_data_sent.IsZero())
+      last_send_time_ = now;
+    else
+      OnPacketSent(RtpPacketMediaType::kPadding, keepalive_data_sent, now);
   }
 
   if (paused_) {
@@ -496,6 +507,7 @@ void PacingController::ProcessPackets() {
   int packets_sent = 0;
   int padding_packets_generated = 0;
   bool padding_generation_failed = false;
+  bool submission_failed = false;
   for (; iteration < circuit_breaker_threshold_; ++iteration) {
     // Fetch packet, so long as queue is not empty or budget is not
     // exhausted.
@@ -537,7 +549,20 @@ void PacingController::ProcessPackets() {
       const RtpPacketMediaType packet_type = *rtp_packet->packet_type();
       const DataSize packet_size = PacketSize(*rtp_packet);
 
-      packet_sender_->SendPacket(std::move(rtp_packet), pacing_info);
+      const auto result = packet_sender_->SendPacket(std::move(rtp_packet), pacing_info);
+      if (result != PacketSender::SendResult::kSent) {
+        // A rejected repair uses no airtime and contributes no probe bytes.
+        // Stop on socket errors or rejected synthetic padding, otherwise a
+        // probe could regenerate its initial padding forever in this call.
+        if (result == PacketSender::SendResult::kFailed ||
+            packet_type == RtpPacketMediaType::kPadding) {
+          submission_failed = true;
+          send_retry_at_ = CurrentTime() + kSendFailureBackoff;
+          break;
+        }
+        continue;
+      }
+      send_retry_at_ = Timestamp::MinusInfinity();
       for (auto& packet : packet_sender_->FetchFec()) {
         EnqueuePacket(std::move(packet));
       }
@@ -598,7 +623,8 @@ void PacingController::ProcessPackets() {
   if (is_probing) {
     const bool send_failure = data_sent == DataSize::Zero();
     if (send_failure && !probing_send_failure_) {
-      const char* reason = congested_ ? "congested"
+      const char* reason = submission_failed ? "send_failed"
+                           : congested_ ? "congested"
                            : padding_generation_failed
                                ? "padding_unavailable"
                                : "no_media_or_padding";

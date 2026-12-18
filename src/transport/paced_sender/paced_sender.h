@@ -58,7 +58,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
 
  public:
   void SetOnSentPacketFunc(
-      std::function<void(std::unique_ptr<webrtc::RtpPacketToSend>,
+      std::function<bool(std::unique_ptr<webrtc::RtpPacketToSend>,
                          const webrtc::PacedPacketInfo&)>
           on_sent_packet_func);
 
@@ -107,15 +107,15 @@ class PacedSender : public webrtc::RtpPacketPacer,
   uint64_t RtxDeferredPackets() const { return rtx_deferred_.load(); }
 
  public:
-  void SendPacket(std::unique_ptr<webrtc::RtpPacketToSend> packet,
-                  const webrtc::PacedPacketInfo& cluster_info) override {
+  SendResult SendPacket(std::unique_ptr<webrtc::RtpPacketToSend> packet,
+                        const webrtc::PacedPacketInfo& cluster_info) override {
     if (is_shutdown_.load()) {
       NotifyRtxDropped(*packet, RtxDropReason::kShutdown);
-      return;
+      return SendResult::kDiscarded;
     }
     if (ShouldDropVideoPacket(*packet)) {
       NotifyRtxDropped(*packet, VideoRtxDropReason(*packet));
-      return;
+      return SendResult::kDiscarded;
     }
     if (packet->packet_type() == webrtc::RtpPacketMediaType::kRetransmission) {
       std::optional<RtxDropReason> reason;
@@ -127,7 +127,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
         reason = RtxDropReason::kBudget;
       if (reason) {
         NotifyRtxDropped(*packet, *reason);
-        return;
+        return SendResult::kDiscarded;
       }
     }
     if (packet->packet_type() == webrtc::RtpPacketMediaType::kForwardErrorCorrection) {
@@ -139,7 +139,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
             !fec_stream_budgets_.at(packet->Ssrc()).Consume(packet->size() + 64, now.ms()) ||
             !fec_budget_.Consume(packet->size() + 64, now.ms())))) {
         ++fec_dropped_;
-        return;
+        return SendResult::kDiscarded;
       }
     }
     if (on_sent_packet_func_) {
@@ -150,10 +150,13 @@ class PacedSender : public webrtc::RtpPacketPacer,
       packet->UpdateSequenceNumber(sequence_it->second++);
       packet->set_transport_sequence_number(transport_seq_++);
 
-      on_sent_packet_func_(std::move(packet), cluster_info);
+      return on_sent_packet_func_(std::move(packet), cluster_info)
+                 ? SendResult::kSent : SendResult::kFailed;
     }
+    OnPacketDiscarded(*packet);
+    return SendResult::kFailed;
   }
-  // Should be called after each call to SendPacket().
+  // FEC is enqueued directly from the successful-send callback.
   std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> FetchFec() override {
     std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> fec_packets;
     return fec_packets;
@@ -314,7 +317,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
  private:
   std::shared_ptr<IceAgent> ice_agent_ = nullptr;
   webrtc::PacingController pacing_controller_;
-  std::function<void(std::unique_ptr<webrtc::RtpPacketToSend>,
+  std::function<bool(std::unique_ptr<webrtc::RtpPacketToSend>,
                      const webrtc::PacedPacketInfo&)>
       on_sent_packet_func_ = nullptr;
   std::function<void(const webrtc::RtpPacketToSend&)>

@@ -45,9 +45,12 @@ class PacingController {
   class PacketSender {
    public:
     virtual ~PacketSender() = default;
-    virtual void SendPacket(std::unique_ptr<RtpPacketToSend> packet,
-                            const PacedPacketInfo& cluster_info) = 0;
-    // Should be called after each call to SendPacket().
+    // Local policy drops can be skipped immediately. A transport failure
+    // needs a retry delay before attempting the next queued packet.
+    enum class SendResult { kSent, kDiscarded, kFailed };
+    virtual SendResult SendPacket(std::unique_ptr<RtpPacketToSend> packet,
+                                  const PacedPacketInfo& cluster_info) = 0;
+    // Called after successful submission only.
     virtual std::vector<std::unique_ptr<RtpPacketToSend>> FetchFec() = 0;
     virtual std::vector<std::unique_ptr<RtpPacketToSend>> GeneratePadding(
         DataSize size) = 0;
@@ -282,6 +285,7 @@ class PacingController {
 
   Timestamp last_process_time_;
   Timestamp last_send_time_;
+  Timestamp send_retry_at_ = Timestamp::MinusInfinity();
   std::optional<Timestamp> first_sent_packet_time_;
   bool seen_first_packet_;
 

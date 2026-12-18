@@ -320,7 +320,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
 
           if (!self->ice_agent_) {
             notify_send_failure();
-            return;
+            return false;
           }
 
           std::optional<uint8_t> abs_send_time_ext_id =
@@ -335,7 +335,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
                     SystemClock::NtpToAbsoluteSendTime(send_time_ntp))) {
               LOG_ERROR("Failed updating RTP Absolute Send Time extension");
               notify_send_failure();
-              return;
+              return false;
             }
           }
 
@@ -353,7 +353,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
                             static_cast<srtp_err_status_t>(-result)),
                         -result);
               notify_send_failure();
-              return;
+              return false;
             }
 
             send_buffer =
@@ -375,7 +375,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
           if (send_result < 0) {
             self->RollbackPacketFeedback(*packet, feedback_registration);
             notify_send_failure();
-            return;
+            return false;
           }
 
           // Keepalives still need transport feedback, but must not restart
@@ -412,7 +412,9 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
                 break;
             }
           }
+          return true;
         }
+        return false;
       });
 
   paced_sender_->SetGeneratePaddingFunc(
