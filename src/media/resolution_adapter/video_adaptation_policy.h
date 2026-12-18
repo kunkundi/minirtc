@@ -181,6 +181,17 @@ public:
            rtt_ms <= kStaticContentMaxRttMs;
   }
 
+  // A caret or small animation can keep a quiet page above the 1-2 fps
+  // still-image threshold. Count two low-rate windows instead of waiting
+  // for another full motion window. A burst must fit 100 ms of media.
+  static bool CanProbeQuietDesktop(int previous_fps, int capture_fps, int encoded_fps,
+                                   int media_bps, int encoded_bps, size_t largest_delta) {
+    return previous_fps > 0 && previous_fps <= 10 &&
+           capture_fps > 2 && capture_fps <= 10 && encoded_fps == capture_fps &&
+           media_bps > 0 && encoded_bps > 0 && encoded_bps < media_bps / 4 &&
+           largest_delta > 0 && largest_delta <= static_cast<size_t>(media_bps / 80);
+  }
+
   static bool IsStaticContentNetworkCritical(float loss_rate, int64_t rtt_ms) {
     return loss_rate >= kStaticContentCriticalLossRate ||
            rtt_ms >= kStaticContentCriticalRttMs;

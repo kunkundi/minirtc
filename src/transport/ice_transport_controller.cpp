@@ -38,6 +38,7 @@ constexpr int64_t kDesktopPacerQueueLimitMs = 150;
 constexpr int64_t kDesktopFrameAdmissionQueueMs = 120;
 constexpr float kMaxNormalizedQpForUpgrade = 0.60f;
 constexpr int64_t kInitialResolutionRecoveryMs = 30000;
+constexpr int64_t kStaticDetailRefreshIntervalMs = 15000;
 // Rolling window shared by the encode queue delay and the encode stage timings
 // below. File scope so the capture-side copy, which is measured before the
 // frame reaches the encode queue, can use the same window.
@@ -2320,7 +2321,39 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
 
   // A low source cadence alone cannot be corrected by reducing pixels.
   if (!recover_cadence && !startup_critical_encode_backlog && !sustained_encode_backlog) {
-    if (!resources_ready || !context->target_width || !context->target_height ||
+    // Sparse HEVC updates rarely collect 15 new samples before the page
+    // changes again. Allow one measured step on a quiet, loss-free queue.
+    // Keep the ordinary trial, IDR byte check and rollback on resumed motion.
+    const auto windows = context->encoded_frame_rate_valid_window_count;
+    const bool no_recent_drops =
+        pacer_rejected_total == context->frame_admission_window_pacer_rejected_start &&
+        encode_queue_dropped_total == context->frame_admission_window_encode_queue_dropped_start &&
+        rate_dropped_total == context->frame_admission_window_rate_dropped_start &&
+        (!admission_window_updated ||
+         (!context->frame_admission_pacer_rejected_samples &&
+          !context->frame_admission_encode_queue_dropped_samples &&
+          !context->frame_admission_rate_dropped_samples));
+    bool quiet_probe = false;
+    if (encoded_frame_rate_window_updated && windows >= 2 && !keyframe_recovery &&
+        resolution_adapter_ && resolution_adapter_->IsHighDetailBalancedHevc() &&
+        context->freeze_resolution && context->static_content_candidate &&
+        !context->awaiting_budget_keyframe && !send_pressure && !encode_pressure &&
+        context->encode_queue_delay_window_ready && usable_qp && paced_sender_ &&
+        context->normalized_qp_ewma <= admission_qp && no_recent_drops &&
+        (context->last_static_detail_refresh_ms < 0 ||
+         now_ms - context->last_static_detail_refresh_ms >= kStaticDetailRefreshIntervalMs) &&
+        VideoAdaptationPolicy::CanProbeQuietDesktop(
+            context->encoded_frame_rate_windows[windows - 2],
+            context->measured_capture_input_frame_rate, context->measured_encoded_frame_rate,
+            context->video_rate_control.target_bitrate_bps(),
+            context->video_rate_control.encoded_bitrate_bps(now_ms),
+            context->video_rate_control.max_delta_frame_bytes(now_ms))) {
+      const auto queue = paced_sender_->GetVideoBacklog();
+      quiet_probe = !queue.keyframe_ssrc &&
+          std::max(queue.remaining, queue.oldest) <= TimeDelta::Millis(20);
+    }
+    if ((!resources_ready && !quiet_probe) ||
+        !context->target_width || !context->target_height ||
         !context->mapped_target_width || !context->mapped_target_height ||
         (!keyframe_recovery && now_ms < context->next_resolution_upgrade_probe_ms) ||
         now_ms - context->last_resolution_change_ms < upgrade_cooldown_ms) {
@@ -2381,7 +2414,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     const auto next_step = std::make_pair(nw, nh);
     // When only the startup exception permits a high-QP picture to
     // upgrade, try just the next rung instead of skipping several.
-    if (fast_recovery && context->normalized_qp_ewma >= 0 &&
+    if (!quiet_probe && fast_recovery && context->normalized_qp_ewma >= 0 &&
         context->normalized_qp_ewma <= admission_qp) {
       int quality_width = context->source_width,
           quality_height = context->source_height;
@@ -2459,6 +2492,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
                   static_cast<double>(upgrade_budget) * failed_pixels)
             return false;
         }
+        // A full-rate FIR is a poor predictor of a rate-limited resize
+        // on a quiet page. Still honor any recent failed-size estimate.
+        if (quiet_probe) return true;
         if (refresh_bytes_per_pixel * pixels > upgrade_budget)
           return false;
         return !check_pacer || !last || last->expires_ms <= now_ms ||
@@ -2515,8 +2551,16 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       return;
     }
 
-    LOG_INFO("Resolution upgrade probe started: channel={} {}x{} -> {}x{}",
-             channel_name, bw, bh, nw, nh);
+    if (quiet_probe) {
+      const int resume_fps =
+          VideoAdaptationPolicy::ReferenceFrameRate(media_config_.max_frame_rate);
+      if (resolution_adapter_->FrameRateForBudget(
+              context->video_rate_control.target_bitrate_bps(), nw, nh, 0) < resume_fps)
+        return;
+      context->last_static_detail_refresh_ms = now_ms;
+    }
+    LOG_INFO("Resolution upgrade probe started: channel={} {}x{} -> {}x{} quiet={}",
+             channel_name, bw, bh, nw, nh, quiet_probe);
     if (keyframe_recovery && nw == context->keyframe_resolution_recovery->width &&
         nh == context->keyframe_resolution_recovery->height) {
       context->keyframe_resolution_recovery.reset();
@@ -4712,7 +4756,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
           const bool refresh_detail = idle_detail && !context->awaiting_budget_keyframe &&
               !context->resolution_upgrade_probe_active &&
               (context->last_static_detail_refresh_ms < 0 ||
-               now_ms - context->last_static_detail_refresh_ms >= 15000);
+               now_ms - context->last_static_detail_refresh_ms >= kStaticDetailRefreshIntervalMs);
           if (context->freeze_resolution && refresh_detail &&
               context->mapped_target_width && context->mapped_target_height) {
             // Keep enough capacity for motion to resume. A speculative native
