@@ -147,6 +147,20 @@ class EncoderBitrateAdjuster {
     return false;
   }
 
+  // Predict only the next moving-screen delta. A refresh, a sparse update
+  // or an old prediction chain must not block the next capture.
+  size_t RecentDeltaBytes(int64_t now_ms) const {
+    size_t bytes = 0;
+    int count = 0;
+    for (auto it = samples_.rbegin(); it != samples_.rend(); ++it) {
+      const auto age = now_ms - it->time_ms;
+      if (it->keyframe || age < 0 || age > (count ? 300 : 120)) break;
+      bytes += it->bytes;
+      if (++count == 3) return bytes / 3;
+    }
+    return 0;
+  }
+
   // Do not mix a resize IDR or the previous prediction chain into the
   // recurring cost of motion. Sparse updates cannot predict scrolling.
   double MeanDeltaBits(int64_t now_ms) const {

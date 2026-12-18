@@ -389,6 +389,7 @@ class IceTransportController
     std::atomic<uint64_t> pacer_rejected_expected_queue_only_total{0};
     std::atomic<uint64_t> pacer_rejected_oldest_wait_only_total{0};
     std::atomic<uint64_t> pacer_rejected_both_total{0};
+    uint64_t pacer_rejected_projected_total = 0;
     bool encode_frame_queued = false;  // Protected by stream_senders_mutex_.
     std::atomic<uint64_t> encode_queue_dropped_frame_total{0};
     int64_t frame_admission_window_started_ms = 0;
@@ -543,9 +544,13 @@ class IceTransportController
     }
 
     void RecordPacerRejection(bool expected_queue_full,
-                              bool oldest_packet_expired) {
-      if (!expected_queue_full && !oldest_packet_expired) return;
+                              bool oldest_packet_expired, bool projected_full) {
+      if (!expected_queue_full && !oldest_packet_expired && !projected_full) return;
       pacer_rejected_frame_total.fetch_add(1, std::memory_order_relaxed);
+      if (!expected_queue_full && !oldest_packet_expired) {
+        ++pacer_rejected_projected_total;
+        return;
+      }
       auto& cause = expected_queue_full && oldest_packet_expired
                         ? pacer_rejected_both_total
                         : (expected_queue_full

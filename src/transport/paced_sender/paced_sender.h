@@ -281,8 +281,6 @@ class PacedSender : public webrtc::RtpPacketPacer,
 
  private:
   bool RunOrPost(AnyInvocable<void()> task);
-  void EnqueuePacketsOnQueue(
-      std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> packets);
   void EnqueuePacketOnQueue(
       std::unique_ptr<webrtc::RtpPacketToSend> packet);
   void EnqueueReadyPacket(std::unique_ptr<webrtc::RtpPacketToSend> packet);
@@ -358,6 +356,9 @@ class PacedSender : public webrtc::RtpPacketPacer,
 
   Stats current_stats_;
   mutable std::mutex stats_mutex_;
+  // Posted RTP batches are visible to admission before the pacer task runs.
+  size_t posted_video_bytes_ = 0;  // Protected by stats_mutex_.
+  size_t transferred_video_bytes_ = 0;  // Pacer queue, retired with stats.
   // Protects against ProcessPackets reentry from packet sent receipts.
   bool processing_packets_ = false;
   int probe_bitrate_limit_bps_ = 0;  // Accessed only on the pacer queue.

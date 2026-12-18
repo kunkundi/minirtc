@@ -548,9 +548,23 @@ void PacedSender::ApplyPacingConfig(std::optional<webrtc::PacerConfig> config,
 bool PacedSender::EnqueuePackets(
     std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> packets) {
   if (packets.empty()) return false;
-  return RunOrPost([this, packets = std::move(packets)]() mutable {
-    EnqueuePacketsOnQueue(std::move(packets));
-  });
+  size_t bytes = 0;
+  for (const auto& packet : packets) {
+    if (packet->packet_type() == webrtc::RtpPacketMediaType::kVideo)
+      bytes += packet->size();
+  }
+  if (bytes) {
+    std::lock_guard lock(stats_mutex_);
+    posted_video_bytes_ += bytes;
+  }
+  if (RunOrPost([this, bytes, packets = std::move(packets)]() mutable {
+        for (auto& packet : packets) EnqueuePacketOnQueue(std::move(packet));
+        transferred_video_bytes_ += bytes;
+        MaybeScheduleProcessPackets();
+      })) return true;
+  std::lock_guard lock(stats_mutex_);
+  posted_video_bytes_ -= bytes;
+  return false;
 }
 
 void PacedSender::EnqueuePacket(
@@ -559,14 +573,6 @@ void PacedSender::EnqueuePacket(
     EnqueuePacketOnQueue(std::move(packet));
     MaybeScheduleProcessPackets();
   });
-}
-
-void PacedSender::EnqueuePacketsOnQueue(
-    std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> packets) {
-  for (auto& packet : packets) {
-    EnqueuePacketOnQueue(std::move(packet));
-  }
-  MaybeScheduleProcessPackets();
 }
 
 void PacedSender::EnqueuePacketOnQueue(
@@ -706,6 +712,8 @@ PacedSender::VideoBacklog PacedSender::GetVideoBacklog() const {
 void PacedSender::OnStatsUpdated(const Stats& stats) {
   std::lock_guard<std::mutex> lock(stats_mutex_);
   current_stats_ = stats;
+  posted_video_bytes_ -= transferred_video_bytes_;
+  transferred_video_bytes_ = 0;
 }
 
 void PacedSender::MaybeScheduleProcessPackets() {
@@ -845,7 +853,16 @@ void PacedSender::UpdateStats() {
 
 PacedSender::Stats PacedSender::GetStats() const {
   std::lock_guard<std::mutex> lock(stats_mutex_);
-  return current_stats_;
+  auto stats = current_stats_;
+  if (posted_video_bytes_ && stats.pacing_rate.IsFinite() &&
+      !stats.pacing_rate.IsZero()) {
+    // Include the RTP bytes while the batch waits for the pacer thread.
+    // Only the pacer knows the precise transport overhead after enqueue.
+    const auto posted = webrtc::DataSize::Bytes(posted_video_bytes_);
+    stats.queue_size += posted;
+    stats.expected_queue_time += posted / stats.pacing_rate;
+  }
+  return stats;
 }
 
 /*----------------------------------------------------------------------------*/

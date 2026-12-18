@@ -63,9 +63,9 @@ constexpr size_t kHighDetailKeyFrameMaxBytes = 512 * 1024;
 constexpr int kInputsWithoutDecodedOutput = 30;
 constexpr int64_t kDecodeStallRequestIntervalMs = 1000;
 
-// A resize is optional. Leave room for packetization and other streams
-// instead of admitting an IDR that immediately blocks subsequent captures.
-size_t UpgradeKeyframeBudget(const PacedSender::VideoBacklog& backlog) {
+// Leave room for packetization and other streams when admitting a delta
+// or an optional resize IDR. Recovery IDRs have their own retry policy.
+size_t RemainingFrameBudget(const PacedSender::VideoBacklog& backlog) {
   const auto limit = TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
   if (backlog.remaining >= limit || backlog.oldest >= limit ||
       !backlog.pacing_rate.IsFinite() || backlog.pacing_rate.IsZero())
@@ -969,9 +969,9 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       return 0;
     context->capture_input_frame_total.fetch_add(1,
                                                  std::memory_order_relaxed);
+    bool keyframe_pending =
+        b_force_i_frame_.load() || context->awaiting_budget_keyframe;
     {
-      bool keyframe_pending =
-          b_force_i_frame_.load() || context->awaiting_budget_keyframe;
       if (!keyframe_pending) {
         std::lock_guard<std::mutex> keyframe_lock(force_i_frame_streams_mutex_);
         keyframe_pending = force_i_frame_streams_.count(channel_name) != 0;
@@ -999,15 +999,21 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           backlog.remaining >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
       const bool oldest_packet_expired =
           backlog.oldest >= TimeDelta::Millis(kDesktopPacerQueueLimitMs);
+      // Reserve one estimated delta before spending capture/encode work.
+      // Always allow progress near an empty queue, even for huge deltas.
+      const bool projected_full = !keyframe_pending && !startup.pending &&
+          backlog.remaining >= TimeDelta::Millis(20) &&
+          context->video_rate_control.RecentDeltaBytes(now_ms) >
+              RemainingFrameBudget(backlog);
+      const bool rejected = expected_queue_full || oldest_packet_expired || projected_full;
       context->video_send_diagnostics.OnAdmission(
-          clock_->CurrentTimeMs(), expected_queue_full || oldest_packet_expired,
-          backlog.remaining.ms(), backlog.oldest.ms());
-      if (expected_queue_full || oldest_packet_expired) {
+          now_ms, rejected, backlog.remaining.ms(), backlog.oldest.ms());
+      if (rejected) {
         // Remote desktop frames expire quickly. Stop admitting new frames
         // while the packet queue drains, and retain both sampled causes when
         // the queue's expected delay and oldest packet exceed their limits.
-        context->RecordPacerRejection(expected_queue_full,
-                                      oldest_packet_expired);
+        context->RecordPacerRejection(expected_queue_full, oldest_packet_expired,
+                                      projected_full);
         return 0;
       }
     }
@@ -1928,7 +1934,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         "applied_input_fps={} pacer_rejected_total={} "
         "pacer_rejected_expected_queue_only_total={} "
         "pacer_rejected_oldest_wait_only_total={} pacer_rejected_both_total={} "
-        "copy_avg_us={} copy_p95_us={} encode_sync_avg_us={} "
+        "pacer_rejected_projected_total={} copy_avg_us={} copy_p95_us={} encode_sync_avg_us={} "
         "encode_sync_p95_us={} enc_upload_avg_us={} enc_upload_p95_us={} "
         "enc_submit_avg_us={} enc_submit_p95_us={} "
         "spatial_id={} temporal_id={} dropped_t1_total={}",
@@ -1965,7 +1971,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
             std::memory_order_relaxed),
         context->pacer_rejected_oldest_wait_only_total.load(std::memory_order_relaxed),
         context->pacer_rejected_both_total.load(std::memory_order_relaxed),
-        copy_avg, copy_p95, sync_avg, sync_p95, upload_avg, upload_p95,
+        context->pacer_rejected_projected_total, copy_avg, copy_p95, sync_avg,
+        sync_p95, upload_avg, upload_p95,
         submit_avg, submit_p95, encoded_frame.Layers().spatial_id,
         encoded_frame.Layers().temporal_id, context->dropped_temporal_enhancements);
   }
@@ -2398,7 +2405,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           backlog.remaining >= TimeDelta::Millis(frame_budget_ms)) {
         return;
       }
-      upgrade_budget = std::min(upgrade_budget, UpgradeKeyframeBudget(backlog));
+      upgrade_budget = std::min(upgrade_budget, RemainingFrameBudget(backlog));
       if (upgrade_budget == 0) return;
     }
     if (upgrade_budget && (context->keyframe_limited_upgrade || check_pacer)) {
@@ -2654,6 +2661,7 @@ bool IceTransportController::ShouldDropTemporalEnhancement(
   if (!frame.IsDiscardable()) return false;
   if (context.max_temporal_id == 0) return true;
 
+  size_t available_bytes = std::numeric_limits<size_t>::max();
   if (paced_sender_) {
     // Suspend at half the admission limit and resume below a quarter.
     const auto backlog = paced_sender_->GetVideoBacklog();
@@ -2662,6 +2670,7 @@ bool IceTransportController::ShouldDropTemporalEnhancement(
         backlog.remaining >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs / divisor) ||
         backlog.oldest >= TimeDelta::Millis(kDesktopPacerQueueLimitMs / divisor);
     if (context.suppress_temporal_enhancement) return true;
+    available_bytes = RemainingFrameBudget(backlog);
   }
 
   // A sudden desktop change can consume the next T0's entire queue
@@ -2675,7 +2684,8 @@ bool IceTransportController::ShouldDropTemporalEnhancement(
   if (elapsed_us >= kDesktopFrameAdmissionQueueMs * 1000) return false;
   const int64_t budget_ms =
       std::max(kDesktopFrameAdmissionQueueMs, 2 * elapsed_us / 1000);
-  return int64_t(frame.Size()) * 8000 > media_bps * budget_ms;
+  return frame.Size() > available_bytes ||
+         int64_t(frame.Size()) * 8000 > media_bps * budget_ms;
 }
 
 int IceTransportController::OnVideoEncoded(
@@ -2791,7 +2801,7 @@ int IceTransportController::OnVideoEncoded(
         media_config_.video_degradation_preference ==
             MiniRtcVideoDegradationPreferenceBalanced;
     if (upgrade_keyframe) {
-      budget = std::min(budget, UpgradeKeyframeBudget(paced_sender_->GetVideoBacklog()));
+      budget = std::min(budget, RemainingFrameBudget(paced_sender_->GetVideoBacklog()));
     }
     if (enforce_budget && encoded_frame.Size() > budget) {
       bool startup_retry = false;
