@@ -30,6 +30,7 @@ class NvidiaVideoEncoder : public MediaCodec {
 
   // Called by the factory before publishing this encoder to the media queue.
   bool TemporalSvcEnabled() const { return temporal_svc_; }
+  bool PrefersSingleLayerHevc() const;
 
   int Encode(const RawFrame& raw_frame,
              std::function<int(const EncodedFrame& encoded_frame)>

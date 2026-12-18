@@ -28,10 +28,11 @@ bool IsRefreshPicture(const std::vector<uint8_t>& packet, bool hevc) {
   return false;
 }
 
-void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc) {
-  // Keep the VBV near the desktop refresh allowance (180 ms), including
-  // after a bandwidth cut. NVENC expresses both values in bits.
-  rc.vbvBufferSize = std::max(1u, rc.averageBitRate / 6);
+void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, bool single_layer_hevc) {
+  // A single reference chain cannot shed an oversized enhancement picture.
+  // Keep its ordinary deltas within one 16 Hz update even after rate changes.
+  const unsigned divisor = single_layer_hevc ? 16u : 6u;
+  rc.vbvBufferSize = std::max(1u, rc.averageBitRate / divisor);
   rc.vbvInitialDelay = rc.vbvBufferSize;
 }
 
@@ -132,9 +133,26 @@ bool NvidiaVideoEncoder::UsesDesktopFrameBudget() const {
          initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
 }
 
+bool NvidiaVideoEncoder::PrefersSingleLayerHevc() const {
+#ifdef _WIN32
+  return codec_ == VideoCodecType::H265 &&
+         initial_config_.UseDesktopRealtimeRateControl() &&
+         initial_config_.video_degradation_preference ==
+             MiniRtcVideoDegradationPreferenceBalanced &&
+         initial_config_.max_frame_rate <= 60;
+#else
+  return false;
+#endif
+}
+
 int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
                                     bool use_directx, bool allow_layers) {
-  temporal_layers_.Reset(codec_, config.scalability_mode);
+  // At desktop rates reference the preceding picture even when scrolling.
+  // Encoding a disposable picture and then throwing it away spends bits
+  // without improving the next reference frame.
+  const bool single_layer_hevc = PrefersSingleLayerHevc();
+  const auto layers = single_layer_hevc ? ScalabilityMode::kL1T1 : config.scalability_mode;
+  temporal_layers_.Reset(codec_, layers);
   temporal_svc_ = false;
   frame_width_ = config.init_width;
   frame_height_ = config.init_height;
@@ -152,7 +170,9 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
   // cause the capture queue to drop frames.
   const bool use_p2 = codec_ == VideoCodecType::H264 &&
                       config.UseDesktopRealtimeRateControl() && max_fps_ <= 60;
-  preset_guid_ = use_p2 ? NV_ENC_PRESET_P2_GUID : NV_ENC_PRESET_P1_GUID;
+  const char* preset = single_layer_hevc ? "P4" : use_p2 ? "P2" : "P1";
+  preset_guid_ = single_layer_hevc ? NV_ENC_PRESET_P4_GUID
+                                  : use_p2 ? NV_ENC_PRESET_P2_GUID : NV_ENC_PRESET_P1_GUID;
   tuning_info_ = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
   try {
@@ -183,7 +203,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       char device_name[80]{};
       cuDeviceGetName_ld(device_name, sizeof(device_name), cuda_device_);
       LOG_INFO("{} using [{}], preset {}, ultra-low latency", GetEncoderName(),
-               device_name, use_p2 ? "P2" : "P1");
+               device_name, preset);
       if (cuCtxCreate_ld(&cuda_context_, 0, cuda_device_) != CUDA_SUCCESS) return -1;
 
       encoder_ = new NvEncoderCuda(cuda_context_, frame_width_, frame_height_,
@@ -244,17 +264,18 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     // encodeConfig.rcParams.constQP.qpInterB = 25;
     const bool desktop = initial_config_.video_content_type ==
                          MiniRtcVideoContentTypeScreenContent;
-    const bool single_pass = initial_config_.UseDesktopRealtimeRateControl();
+    const bool realtime = initial_config_.UseDesktopRealtimeRateControl();
     if (desktop) {
+      const bool single_pass = realtime && !single_layer_hevc;
       encodeConfig.rcParams.multiPass = single_pass ? NV_ENC_MULTI_PASS_DISABLED
                                                    : NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
       LOG_INFO("{}: {} for desktop {}x{} at {} fps, preset {}", GetEncoderName(),
                single_pass ? "single-pass CBR" : "two-pass CBR (quarter resolution)",
-               frame_width_, frame_height_, max_fps_, use_p2 ? "P2" : "P1");
+               frame_width_, frame_height_, max_fps_, preset);
     }
-    encodeConfig.rcParams.enableAQ = single_pass ? 0 : 1;
-    encodeConfig.rcParams.aqStrength = single_pass ? 0 : 8;
-    encodeConfig.rcParams.enableTemporalAQ = !single_pass &&
+    encodeConfig.rcParams.enableAQ = realtime ? 0 : 1;
+    encodeConfig.rcParams.aqStrength = realtime ? 0 : 8;
+    encodeConfig.rcParams.enableTemporalAQ = !realtime &&
         encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;
     encodeConfig.rcParams.enableMinQP = 1;
     encodeConfig.rcParams.enableMaxQP = 1;
@@ -275,7 +296,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       // QP, retaining a quality bound while subsequent deltas refine text.
       encodeConfig.rcParams.maxQP.qpIntra = codec_ == VideoCodecType::H264 ? 44 : 45;
       encodeConfig.rcParams.maxQP.qpInterP = max_delta_qp_;
-      ConfigureDesktopBuffer(encodeConfig.rcParams);
+      ConfigureDesktopBuffer(encodeConfig.rcParams, single_layer_hevc);
 #ifdef _WIN32
       // Leave room for headers and other streams within the 120 ms pacer
       // deadline. The next rate update restores the regular desktop VBV.
@@ -293,7 +314,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     encodeConfig.rcParams.enableLookahead = 0;
     // SDK 13 exposes SVC separately for each codec. The two newer codecs
     // store the maximum as a zero-based index, unlike H.264.
-    temporal_svc_ = allow_layers && config.scalability_mode != ScalabilityMode::kL1T1 &&
+    temporal_svc_ = allow_layers && layers != ScalabilityMode::kL1T1 &&
         encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_SUPPORT_TEMPORAL_SVC) &&
         encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_NUM_MAX_TEMPORAL_LAYERS) >= 2;
     if (codec_ == VideoCodecType::AV1) {
@@ -694,7 +715,7 @@ int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
   encode_config.rcParams.maxBitRate = bitrate;
   if (UsesDesktopFrameBudget()) {
     encode_config.rcParams.maxQP.qpInterP = max_delta_qp;
-    ConfigureDesktopBuffer(encode_config.rcParams);
+    ConfigureDesktopBuffer(encode_config.rcParams, PrefersSingleLayerHevc());
   }
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.forceIDR = 0;
