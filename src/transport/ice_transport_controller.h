@@ -450,6 +450,7 @@ class IceTransportController
     std::atomic<uint64_t> pacer_rejected_both_total{0};
     uint64_t pacer_rejected_projected_total = 0;
     bool encode_frame_queued = false;  // Protected by stream_senders_mutex_.
+    bool detail_repeat_queued = false;
     std::atomic<uint64_t> encode_queue_dropped_frame_total{0};
     int64_t frame_admission_window_started_ms = 0;
     uint64_t frame_admission_window_capture_start = 0;

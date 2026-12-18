@@ -965,6 +965,7 @@ void IceTransportController::MaybeRefreshDesktopDetail() {
     // Spend at most one 15 fps frame of estimated media per attempt.
     // The encoded timestamp ties the QP to this exact admitted capture.
     const bool allowed = !video_send_paused_ && !context->encode_frame_queued &&
+        !context->detail_repeat_queued &&
         refresh.generation == context->video_settings_generation &&
         now - refresh.due_ms < 75 &&
         refresh.frame.CapturedTimestamp() == context->last_frame_capture_us &&
@@ -1275,8 +1276,14 @@ int IceTransportController::QueueVideoLocked(
           raw_frame, now_ms + 100, settings_generation, target_resolution,
           remaining_refreshes});
     }
-    context->encode_frame_queued = true;
+    // A repeat can wait behind another display's encode. Reserve its own
+    // slot so a new capture always takes priority over the stale image.
+    if (repeat)
+      context->detail_repeat_queued = true;
+    else
+      context->encode_frame_queued = true;
     encode_queue->PostTask([weak_self, weak_context, encode_queue, channel_name, repeat,
+                            source_total = context->source_frame_total,
                             force_i_frame, target_resolution, settings_generation,
                             source_changed,
                             last_keyframe = context->last_keyframe_enqueue_us,
@@ -1293,7 +1300,14 @@ int IceTransportController::QueueVideoLocked(
 
       {
         std::unique_lock lock(self->stream_senders_mutex_);
-        context->encode_frame_queued = false;
+        if (repeat) {
+          context->detail_repeat_queued = false;
+          if (context->source_frame_total != source_total ||
+              self->is_congested_.load() ||
+              encode_queue->CurrentTaskQueueDelayMs() > 50) return;
+        } else {
+          context->encode_frame_queued = false;
+        }
         if (self->video_send_paused_ ||
             context->video_settings_generation != settings_generation) return;
         // The previous encode may have completed an IDR while this input
