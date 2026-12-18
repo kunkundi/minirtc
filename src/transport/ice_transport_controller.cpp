@@ -4912,6 +4912,7 @@ void IceTransportController::ResetFecAdaptation(bool reset_feedback) {
   }
   fec_feedback_snapshots_.clear();
   fec_snapshot_ms_ = -1;
+  video_pacer_budget_ = {};
   std::unique_lock lock(stream_senders_mutex_);
   for (const auto &item : stream_senders_) {
     if (!item.second)
@@ -5066,9 +5067,23 @@ void IceTransportController::UpdateFecProtection() {
         target_bitrate_, audio_budget, control_bps_,
         std::max(sent_media + sent_protection, paced_bps_),
         idle && !overuse, queue_ms, pressure, overhead);
-    const int64_t video_budget = BitrateAllocator::VideoBudget(
+    const int64_t network_budget = BitrateAllocator::VideoBudget(
         target_bitrate_, audio_reserve_bps_, priority + file_reserve,
         video_bitrate_limit_bps_);
+    int64_t video_budget = network_budget;
+    if (videos.empty() || video_send_paused_) {
+      video_pacer_budget_ = {};
+    } else if (media_config_.video_content_type ==
+               MiniRtcVideoContentTypeScreenContent) {
+      // The same wire ceiling funds all displays, their parity and RTX.
+      // Use the applied rate after audio reservation, even on pacer-only
+      // updates. Never feed this local limit back into the GCC estimate.
+      video_budget = video_pacer_budget_.Apply(
+          now_ms, network_budget, backlog.pacing_rate.bps(), controller_->IsPacerLimited());
+      if (log && video_budget < network_budget)
+        LOG_DEBUG("Desktop pacing budget: network_bps={} pacer_bps={} video_bps={}",
+                  network_budget, backlog.pacing_rate.bps(), video_budget);
+    }
     BitrateAllocator::Allocate(video_budget, videos);
     for (const auto &item : stream_senders_) {
       const auto &c = item.second;
@@ -5384,7 +5399,8 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
           backlog.remaining.IsZero())
         encoder_budget = std::min(encoder_budget, resume_limit->bps<int>());
       const int per_video_bitrate = context->video_rate_control.SetRates(
-          encoder_budget, media_config_.min_bitrate, cwnd_reduce_ratio_, now_ms);
+          encoder_budget, media_config_.min_bitrate,
+          video_pacer_budget_.RemainingPushback(cwnd_reduce_ratio_), now_ms);
       if (context->desired_target_bitrate.value_or(0) > 0 && per_video_bitrate <= 0) {
         // A paused display has no capacity observations. Do not resume
         // midway through a trial or carry pre-pause health into a resize.

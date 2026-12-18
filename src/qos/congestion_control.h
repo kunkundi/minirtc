@@ -59,6 +59,8 @@ class CongestionControl {
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,
                                     bool route_changed = false);
 
+  bool IsPacerLimited() const { return pacer_limited_; }
+
   bool IsOverusing() const {
     return delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
   }

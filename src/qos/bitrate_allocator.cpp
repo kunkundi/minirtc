@@ -16,6 +16,40 @@ int64_t BitrateAllocator::VideoBudget(int64_t target_bps,
                              : video;
 }
 
+int64_t BitrateAllocator::PacerBudget::Apply(int64_t now_ms, int64_t video_bps,
+                                             int64_t paced_bps, bool backlogged) {
+  if (video_bps <= 0 || paced_bps <= 0 || now_ms < last_change_ms_) {
+    *this = {};
+    return video_bps;
+  }
+  // Leave room to drain the queue. Once it clears, keep respecting the
+  // pacer ceiling until the limiter releases it. Ramp up on elapsed time,
+  // independently of the frequency of transport feedback.
+  if (!backlogged && !limit_bps_) return video_bps;
+  const int64_t ceiling = backlogged ? std::max<int64_t>(1, paced_bps * 9 / 10)
+                                    : paced_bps;
+  if (!limit_bps_ || ceiling < limit_bps_) {
+    limit_bps_ = ceiling;
+    last_change_ms_ = now_ms;
+  } else if (now_ms - last_change_ms_ >= 100 && ceiling > limit_bps_) {
+    limit_bps_ = std::min(ceiling, limit_bps_ + std::max<int64_t>(1, limit_bps_ / 4));
+    last_change_ms_ = now_ms;
+  }
+  if (limit_bps_ >= video_bps) {
+    *this = {};
+    return video_bps;
+  }
+  allocated_fraction_ = double(limit_bps_) / video_bps;
+  return limit_bps_;
+}
+
+double BitrateAllocator::PacerBudget::RemainingPushback(double reduction) const {
+  // A delivery-rate cut can feed both the pacer and CWND pushback. Only
+  // apply the part that has not already been removed from the wire budget.
+  if (allocated_fraction_ >= 1) return reduction;
+  return std::max(0.0, 1.0 - (1.0 - reduction) / allocated_fraction_);
+}
+
 void BitrateAllocator::Allocate(int64_t budget_bps,
                                 std::vector<Stream*>& streams) {
   int64_t remaining =

@@ -771,6 +771,7 @@ class IceTransportController
  private:
   int video_bitrate_limit_bps_ = 0;  // Accessed only on the congestion queue.
   int64_t target_bitrate_ = 0;
+  BitrateAllocator::PacerBudget video_pacer_budget_;  // CC queue.
   int64_t audio_reserve_bps_ = 0;  // CC queue, audio bypasses the pacer.
   int64_t applied_audio_reserve_bps_ = 0;
   int64_t available_transport_bitrate_ = 0;

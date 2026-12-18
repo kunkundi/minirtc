@@ -30,6 +30,19 @@ class BitrateAllocator {
   static int64_t VideoBudget(int64_t target_bps, int64_t audio_reserve_bps,
                              int64_t other_bps, int video_limit_bps);
 
+  // Connection-wide desktop budget. The pacer rate already excludes audio.
+  class PacerBudget {
+   public:
+    int64_t Apply(int64_t now_ms, int64_t video_bps, int64_t paced_bps,
+                  bool backlogged);
+    double RemainingPushback(double reduction) const;
+
+   private:
+    int64_t limit_bps_ = 0;
+    int64_t last_change_ms_ = -1;
+    double allocated_fraction_ = 1;
+  };
+
   // Pass each active stream once. Updates allocated_bps and reorders the list.
   static void Allocate(int64_t budget_bps, std::vector<Stream*>& streams);
 };
