@@ -300,6 +300,7 @@ class IceTransportController
       uint64_t generation;
       std::pair<int, int> resolution;
       int remaining;
+      bool resize = false;
     };
     std::optional<DetailRefresh> detail_refresh;
     std::optional<int> desired_target_bitrate;

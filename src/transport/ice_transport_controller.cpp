@@ -972,7 +972,18 @@ void IceTransportController::MaybeRefreshDesktopDetail() {
     const auto& quality = context->last_encoder_quality_stats;
     const auto backlog = paced_sender_->GetVideoBacklog();
     const auto budget = context->desired_target_bitrate.value_or(0);
-    // Spend at most one 15 fps frame of estimated media per attempt.
+    // Ordinary deltas provide a size estimate. For a resize, wait for
+    // the accepted IDR to drain and refine only a coarse, settled picture.
+    const bool refine_resize = refresh.resize && !context->last_delta_bytes &&
+        context->last_keyframe_enqueue_us &&
+        now - *context->last_keyframe_enqueue_us / 1000 >= 75 &&
+        context->last_sent_keyframe &&
+        context->last_sent_keyframe->width == refresh.resolution.first &&
+        context->last_sent_keyframe->height == refresh.resolution.second &&
+        context->last_sent_keyframe->projected_bytes <= budget / (8 * 5) &&
+        quality.qp > 38;
+    const bool refine_delta = context->last_delta_bytes > 0 && budget > 0 &&
+        context->last_delta_bytes <= static_cast<size_t>(budget / (8 * 15));
     // The encoded timestamp ties the QP to this exact admitted capture.
     const bool allowed = !video_send_paused_ && !context->encode_frame_queued &&
         !context->detail_repeat_queued &&
@@ -984,9 +995,8 @@ void IceTransportController::MaybeRefreshDesktopDetail() {
         !context->startup.pending && !context->awaiting_budget_keyframe &&
         !context->resolution_upgrade_probe_active && !is_congested_.load() &&
         cwnd_reduce_ratio_ <= 0.01 && backlog.remaining <= TimeDelta::Millis(10) &&
-        !backlog.keyframe_ssrc && budget > 0 && context->last_delta_bytes > 0 &&
+        !backlog.keyframe_ssrc && budget > 0 && (refine_resize || refine_delta) &&
         context->admission_frame_rate.value_or(media_config_.max_frame_rate) >= 10 &&
-        context->last_delta_bytes <= static_cast<size_t>(budget / (8 * 15)) &&
         quality.HasQp() && quality.is_average_qp &&
         quality.NormalizedQp() > kMaxNormalizedQpForUpgrade &&
         video_network_estimate_ &&
@@ -1284,10 +1294,19 @@ int IceTransportController::QueueVideoLocked(
     const auto target_resolution =
         context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
     context->detail_refresh.reset();
-    if (remaining_refreshes > 0 && !source_changed && !force_i_frame) {
+    // A resize can be the last update before capture goes idle. Keep
+    // one candidate through static upgrades and rollbacks, even if the
+    // previous capture was a keepalive. New input cancels it immediately.
+    const auto& last = context->last_sent_keyframe;
+    const bool resize = !repeat && !source_changed && last &&
+        (target_resolution.first != last->width || target_resolution.second != last->height) &&
+        (!context->resolution_upgrade_probe_active || context->resolution_upgrade_probe_static) &&
+        media_config_.desktop_realtime_rate_control &&
+        resolution_adapter_->IsHighDetailBalancedHevc();
+    if (resize || (remaining_refreshes > 0 && !source_changed && !force_i_frame)) {
       context->detail_refresh.emplace(StreamContext::DetailRefresh{
-          raw_frame, now_ms + 100, settings_generation, target_resolution,
-          remaining_refreshes});
+          raw_frame, now_ms + (resize ? 150 : 100), settings_generation, target_resolution,
+          resize ? 1 : remaining_refreshes, resize});
     }
     // A repeat can wait behind another display's encode. Reserve its own
     // slot so a new capture always takes priority over the stale image.
