@@ -4095,9 +4095,9 @@ int IceTransportController::CreateCodecs(rtp::PAYLOAD_TYPE video_pt,
 
   hardware_acceleration_ = hardware_acceleration;
 
-  // AVC and HEVC enhancement pictures can be filtered before RTP without
-  // changing the stream format or requiring support from the receiver.
-  if (video_pt == rtp::H264 || video_pt == rtp::H265)
+  // Filtering non-reference pictures before RTP needs no receiver support.
+  // Only spatial AV1 changes decoder selection and requires negotiation.
+  if (media_config_.scalability_mode != ScalabilityMode::kL2T2)
     media_config_.scalability_mode = ScalabilityMode::kL1T2;
 
   int ret = -1;

@@ -26,6 +26,7 @@
 #include "avt/svt_av1_encoder.h"
 #include "d3d11_capture_feedback.h"
 #include "encoder_input_timing.h"
+#include "encoder_temporal_layers.h"
 #include "h264_bitstream_parser.h"
 #include "video_encoder_factory.h"
 #include "video_frame_cadence.h"
@@ -182,6 +183,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     parser_.Reset();
     av1_sequence_ = {};
     av1_packaging_ = Av1Packaging::Unknown;
+    av1_layers_requested_ = false;
     sequence_ = 0;
     burst_control_.Reset(buffer_duration_ms_);
     last_buffer_log_ms_ = -1;
@@ -509,6 +511,20 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     api_->SetValue(&CODECAPI_AVLowLatencyMode, &low_latency);
     SetUint(api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     SetUint(api_.Get(), CODECAPI_AVEncMPVGOPSize, config_.key_frame_interval);
+    temporal_layers_.Reset(codec_, config_.scalability_mode);
+#ifdef CODECAPI_AVEncVideoTemporalLayerCount
+    // This is a static codec property. Drivers may reject the media types
+    // after accepting it, so retain the existing untuned startup retry.
+    if (applied_tuning && config_.scalability_mode == ScalabilityMode::kL1T2 &&
+        av1_layer_failures_ < 2 &&
+        api_->IsSupported(&CODECAPI_AVEncVideoTemporalLayerCount) == S_OK) {
+      const HRESULT result = SetUint(api_.Get(), CODECAPI_AVEncVideoTemporalLayerCount, 2);
+      av1_layers_requested_ = codec_ == VideoCodecType::AV1 && result == S_OK;
+      if (result == S_OK) *applied_tuning = true;
+      LOG_DEBUG("WMF {} temporal layer request: 0x{:08x}", CodecName(),
+                static_cast<uint32_t>(result));
+    }
+#endif
     ULONG quality_vs_speed = 0;
     if (applied_tuning && quick_sync_desktop_) {
       switch (config_.video_degradation_preference) {
@@ -859,7 +875,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     return S_OK;
   }
 
-  HRESULT PrepareAv1(std::vector<uint8_t>& bytes, bool& key) {
+  HRESULT PrepareAv1(std::vector<uint8_t>& bytes, bool& key, bool& disposable) {
     const HRESULT unwrapped = UnwrapAv1(bytes);
     if (unwrapped != S_OK) return unwrapped;
     Av1TemporalUnit unit;
@@ -867,7 +883,12 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       return MF_E_INVALID_STREAM_DATA;
     if (!unit.has_picture) return S_FALSE;
     key = unit.key_frame;
-    if (force_idr_ && !key) return MF_E_INVALID_STREAM_DATA;
+    disposable = unit.disposable;
+    if (force_idr_ && !key) {
+      if (sequence_ && config_.scalability_mode == ScalabilityMode::kL1T2 && disposable)
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
+      return MF_E_INVALID_STREAM_DATA;
+    }
     if (key && av1_sequence_.obu.empty()) {
       // Some MFTs publish the sequence in the output media type only.
       ComPtr<IMFMediaType> type;
@@ -902,7 +923,15 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (hevc && std::none_of(nalus.begin(), nalus.end(),
                               [](const auto& nalu) { return nalu.type <= 31; }))
       return S_FALSE;  // Parameter sets can precede the coded picture.
-    if (force_idr_ && !key) return MF_E_INVALID_STREAM_DATA;
+    // Intel and NVIDIA MFTs can defer a forced IDR from T1 to the next T0.
+    // Consume that output without sending it, then submit the same capture
+    // once more. A second miss must still fail normal keyframe validation.
+    if (force_idr_ && !key) {
+      if (sequence_ && config_.scalability_mode == ScalabilityMode::kL1T2 &&
+          h26x::IsDisposablePicture(bytes.data(), bytes.size(), hevc))
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
+      return MF_E_INVALID_STREAM_DATA;
+    }
     if (quick_sync_desktop_ && hevc && nalus.back().type <= 31) {
       // Intel CBR can fill the rest of a small desktop access unit with
       // Annex B trailing_zero_8bits. Sending those as slice fragments costs
@@ -943,12 +972,15 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     HRESULT hr = wmf::ReadBytes(sample, bytes);
     if (FAILED(hr)) return hr;
     bool key = false;
-    hr = codec_ == VideoCodecType::AV1 ? PrepareAv1(bytes, key) : PrepareNalus(bytes, key);
+    bool av1_disposable = false;
+    hr = codec_ == VideoCodecType::AV1 ? PrepareAv1(bytes, key, av1_disposable)
+                                       : PrepareNalus(bytes, key);
     if (hr != S_OK) return hr;
     EncodedFrame frame(bytes.data(), bytes.size(), raw.Width(), raw.Height());
     frame.SetEncodedWidth(raw.Width());
     frame.SetEncodedHeight(raw.Height());
     frame.SetFrameType(key ? kVideoFrameKey : kVideoFrameDelta);
+    temporal_layers_.Annotate(frame, av1_disposable);
     frame.SetCapturedTimestamp(raw.CapturedTimestamp());
     frame.SetEncodedTimestamp(clock_->CurrentTime());
     if (codec_ == VideoCodecType::H264) {
@@ -1574,14 +1606,35 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     using SteadyClock = std::chrono::steady_clock;
     auto deadline = SteadyClock::time_point::max();
     MediaEventType event = MEUnknown;
-    if (codec_ != VideoCodecType::H265) return EncodeHardware(raw, frames, event, deadline);
+    auto encode = [&] {
+      const HRESULT hr = EncodeHardware(raw, frames, event, deadline);
+      if (hr != HRESULT_FROM_WIN32(ERROR_RETRY)) return hr;
+      ++sequence_;
+      event = MEUnknown;
+      return EncodeHardware(raw, frames, event, deadline);
+    };
+    if (codec_ != VideoCodecType::H265) {
+      const HRESULT hr = encode();
+      if (!av1_layers_requested_ || SUCCEEDED(hr) ||
+          (event != MEError && hr != E_FAIL)) return hr;
+      // Intel's layered AV1 MFT can accept a bitrate change and then fail
+      // asynchronously on the next picture. Reopen at the new rate and
+      // retry this same texture once. Drop the optional property on a
+      // startup failure or a second failure during this session.
+      av1_layer_failures_ = sequence_ ? av1_layer_failures_ + 1 : 2;
+      LOG_WARN("AV1 MFT failed after {} frames, reopening at {} bps (layers={})",
+               sequence_, config_.init_bitrate, av1_layer_failures_ < 2);
+      reconfigure_ = true;
+      event = MEUnknown;
+      return encode();
+    }
 
     // Allow two normal 2 s waits (explicit buffer and driver default) and a
     // further 2 s for alternate pairs. All retries share the original frame.
     const auto startup_deadline = SteadyClock::now() + std::chrono::seconds(6);
     for (;;) {
       event = MEUnknown;
-      const HRESULT hr = EncodeHardware(raw, frames, event, deadline);
+      const HRESULT hr = encode();
       const bool timeout = hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT);
       if (timeout) {
         ++consecutive_hevc_timeouts_;
@@ -1639,6 +1692,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   const VideoCodecType codec_;
   Av1Sequence av1_sequence_;
   Av1Packaging av1_packaging_ = Av1Packaging::Unknown;
+  bool av1_layers_requested_ = false;
+  unsigned av1_layer_failures_ = 0;
   const ComPtr<ID3D11Device> capture_device_;
   const UINT capture_vendor_;
   MediaCodecConfig config_;
@@ -1647,6 +1702,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       WmfEncoderBurstControl::InitialBufferMsFromEnvironment(buffer_duration_ms_);
   WmfEncoderBurstControl burst_control_;
   bool quick_sync_desktop_ = false;
+  EncoderTemporalLayers temporal_layers_;
   bool bitrate_read_only_ = false;
   int streaming_bitrate_ = 0;
   int streaming_fps_ = 0, candidate_fps_ = 0;
@@ -1957,7 +2013,8 @@ int WmfVideoEncoder::GetResolution(int* width, int* height) const {
 std::string WmfVideoEncoder::GetEncoderName() const {
   return impl_->worker_.Call([&]() -> std::string {
     if (impl_->fallback_) return impl_->fallback_->GetEncoderName();
-    const char* codec = impl_->CodecName();
+    std::string codec = impl_->CodecName();
+    if (impl_->temporal_layers_.Active()) codec += " L1T2";
     if (impl_->capture_vendor_ == kIntelAdapterVendorId)
       return std::string("Quick Sync (") + codec + ")";
     if (impl_->capture_vendor_ == kAmdAdapterVendorId)

@@ -106,7 +106,9 @@ bool NvidiaVideoEncoder::UsesDesktopFrameBudget() const {
 }
 
 int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
-                                    [[maybe_unused]] bool use_directx) {
+                                    bool use_directx, bool allow_layers) {
+  temporal_layers_.Reset(codec_, config.scalability_mode);
+  temporal_svc_ = false;
   frame_width_ = config.init_width;
   frame_height_ = config.init_height;
   key_frame_interval_ = config.key_frame_interval;
@@ -279,8 +281,23 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       h264.repeatSPSPPS = 1;
     }
 
+    if (allow_layers && codec_ == VideoCodecType::H264 &&
+        config.scalability_mode == ScalabilityMode::kL1T2 &&
+        encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_SUPPORT_TEMPORAL_SVC) &&
+        encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_NUM_MAX_TEMPORAL_LAYERS) >= 2) {
+      auto& avc = encodeConfig.encodeCodecConfig.h264Config;
+      avc.enableTemporalSVC = 1;
+      avc.disableSVCPrefixNalu = 1;
+      avc.numTemporalLayers = avc.maxTemporalLayers = 2;
+      temporal_svc_ = true;
+    }
     encoder_->CreateEncoder(&init_params);
   } catch (const NVENCException& exception) {
+    if (temporal_svc_) {
+      LOG_WARN("NVENC rejected temporal coding, retrying without it: {}", exception.what());
+      ReleaseEncoderResources();
+      return InitBackend(config, use_directx, false);
+    }
     LOG_ERROR("NVENC encoder init failed, status=[{}]: {}",
               static_cast<int>(exception.getErrorCode()), exception.what());
     ReleaseEncoderResources();
@@ -389,7 +406,8 @@ int NvidiaVideoEncoder::Encode(
 
 int NvidiaVideoEncoder::EncodeHardware(
     const RawFrame& raw_frame,
-    const std::function<int(const EncodedFrame&)>& on_encoded_image) {
+    const std::function<int(const EncodedFrame&)>& on_encoded_image,
+    bool retry_idr) {
 
 #ifdef SAVE_RECEIVED_NV12_STREAM
   if (const auto* native = raw_frame.NativeFrame()) {
@@ -474,12 +492,23 @@ int NvidiaVideoEncoder::EncodeHardware(
     return -1;
   }
 
-  next_frame_is_key_ = false;
   ++seq_;
+  // A forced IDR on a temporal enhancement slot may produce one last
+  // non-reference P picture. Never forward it labelled as a keyframe.
+  if (temporal_svc_ && key_frame && encoded_packets_.size() == 1 &&
+      h26x::IsDisposablePicture(encoded_packets_[0].data(),
+                                 encoded_packets_[0].size(), false)) {
+    next_frame_is_key_ = true;
+    if (!retry_idr)
+      NVENC_THROW_ERROR("NVENC did not produce the requested IDR", NV_ENC_ERR_GENERIC);
+    return EncodeHardware(raw_frame, on_encoded_image, false);
+  }
+  next_frame_is_key_ = false;
   for (size_t packet_index = 0; packet_index < encoded_packets_.size();
        ++packet_index) {
     const auto& packet = encoded_packets_[packet_index];
     auto packet_type = frame_type;
+    bool av1_disposable = false;
     if (codec_ == VideoCodecType::AV1) {
       Av1TemporalUnit unit;
       if (!ReadAv1TemporalUnit(packet.data(), packet.size(), av1_sequence_, unit) ||
@@ -489,6 +518,7 @@ int NvidiaVideoEncoder::EncodeHardware(
               av1_sequence_.level_index, av1_sequence_.high_tier)))
         NVENC_THROW_ERROR("Invalid AV1 temporal unit or level", NV_ENC_ERR_GENERIC);
       packet_type = unit.key_frame ? kVideoFrameKey : kVideoFrameDelta;
+      av1_disposable = unit.disposable;
     }
     if (on_encoded_image) {
       EncodedFrame encoded_frame(packet.data(), packet.size(),
@@ -496,6 +526,7 @@ int NvidiaVideoEncoder::EncodeHardware(
                                  encoder_->GetEncodeHeight());
 
       encoded_frame.SetFrameType(packet_type);
+      temporal_layers_.Annotate(encoded_frame, av1_disposable);
       encoded_frame.SetEncodedWidth(encoder_->GetEncodeWidth());
       encoded_frame.SetEncodedHeight(encoder_->GetEncodeHeight());
       encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());

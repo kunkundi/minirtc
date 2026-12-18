@@ -141,7 +141,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
       config.scalability_mode == ScalabilityMode::kL2T2) {
     if (auto svc = TryInitEncoder(std::make_unique<AomAv1Encoder>(clock), config))
       return svc;
-    LOG_WARN("AV1 SVC initialization failed, trying single-layer AV1");
+    LOG_WARN("AV1 SVC initialization failed, trying single-resolution AV1");
   }
 #endif
 #if defined(_WIN32) || defined(_WIN64)
@@ -194,6 +194,14 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsDefaultEncoder(
     std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config, VideoCodecType codec_type) {
 #if MINIRTC_HAS_CUDA_ENCODER
   if (CheckIsCudaEncodeSupported(codec_type)) {
+    // The bundled NVENC 12.0 API exposes temporal SVC for AVC only.
+    // NVIDIA's Windows HEVC transform also exposes it through CodecAPI.
+    if (codec_type == VideoCodecType::H265 &&
+        config.scalability_mode == ScalabilityMode::kL1T2) {
+      if (auto encoder = TryInitEncoder(
+              std::make_unique<WmfVideoEncoder>(clock, codec_type), config))
+        return encoder;
+    }
     if (auto encoder = TryInitEncoder(std::make_unique<NvidiaVideoEncoder>(clock, codec_type), config))
       return encoder;
   }

@@ -59,6 +59,7 @@ class SvtAv1Encoder : public MediaCodec {
   MiniRtcVideoDegradationPreference video_degradation_preference_ =
       MiniRtcVideoDegradationPreferenceMaintainFrameRate;
   bool force_idr_ = false;
+  bool temporal_layers_ = false;
   unsigned int seq_ = 0;
 
   FILE* file_av1_ = nullptr;

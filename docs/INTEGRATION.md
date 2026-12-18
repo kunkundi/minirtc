@@ -69,7 +69,7 @@ AV1 发送端设置 `params.av1_encoding = true`，添加视频流后提交 NV12
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `MINIRTC_ENABLE_AOM` | `false` | 使用 libaom 发送 [AV1 分层视频](#video-layers)，接收端无需开启 |
+| `MINIRTC_ENABLE_AOM` | `false` | 使用 libaom 发送 [AV1 双空间层视频](#video-layers)，接收端无需开启 |
 | `USE_CUDA` | `false` | 在支持的平台编入 NVIDIA 编解码后端 |
 | `CUDA_DIR` | 空，自动检测 | 优先显式配置，再检查 `CUDA_PATH` / `CUDA_HOME` 及常见安装路径 |
 | `MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES` | `false` | 是否允许从 VPN / TUN 等虚拟接口收集 ICE 候选 |
@@ -241,10 +241,17 @@ int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
 
 | 模式 | 编码器 | 切层行为 |
 | --- | --- | --- |
-| `L1T2` | OpenH264，支持分层的 macOS 11.3+ 低延迟 VideoToolbox H.264 / H.265 | 保持分辨率，T0 通常保留约一半帧率。只过滤编码器确认可丢弃的帧 |
+| `L1T2` | OpenH264、NVENC H.264、Android MediaCodec H.264 | 保持分辨率，T0 通常保留约一半帧率 |
+| `L1T2` | Windows Media Foundation、AMD AMF、macOS 11.3+ 低延迟 VideoToolbox 的 H.264 / H.265 | 支持时请求两个时域层。只过滤码流或编码器明确标识的非参考帧 |
+| `L1T2` | SVT-AV1 | 将低延迟编码的所有参考帧归入 T0，只有高层非参考帧归入 T1。默认构建即可使用 |
+| `L1T2` | Windows Media Foundation、AMD AMF、Android MediaCodec 的 AV1 | 请求两个时域层。仅当单帧码流明确不更新任何参考槽时，才允许过滤该帧。无法确认时保留原帧 |
 | `L2T2` | 启用 `MINIRTC_ENABLE_AOM` 的 libaom AV1 | S0 宽高约为输入的一半，S1 为完整尺寸。码率降低时暂停 S1，恢复时从当前 S0 的基础时域帧重建 S1 的参考关系，无需额外关键帧。输入短边小于 180 像素时使用 `L1T2` |
 
-AV1 分别协商两个方向。发送方声明 `a=x-minirtc-av1-svc-send:L2T2`，接收方声明 `a=x-minirtc-av1-svc-recv:L2T2`。该方向协商成功后用 dav1d 解码，应用应按每帧实际宽高显示。旧版对端保留单层 AV1。浏览器连接不使用这些私有属性。
+当前捆绑的 NVENC 12.0 只为 H.264 提供时域 SVC 开关。Windows 发送分层 H.265 时优先尝试 Media Foundation 硬编。直连 NVENC 的 H.265 和 AV1 保留原有编码配置，仅在输出中检测到可独立丢弃的帧时启用过滤。硬件不支持分层时仍可发送视频。统计中的 `video_encoder` 会标出分层模式。
+
+部分 Intel AV1 驱动在调整码率时会额外产生关键帧，也可能在接受新码率后异步报错。Media Foundation 编码器会按当前码率重新打开并重试该帧。若启动即报错或同一会话再次报错，重试时不再请求分层。
+
+AV1 双空间层按方向协商。发送方声明 `a=x-minirtc-av1-svc-send:L2T2`，接收方声明 `a=x-minirtc-av1-svc-recv:L2T2`。该方向协商成功后用 dav1d 解码，应用应按每帧实际宽高显示。旧版对端保留单一分辨率，发送端仍可过滤 SVT-AV1 的非参考帧。浏览器连接不使用这些私有属性。
 
 连接建立后，调用 `MiniRtcSetVideoLayerLimit` 限制发往指定对端的一路视频。最后两个参数依次是最高空间层和最高时域层，均可取 0 或 1。将 `display` 换成注册的发送流 ID。
 

@@ -61,6 +61,7 @@ int SvtAv1Encoder::Init(const MediaCodecConfig& config) {
   target_bitrate_ =
       ClampEncoderTargetBitrate(config.average_bitrate, max_bitrate_);
   max_fps_ = config.max_frame_rate;
+  temporal_layers_ = config.scalability_mode != ScalabilityMode::kL1T1;
   level_ = config.av1_level;
   key_frame_interval_ = config.key_frame_interval;
   max_payload_size_ = config.max_payload_size;
@@ -260,6 +261,13 @@ int SvtAv1Encoder::Encode(
       encoded_frame.SetFrameType((output_packet->pic_type == EB_AV1_KEY_PICTURE)
                                      ? kVideoFrameKey
                                      : kVideoFrameDelta);
+      // Low-delay SVT normally has three prediction levels. Collapse all
+      // reference pictures into T0, including the middle prediction level.
+      if (temporal_layers_) {
+        const bool disposable = output_packet->temporal_layer_index > 0 &&
+                                output_packet->pic_type == EB_AV1_NON_REF_PICTURE;
+        encoded_frame.SetLayers({ScalabilityMode::kL1T2, 0, disposable ? 1 : 0});
+      }
       encoded_frame.SetEncodedWidth(frame_width_);
       encoded_frame.SetEncodedHeight(frame_height_);
       encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
@@ -309,7 +317,9 @@ int SvtAv1Encoder::GetResolution(int* width, int* height) const {
   return 0;
 }
 
-std::string SvtAv1Encoder::GetEncoderName() const { return "SVT-AV1 (AV1)"; }
+std::string SvtAv1Encoder::GetEncoderName() const {
+  return temporal_layers_ ? "SVT-AV1 (AV1 L1T2)" : "SVT-AV1 (AV1)";
+}
 
 int SvtAv1Encoder::ResetEncodeResolution(unsigned int width,
                                          unsigned int height) {
