@@ -55,6 +55,8 @@ class ResolutionAdapter {
                           double previous, bool allow_discount) const;
   int MinimumMediaBitrate() const;
   int MaxMediaBitrate(int width, int height) const;
+  bool IsBalancedDesktop() const;
+  bool IsHighDetailBalancedDesktop() const;
   bool IsHighDetailBalancedHevc() const;
   int MaxUpgradePixels(int confirmed_bps, double motion_cost,
                        size_t refresh_budget) const;

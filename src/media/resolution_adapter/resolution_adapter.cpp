@@ -155,15 +155,22 @@ int ResolutionAdapter::GetMaxPixelsForQuality() const {
   return video_bitrate::MaxPixels(video_quality_);
 }
 
-bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
-  return hevc_ && video_quality_ == MiniRtcVideoQualityHigh &&
-         video_content_type_ == MiniRtcVideoContentTypeScreenContent &&
+bool ResolutionAdapter::IsBalancedDesktop() const {
+  return video_content_type_ == MiniRtcVideoContentTypeScreenContent &&
          video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced;
+}
+
+bool ResolutionAdapter::IsHighDetailBalancedDesktop() const {
+  return IsBalancedDesktop() && video_quality_ == MiniRtcVideoQualityHigh;
+}
+
+bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
+  return hevc_ && IsHighDetailBalancedDesktop();
 }
 
 int ResolutionAdapter::MaxUpgradePixels(int confirmed_bps, double motion_cost,
                                          size_t refresh_budget) const {
-  if (!IsHighDetailBalancedHevc()) return GetMaxPixelsForQuality();
+  if (!IsHighDetailBalancedDesktop()) return GetMaxPixelsForQuality();
   // Keep fast bootstrap through 1080p even without a full observation window.
   // Price resumed motion at up to 30 fps instead of the 15 fps spatial
   // floor. A cheap idle delta must not qualify a large resize on its own.

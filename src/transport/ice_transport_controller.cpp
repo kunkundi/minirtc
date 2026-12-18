@@ -954,7 +954,7 @@ int IceTransportController::MaxUpgradePixels(const StreamContext& context,
   const int pixels = resolution_adapter_->MaxUpgradePixels(
       confirmed_bps, context.upgrade_window.MotionCost(context.observed_motion_cost),
       refresh_budget);
-  return resolution_adapter_->IsHighDetailBalancedHevc()
+  return resolution_adapter_->IsBalancedDesktop()
              ? context.upgrade_failure.Limit(now_ms, confirmed_bps, pixels)
              : pixels;
 }
@@ -1234,7 +1234,7 @@ int IceTransportController::QueueVideoLocked(
       // If pacing tightened meanwhile, keep sending deltas at the proven
       // size instead of discarding an oversized IDR and forcing another.
       if (context->resolution_upgrade_probe_static && paced_sender_ &&
-          resolution_adapter_->IsHighDetailBalancedHevc()) {
+          resolution_adapter_->IsBalancedDesktop()) {
         const auto& last = context->last_sent_keyframe;
         const int64_t pixels = int64_t(context->resolution_upgrade_probe_target_width) *
                                context->resolution_upgrade_probe_target_height;
@@ -2530,7 +2530,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           !context->frame_admission_rate_dropped_samples));
     bool quiet_probe = false;
     if (encoded_frame_rate_window_updated && windows >= 2 && !keyframe_recovery &&
-        resolution_adapter_ && resolution_adapter_->IsHighDetailBalancedHevc() &&
+        resolution_adapter_ && resolution_adapter_->IsHighDetailBalancedDesktop() &&
         context->freeze_resolution && context->static_content_candidate &&
         !context->awaiting_budget_keyframe && !send_pressure && !encode_pressure &&
         context->encode_queue_delay_window_ready && usable_qp && paced_sender_ &&
@@ -2565,7 +2565,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
 
     const bool require_meaningful_step =
-        resolution_adapter_->IsHighDetailBalancedHevc() ||
+        resolution_adapter_->IsHighDetailBalancedDesktop() ||
         (h264_screen && video_quality_ == MiniRtcVideoQualityHigh);
     // Even-pixel rounding can make the next rung too small to ever pass
     // the resize hysteresis (e.g. 320x180 -> 352x198). In that case the
@@ -2640,7 +2640,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       if (context->keyframe_limited_upgrade) {
         std::tie(nw, nh) = FitVideoResolution(nw, nh, bw * 3 / 2, bh * 3 / 2);
       } else if (initial_fast_recovery ||
-                 (late_native_recovery && resolution_adapter_->IsHighDetailBalancedHevc())) {
+                 (late_native_recovery && resolution_adapter_->IsHighDetailBalancedDesktop())) {
         std::tie(nw, nh) = FitVideoResolution(nw, nh, bw * 2, bh * 2);
       }
     }
@@ -2656,7 +2656,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       if (upgrade_budget == 0) return;
     }
     auto [budget_width, budget_height] = budget_resolution();
-    if (!keyframe_recovery && resolution_adapter_->IsHighDetailBalancedHevc()) {
+    if (!keyframe_recovery && resolution_adapter_->IsBalancedDesktop()) {
       const int pixels = MaxUpgradePixels(*context, now_ms, upgrade_budget);
       if (int64_t(budget_width) * budget_height > pixels) {
         std::tie(budget_width, budget_height) = FitVideoResolution(
@@ -2711,7 +2711,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
             nw, nh, context->source_width, context->source_height);
         std::tie(nw, nh) = lower.first > next_step.first ? lower : next_step;
       }
-      if (resolution_adapter_->IsHighDetailBalancedHevc() && !keyframe_recovery &&
+      if (resolution_adapter_->IsHighDetailBalancedDesktop() && !keyframe_recovery &&
           !quiet_probe && !video_resolution_width_ && !video_resolution_height_) {
         // Respect both the confirmed ceiling and the current allocation.
         // Never enlarge a step already limited by a failed refresh.
@@ -4920,16 +4920,13 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
           // At one frame per second, check two sparse windows and small
           // deltas instead of waiting for a 15-sample motion trial.
           const auto windows = context->encoded_frame_rate_valid_window_count;
-          const bool sparse_desktop = is_screen_content &&
-              video_quality_ == MiniRtcVideoQualityHigh &&
-              (video_codec_type_ == VideoCodecType::H264 ||
-               video_codec_type_ == VideoCodecType::H265) &&
+          const bool sparse_desktop = resolution_adapter_->IsHighDetailBalancedDesktop() &&
               windows >= 2 && context->encoded_frame_rate_windows[windows - 2] <= 2 &&
               context->measured_capture_input_frame_rate <= 2 &&
               context->measured_encoded_frame_rate ==
                   context->measured_capture_input_frame_rate;
           bool idle_detail = false;
-          if ((sparse_desktop || (resolution_adapter_->IsHighDetailBalancedHevc() &&
+          if ((sparse_desktop || (resolution_adapter_->IsHighDetailBalancedDesktop() &&
                                   context->frame_admission_metrics_ready)) &&
               !static_content_network_critical && !is_congested_.load() &&
               cwnd_reduce_ratio_ <= 0.01 &&
@@ -5040,7 +5037,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
             }
             std::tie(width, height) = FitVideoResolution(
                 source_width, source_height, width, height, context->encoder_limits, pixels);
-            if (resolution_adapter_->IsHighDetailBalancedHevc() &&
+            if (resolution_adapter_->IsHighDetailBalancedDesktop() &&
                 !video_resolution_width_ && !video_resolution_height_) {
               std::tie(width, height) = VideoAdaptationPolicy::PreferIntegerScale(
                   source_width, source_height, int64_t(bw) * bh,
@@ -5541,7 +5538,7 @@ void IceTransportController::UpdateFecProtection() {
       }
       config.version = version;
       c->fec_protection = config;
-      if (resolution_adapter_->IsHighDetailBalancedHevc()) {
+      if (resolution_adapter_->IsBalancedDesktop()) {
         // Use settled media feedback as well as GCC. A padding probe can
         // lift the estimate while the current picture is still losing packets.
         const bool healthy = active && !pressure && !controller_->IsPacerLimited() &&
@@ -5726,7 +5723,7 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
       }
 
       const int available_bps = static_cast<int>(context->fec_protection.media_bitrate_bps);
-      const int media_bps = resolution_adapter_->IsHighDetailBalancedHevc()
+      const int media_bps = resolution_adapter_->IsBalancedDesktop()
                                 ? context->encoder_budget.Apply(now_ms, available_bps)
                                 : available_bps;
       int delta_fps = 0;
