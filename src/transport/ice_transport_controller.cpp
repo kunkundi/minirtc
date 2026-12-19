@@ -3219,41 +3219,59 @@ int IceTransportController::OnVideoEncoded(
           ? context->resolution_upgrade_probe_base_height
           : std::max(floor_height,
                      static_cast<int>(encoded_frame.EncodedHeight() * scale) & ~1);
+      bool allow_floor_oversize = false;
       if (at_floor) {
-        // External FIRs are coalesced with this retry. An encoder that cannot
-        // fit even the smallest frame must not re-encode it on every capture.
-        context->keyframe_retry_after_ms = now_ms + std::min(
-            500, 50 * context->keyframe_budget_retry_count);
+        // Break infinite floor-resolution drop loops when the pacer is drained
+        // and the hardware encoder still cannot compress the minimum IDR under budget.
+        const bool pacer_drained =
+            !paced_sender_ ||
+            paced_sender_->ExpectedQueueTime() <
+                TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
+        if (context->keyframe_budget_retry_count >= 5 && pacer_drained) {
+          allow_floor_oversize = true;
+          LOG_WARN("Allowing oversized floor keyframe to break deadlock: "
+                   "channel={} bytes={} budget={} size={}x{} attempt={}",
+                   channel_name, encoded_frame.Size(), budget,
+                   encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight(),
+                   context->keyframe_budget_retry_count);
+        } else {
+          // External FIRs are coalesced with this retry. An encoder that cannot
+          // fit even the smallest frame must not re-encode it on every capture.
+          context->keyframe_retry_after_ms = now_ms + std::min(
+              500, 50 * context->keyframe_budget_retry_count);
+        }
       }
-      if (!at_floor || now_ms >= context->next_keyframe_retry_log_ms) {
-        context->next_keyframe_retry_log_ms = now_ms + 5000;
-        LOG_INFO("Keyframe budget retry: channel={} capture_us={} bytes={} "
-                 "budget={} size={}x{} retry={}x{} attempt={} pacer_ms={}",
-                 channel_name, encoded_frame.CapturedTimestamp(), encoded_frame.Size(),
-                 budget, encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight(),
-                 width, height, context->keyframe_budget_retry_count,
-                 paced_sender_ ? paced_sender_->ExpectedQueueTime().ms() : 0);
+      if (!allow_floor_oversize) {
+        if (!at_floor || now_ms >= context->next_keyframe_retry_log_ms) {
+          context->next_keyframe_retry_log_ms = now_ms + 5000;
+          LOG_INFO("Keyframe budget retry: channel={} capture_us={} bytes={} "
+                   "budget={} size={}x{} retry={}x{} attempt={} pacer_ms={}",
+                   channel_name, encoded_frame.CapturedTimestamp(), encoded_frame.Size(),
+                   budget, encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight(),
+                   width, height, context->keyframe_budget_retry_count,
+                   paced_sender_ ? paced_sender_->ExpectedQueueTime().ms() : 0);
+        }
+        if (startup_retry && limited)
+          startup.limit.pixels = std::min(startup.limit.pixels, width * height);
+        if (UsesKeyframeSizeBudget(media_config_))
+          NoteKeyframeBudgetFailure(context, width, height);
+        context->keyframe_failed_pixels =
+            static_cast<int64_t>(encoded_frame.EncodedWidth()) *
+            encoded_frame.EncodedHeight();
+        context->keyframe_failed_bytes =
+            encoded_frame.Size() + encoded_frame.Size() / 20;
+        context->keyframe_failure_ms = clock_->CurrentTimeMs();
+        context->last_resolution_change_ms = clock_->CurrentTimeMs();
+        context->ResetEncodedFrameRateTracking();
+        context->ResetEncoderQualityTracking();
+        context->ResetEncodeQueueDelayTracking();
+        context->post_upgrade_protection_until_ms = 0;
+        context->discarded_keyframe_capture_us =
+            std::max(context->discarded_keyframe_capture_us,
+                     encoded_frame.CapturedTimestamp());
+        FullIntraRequest(channel_name);
+        return 0;
       }
-      if (startup_retry && limited)
-        startup.limit.pixels = std::min(startup.limit.pixels, width * height);
-      if (UsesKeyframeSizeBudget(media_config_))
-        NoteKeyframeBudgetFailure(context, width, height);
-      context->keyframe_failed_pixels =
-          static_cast<int64_t>(encoded_frame.EncodedWidth()) *
-          encoded_frame.EncodedHeight();
-      context->keyframe_failed_bytes =
-          encoded_frame.Size() + encoded_frame.Size() / 20;
-      context->keyframe_failure_ms = clock_->CurrentTimeMs();
-      context->last_resolution_change_ms = clock_->CurrentTimeMs();
-      context->ResetEncodedFrameRateTracking();
-      context->ResetEncoderQualityTracking();
-      context->ResetEncodeQueueDelayTracking();
-      context->post_upgrade_protection_until_ms = 0;
-      context->discarded_keyframe_capture_us =
-          std::max(context->discarded_keyframe_capture_us,
-                   encoded_frame.CapturedTimestamp());
-      FullIntraRequest(channel_name);
-      return 0;
     }
     if (context->awaiting_budget_keyframe && !keyframe) {
       // These frames may reference the key frame we discarded, including
@@ -5061,8 +5079,14 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
                 context->target_height.value_or(source_height);
             if (!context->mapped_target_width.has_value() ||
                 !context->mapped_target_height.has_value()) {
-              context->mapped_target_width = current_width;
-              context->mapped_target_height = current_height;
+              // Do not latch a budget-reduced floor resolution as the static recovery ceiling.
+              if (!context->awaiting_budget_keyframe && !context->keyframe_limited_upgrade) {
+                context->mapped_target_width = current_width;
+                context->mapped_target_height = current_height;
+              } else if (target_width > current_width && target_height > current_height) {
+                context->mapped_target_width = target_width;
+                context->mapped_target_height = target_height;
+              }
             }
 
             if (!was_frozen) {

@@ -625,10 +625,13 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     // the IDR and its first delta. Limit that burst at negotiation time,
     // keeping the same per-pixel minimum and the driver-default retry.
     const int pixels = config_.init_width * config_.init_height;
+    const bool is_amd = capture_vendor_ == kAmdAdapterVendorId ||
+                        (has_vendor && _wcsicmp(vendor, L"VEN_1002") == 0);
     const bool limit_refresh =
         (IsFixedSizeDesktop() || preference == MiniRtcVideoDegradationPreferenceBalanced) &&
         config_.init_bitrate >= pixels;
-    if (configure_buffer && quick_sync_desktop_ && codec_ == VideoCodecType::H265 &&
+    if (configure_buffer && (quick_sync_desktop_ || is_amd) &&
+        codec_ == VideoCodecType::H265 &&
         (4LL * config_.init_bitrate < pixels || limit_refresh)) {
       constexpr int64_t kRefreshBufferMs = 480;
       const int bytes = std::max(pixels / 16, static_cast<int>(
@@ -636,7 +639,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       const auto status = SetUint(api_.Get(), CODECAPI_AVEncCommonBufferSize,
                                   bytes);
       buffer_initialization_write_attempted_ = status == S_OK;
-      LOG_DEBUG("Quick Sync HEVC IDR allowance: bytes={} bitrate={} status=0x{:08x}",
+      LOG_DEBUG("WMF HEVC IDR allowance: bytes={} bitrate={} status=0x{:08x}",
                 bytes, config_.init_bitrate, static_cast<uint32_t>(status));
     }
     ConfigureBufferControl("types_ready", true);
@@ -644,8 +647,6 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (FAILED(hr)) return hr;
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     if (FAILED(hr)) return hr;
-    const bool is_amd = capture_vendor_ == kAmdAdapterVendorId ||
-                        (has_vendor && _wcsicmp(vendor, L"VEN_1002") == 0);
     if (!event_reader_ && is_amd) {
       output_poll_timer_.Attach(CreateWaitableTimerExW(
           nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
