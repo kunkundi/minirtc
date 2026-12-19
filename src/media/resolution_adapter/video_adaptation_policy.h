@@ -324,6 +324,58 @@ public:
     return std::min(configured_frame_rate, kBalancedFrameRate);
   }
 
+  // A spatial trial's resize IDR briefly raises QP. Let the trial's own
+  // rollback threshold judge the new picture instead of letting the
+  // periodic governor cut another cadence rung during the measurement.
+  static bool ShouldUpdateQualityFrameRateLimit(bool screen_content,
+                                                bool admission_window_updated,
+                                                bool upgrade_probe_active) {
+    return screen_content && admission_window_updated && !upgrade_probe_active;
+  }
+
+  // During sustained desktop motion, price an upgrade at balanced cadence.
+  // Pricing the next picture at the low-cadence spatial floor can halve the
+  // frame rate as soon as the resize succeeds. A quality floor governs
+  // bandwidth drops, not the cadence at which a larger picture is admitted.
+  static bool ShouldPreserveUpgradeCadence(
+      bool high_detail_balanced_desktop, bool keyframe_recovery,
+      bool quiet_probe, bool fully_funded, bool cheap_updates,
+      int max_frame_rate, int source_frame_rate, bool static_content_candidate,
+      int64_t encoded_bitrate_bps, int encoder_bps) {
+    return high_detail_balanced_desktop && !keyframe_recovery &&
+           !quiet_probe && !fully_funded && !cheap_updates &&
+           max_frame_rate >= kBalancedFrameRate &&
+           source_frame_rate >= kBalancedFrameRate &&
+           (!static_content_candidate ||
+            (encoder_bps > 0 && encoded_bitrate_bps > encoder_bps / 4));
+  }
+
+  // Price an upgrade trial's bitrate check at the balanced cadence for a
+  // moving desktop too, so a size that only fits at the 15 fps spatial
+  // floor does not pass merely because the low-cadence model has enough bits.
+  static bool PriceUpgradeAtBalancedCadence(
+      bool high_detail_balanced_desktop, bool static_content,
+      int max_frame_rate, int source_frame_rate) {
+    return high_detail_balanced_desktop && !static_content &&
+           max_frame_rate >= kBalancedFrameRate &&
+           source_frame_rate >= kBalancedFrameRate;
+  }
+
+  // A larger picture is only an upgrade if the stream can keep up with
+  // the source cadence after resizing. Quiet or stationary desktops have
+  // nothing to preserve; for moving content require at least 90% of the
+  // balanced cadence (or of a slower source, when it cannot offer more).
+  // The tolerance absorbs one frame of rounding in a short probe window
+  // without accepting a deliberate step down the cadence ladder.
+  static bool ProbeMaintainsCadence(int max_frame_rate, int probe_frame_rate,
+                                    int source_frame_rate,
+                                    bool static_or_quiet) {
+    if (static_or_quiet || source_frame_rate <= 0) return true;
+    const int required =
+        std::min(ReferenceFrameRate(max_frame_rate), source_frame_rate);
+    return probe_frame_rate * 10 >= required * 9;
+  }
+
   static int FrameRateForWindow(uint64_t frames, int64_t duration_ms) {
     if (duration_ms <= 0) return 0;
     return static_cast<int>((frames * 1000 + duration_ms / 2) / duration_ms);

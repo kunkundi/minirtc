@@ -2313,12 +2313,13 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
   }
 
-  // The resize IDR briefly raises QP. At or below balanced cadence let
-  // the trial judge it before the governor cuts another frame-rate rung.
-  // Otherwise successive successful resizes can ratchet 30 fps down to 15.
-  if (screen_content && admission_window_updated &&
-      (!context->resolution_upgrade_probe_fast ||
-       admission_fps > VideoAdaptationPolicy::kBalancedFrameRate)) {
+  // The resize IDR briefly raises QP. Let the trial's own rollback
+  // threshold judge it before the governor cuts another frame-rate rung.
+  // Otherwise successive successful resizes can ratchet 30 fps down to 15,
+  // especially on long-RTT links where the trial runs for several windows.
+  if (VideoAdaptationPolicy::ShouldUpdateQualityFrameRateLimit(
+          screen_content, admission_window_updated,
+          context->resolution_upgrade_probe_active)) {
     // Keep the cap across a spatial trial. Resetting it with the QP
     // estimator would raise both pixel count and cadence on the same IDR.
     context->quality_frame_rate_limit = VideoAdaptationPolicy::QualityFrameRateLimit(
@@ -2460,13 +2461,32 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     const bool probe_window_ready = probe_duration_ms >= kUpgradeProbeMinDurationMs;
     const bool probe_send_pressure =
         (probe_window_ready && send_pressure) || sustained_high_pacer_rejection;
+    const bool probe_static = context->static_content_candidate ||
+                              context->resolution_upgrade_probe_static;
     bool insufficient_bitrate = false;
     if (probe_window_ready && !probe_send_pressure) {
-      const auto [width, height] = budget_resolution(media_bps);
+      // Price a moving desktop at balanced cadence, matching the upgrade
+      // selection budget. Otherwise a size that only fits at the 15 fps
+      // spatial floor can pass the trial and then halve the frame rate.
+      const bool price_at_balanced_cadence =
+          VideoAdaptationPolicy::PriceUpgradeAtBalancedCadence(
+              resolution_adapter_->IsHighDetailBalancedDesktop(), probe_static,
+              media_config_.max_frame_rate,
+              context->measured_source_frame_rate);
+      const auto [width, height] = budget_resolution(
+          media_bps, price_at_balanced_cadence ? profile.motion_fraction : 0);
       insufficient_bitrate = int64_t(width) * height <
           int64_t(context->resolution_upgrade_probe_target_width) *
               context->resolution_upgrade_probe_target_height;
     }
+    // The trial must preserve the cadence it was priced at. A larger
+    // picture that only encodes at 15-20 fps on a 60 fps scrolling desktop
+    // is a regression even when bitrate, QP and queues all look healthy.
+    const bool probe_frame_rate_low =
+        probe_window_ready &&
+        !VideoAdaptationPolicy::ProbeMaintainsCadence(
+            media_config_.max_frame_rate, probe_frame_rate,
+            context->measured_source_frame_rate, probe_static);
     // Opening the new AV1 sequence can delay one queued input. At fewer
     // than 20 samples that single wait is the entire P95. Let the trial
     // collect the remaining samples, but retain all sustained pressure gates.
@@ -2517,6 +2537,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         (frame_health.rate_control_drop_high || probe_qp_too_high) &&
         !network_pressure && !frame_health.pacer_rejection_high &&
         !sustained_high_pacer_rejection && !probe_backlogged && !insufficient_bitrate &&
+        !probe_frame_rate_low &&
         (probe_duration_ms < kSettleMs || awaiting_drop_sample) &&
         HasFullDesktopRate(*context, now_ms))
       return;
@@ -2526,7 +2547,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     // up to one balanced second of samples, without relaxing the QP limit.
     if (screen_content && context->resolution_upgrade_probe_fast &&
         probe_qp_too_high && !probe_send_pressure && !insufficient_bitrate &&
-        !probe_backlogged) {
+        !probe_backlogged && !probe_frame_rate_low) {
       const bool qp_recovering =
           resolution_adapter_->IsHighDetailBalancedDesktop() && usable_qp &&
           context->last_encoder_quality_stats.NormalizedQp() <= rollback_qp &&
@@ -2537,7 +2558,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
 
     if (probe_start_timed_out || probe_send_pressure || insufficient_bitrate ||
-        probe_backlogged || probe_qp_too_high) {
+        probe_backlogged || probe_qp_too_high || probe_frame_rate_low) {
       const int rollback_width =
           context->resolution_upgrade_probe_base_width;
       const int rollback_height =
@@ -2557,6 +2578,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           channel_name,
           probe_start_timed_out ? "resolution_not_applied" :
           insufficient_bitrate ? "insufficient_bitrate" :
+          probe_frame_rate_low ? "low_frame_rate" :
           probe_send_pressure && frame_health.pacer_rejection_high ? "pacer_rejection" :
           probe_send_pressure && frame_health.rate_control_drop_high ? "rate_control" :
           probe_send_pressure ? "network_pressure" :
@@ -2578,6 +2600,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       context->ResetEncodedFrameRateTracking();
       context->ResetEncoderQualityTracking();
       context->ResetEncodeQueueDelayTracking();
+      context->quality_floor_cadence = {};
       context->post_upgrade_protection_until_ms = 0;
       return;
     }
@@ -2594,6 +2617,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       context->ResetEncodedFrameRateTracking();
       context->ResetEncoderQualityTracking();
       context->ResetEncodeQueueDelayTracking();
+      context->quality_floor_cadence = {};
       return;
     }
     if (probe_window_ready) {
@@ -2801,8 +2825,10 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
     // During sustained motion, price a resize at balanced cadence. Pricing
     // the next picture at the 15 fps floor can halve the frame rate as
-    // soon as the resize succeeds. Leave idle refreshes and explicit
-    // quality floors alone, and keep the usual hysteresis after resizing.
+    // soon as the resize succeeds, including when a quality floor is set:
+    // the floor governs bandwidth drops, not cadence at upgrade time.
+    // Leave idle refreshes and cheap delta updates alone, and keep the
+    // usual hysteresis after resizing.
     const int ceiling = resolution_adapter_->MaxMediaBitrate(bw, bh);
     const int encoder_bps = context->video_rate_control.target_bitrate_bps();
     // A full-rate capturer can be sending just a caret or a few glyphs.
@@ -2812,13 +2838,12 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         context->video_rate_control.DeltaFrameRateForBudget(now_ms, encoder_bps / 2) >=
             VideoAdaptationPolicy::kBalancedFrameRate;
     const bool preserve_cadence =
-        resolution_adapter_->IsHighDetailBalancedDesktop() &&
-        video_min_quality_ == MiniRtcVideoQualityFloorOff && !keyframe_recovery &&
-        !quiet_probe && !fully_funded && !cheap_updates &&
-        media_config_.max_frame_rate >= VideoAdaptationPolicy::kBalancedFrameRate &&
-        context->measured_source_frame_rate >= VideoAdaptationPolicy::kBalancedFrameRate &&
-        (!context->static_content_candidate ||
-         context->video_rate_control.encoded_bitrate_bps(now_ms) > encoder_bps / 4);
+        VideoAdaptationPolicy::ShouldPreserveUpgradeCadence(
+            resolution_adapter_->IsHighDetailBalancedDesktop(), keyframe_recovery,
+            quiet_probe, fully_funded, cheap_updates,
+            media_config_.max_frame_rate, context->measured_source_frame_rate,
+            context->static_content_candidate,
+            context->video_rate_control.encoded_bitrate_bps(now_ms), encoder_bps);
     // A probe can briefly lift the allocation before the encoder budget
     // catches up. Ignore a cap imposed solely by the current picture size.
     const int64_t upgrade_bps = preserve_cadence && encoder_bps > 0 && encoder_bps < ceiling
