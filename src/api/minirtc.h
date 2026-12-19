@@ -42,9 +42,10 @@ extern "C" {
  * @brief Configure process-wide logging, including before the first MiniRtcCreatePeer.
  *
  * A callback receives diagnostics on the asynchronous logging worker and owns
- * filtering/storage. It replaces the default console/rotating-file outputs.
- * A null callback selects default outputs; MiniRtcLogOff disables logging.
- * Default file output uses the log directory selected at peer creation.
+ * filtering/storage. It replaces the default outputs. A null callback restores
+ * the defaults. MiniRtcLogOff disables logging.
+ * By default, logs go to a rotating file in the directory selected at peer
+ * creation and to the attached debugger on Windows or the console elsewhere.
  *
  * Calls are serialized. Replacement waits for the previous callback to finish,
  * so its user_data may be released after this function returns successfully.
