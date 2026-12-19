@@ -89,6 +89,7 @@ std::vector<ProbeClusterConfig> ProbeController::OnNetworkAvailability(
     NetworkAvailability msg) {
   network_available_ = msg.network_available;
   if (!network_available_) {
+    direct_recovery_target_ = DataRate::Zero();
     initial_retry_deadline_ = Timestamp::MinusInfinity();
     probe_episode_.reset();
     min_valid_probe_id_ = next_probe_cluster_id_;
@@ -146,6 +147,10 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateExponentialProbing(
         ? TimeDelta::Millis(relay_config_.initial_retry_window_ms)
         : config_.alr_probing_interval);
     initial_probe_rate_ = result.back().target_data_rate;
+    // A connection can start inside the bottleneck, with no pre-drop
+    // estimate to remember. Keep a reason to remeasure after it clears.
+    if (require_video_ && !relay_path_)
+      direct_recovery_target_ = initial_probe_rate_;
     initial_retry_count_ = 0;
   }
   return result;
@@ -164,8 +169,15 @@ std::vector<ProbeClusterConfig> ProbeController::SetEstimatedBitrate(
         (alr_end_time_ && at_time - *alr_end_time_ < kAlrEndedTimeout);
     time_of_last_large_drop_ = at_time;
     bitrate_before_last_large_drop_ = estimated_bitrate_;
+    // A single outage can cause several cuts. Keep the first usable rate
+    // as a reason to measure again, never as a replacement for the estimate.
+    if (require_video_ && video_started_ && !relay_path_)
+      direct_recovery_target_ = std::max(direct_recovery_target_,
+                                         estimated_bitrate_ * kProbeFractionAfterDrop);
   }
   estimated_bitrate_ = bitrate;
+  if (estimated_bitrate_ >= direct_recovery_target_)
+    direct_recovery_target_ = DataRate::Zero();
 
   return ContinueProbing(at_time);
 }
@@ -547,6 +559,7 @@ void ProbeController::Reset(Timestamp at_time) {
   alr_end_time_.reset();
   time_of_last_large_drop_ = now;
   bitrate_before_last_large_drop_ = DataRate::Zero();
+  direct_recovery_target_ = DataRate::Zero();
   last_drop_in_alr_ = false;
 }
 
@@ -654,17 +667,35 @@ std::vector<ProbeClusterConfig> ProbeController::Process(
     if (!probes.empty()) loss_recovery_probe_id_ = probes.front().id;
     return probes;
   }
-  const bool measured = require_video_ && enable_periodic_alr_probing_ &&
-      age >= ProbeResultWaitTime() && !settled_lost_ &&
+  const bool delivered = require_video_ && enable_periodic_alr_probing_ &&
+      !settled_lost_ &&
       last_probe_result_id_ == next_probe_cluster_id_ - 1 &&
       IsProbeResultValid(last_probe_result_id_) &&
       last_probe_received_fraction_ >= 0.95;
+  const bool measured = delivered && age >= ProbeResultWaitTime();
   // A desktop can enter ALR after a refresh or partway through recovery.
   // Beyond the first result, require near-full delivery at the probed
   // rate, a fresh second of media feedback and room for a meaningful step.
   auto startup_ceiling = max_bitrate_;
   if (!max_total_allocated_bitrate_.IsZero())
     startup_ceiling = std::min(startup_ceiling, max_total_allocated_bitrate_);
+  // During direct recovery a completed probe need not wait for the
+  // missing-result timeout. Require a full loss-settling interval, fresh
+  // feedback and ordinary video between steps. Never replay the old peak.
+  const auto recovery_ceiling = std::min(startup_ceiling, direct_recovery_target_);
+  if (clean_direct && delivered && age < ProbeResultWaitTime() &&
+      feedback_rtt_ <= TimeDelta::Millis(75) && settled_packets_ >= 40 &&
+      at_time >= last_feedback_time_ &&
+      at_time - last_feedback_time_ < TimeDelta::Millis(100) &&
+      last_feedback_time_ - time_last_probing_initiated_ >=
+          feedback_rtt_ + PacketLossTracker::GracePeriod(feedback_rtt_) &&
+      estimated_bitrate_ >= last_probe_target_ * 0.9 &&
+      estimated_bitrate_ <= recovery_ceiling * 0.8 &&
+      direct_media_received_ >= estimated_bitrate_ * config_.min_probe_duration) {
+    return InitiateProbing(
+        at_time, {std::min(recovery_ceiling, estimated_bitrate_ * config_.alr_probe_scale)},
+        /*probe_further=*/false);
+  }
   const bool confirmed_step = age >= TimeDelta::Seconds(1) &&
       estimated_bitrate_ >= last_probe_target_ * 0.9 &&
       estimated_bitrate_ <= startup_ceiling * 0.7 &&
@@ -682,16 +713,20 @@ std::vector<ProbeClusterConfig> ProbeController::Process(
   }
   // After a large cut even a few desktop frames can fill the reduced
   // budget. ALR probes then stop and additive recovery can take minutes.
-  // Below the starting rate allow one measured step per clean interval.
+  // A low startup rate may already be exceeded on the constrained link.
+  // Allow a measured step toward the pre-drop rate after clean delivery.
   // A failed cluster falls back to the normal ALR cadence. Loss-limited
   // growth is still capped by InitiateProbing and requires kIncreasing.
-  const bool below_start = can_recover && estimated_bitrate_ < start_bitrate_ &&
+  const bool recovering_direct = can_recover && estimated_bitrate_ < startup_ceiling &&
+      (estimated_bitrate_ < start_bitrate_ ||
+       (enable_periodic_alr_probing_ && settled_packets_ >= 20 && !settled_lost_ &&
+        estimated_bitrate_ < direct_recovery_target_)) &&
       (clean_direct || bandwidth_limited_cause_ ==
                            BandwidthLimitedCause::kLossLimitedBweIncreasing);
   const bool follow_up = measured && age < config_.alr_probing_interval &&
       settled_packets_ >= 20 &&
       estimated_bitrate_ >= last_probe_target_ * config_.further_probe_threshold;
-  const bool retry_direct = below_start &&
+  const bool retry_direct = recovering_direct &&
       (follow_up || (!alr_start_time_ && age >= config_.alr_probing_interval));
   if (TimeForAlrProbe(at_time) || retry_direct) {
     return InitiateProbing(
@@ -825,6 +860,7 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
 }
 
 void ProbeController::SetRelayPath(bool relay_path) {
+  if (relay_path_ != relay_path) direct_recovery_target_ = DataRate::Zero();
   relay_path_ = relay_path;
   config_ = ProbeControllerConfig();
   if (relay_path) {
@@ -849,6 +885,7 @@ void ProbeController::OnVideoPacketSent() { video_started_ = true; }
 void ProbeController::OnVideoSendPaused(bool paused) {
   if (video_paused_ == paused) return;
   video_paused_ = paused;
+  direct_recovery_target_ = DataRate::Zero();
   probe_episode_.reset();
   video_started_ = false;
   min_valid_probe_id_ = next_probe_cluster_id_;

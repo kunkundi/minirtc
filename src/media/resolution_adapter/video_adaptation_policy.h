@@ -117,11 +117,13 @@ public:
       current.motion_cost = std::max(current.motion_cost, motion_cost);
     }
 
-    int ConfirmedBps(int64_t now_ms) const {
-      if (started_ms < 0 || now_ms - started_ms < kWindowMs ||
+    int ConfirmedBps(int64_t now_ms, int window_ms = kWindowMs) const {
+      if (started_ms < 0 || last_ms - started_ms < window_ms ||
           now_ms < last_ms || now_ms - last_ms > 500) return 0;
-      int bps = samples.front().bps;
-      for (const auto& sample : samples) bps = std::min(bps, sample.bps);
+      const auto last = last_ms / kBucketMs;
+      int bps = samples[last % samples.size()].bps;
+      for (int i = 1; i <= window_ms / kBucketMs; ++i)
+        bps = std::min(bps, samples[(last - i) % samples.size()].bps);
       return bps;
     }
 
@@ -148,16 +150,43 @@ public:
   // require a sustained improvement before risking the same IDR again.
   // Allow a materially smaller step and expire the estimate as content changes.
   struct UpgradeFailure {
-    void Record(int64_t now_ms, int pixels, int64_t media_bps, bool encode_overload) {
+    void Record(int64_t now_ms, int pixels, int64_t media_bps, bool encode_overload,
+                int64_t retry_ms) {
       failed_ms = now_ms;
+      backoff_until_ms = retry_ms;
       failed_pixels = pixels;
       required_bps = media_bps + media_bps / 4;
       encoder_limited = encode_overload;
     }
 
-    int Limit(int64_t now_ms, int confirmed_bps, int pixels) const {
+    bool Recovered(int64_t now_ms, int confirmed_bps, int64_t retry_ms,
+                   bool at_ceiling = false) const {
+      // Do not release an unrelated cooldown scheduled after this trial.
+      if (encoder_limited || required_bps <= 0 || retry_ms != backoff_until_ms ||
+          now_ms - failed_ms < UpgradeWindow::kWindowMs) return false;
+      // At the source ceiling another 25% is impossible. Keep exponential
+      // spacing (3/6/12 s) for repeated failures even on a healthy path.
+      return confirmed_bps >= required_bps ||
+             (at_ceiling && confirmed_bps > 0 &&
+              now_ms - failed_ms >= (backoff_until_ms - failed_ms) / 2);
+    }
+
+    void OnSuccess(int pixels) {
+      // A successful trial at or above the failed size supersedes its
+      // rate-per-pixel estimate. Smaller steps prove nothing about it.
+      if (pixels >= failed_pixels) *this = {};
+    }
+
+    int Limit(int64_t now_ms, int confirmed_bps, int pixels,
+              bool retry_at_ceiling = false) const {
       if (failed_pixels <= 0 || required_bps <= 0 || now_ms < failed_ms ||
           now_ms - failed_ms >= 30000) return pixels;
+      // A stream already at its maximum cannot demonstrate a further 25%
+      // increase. Retry at most the failed size, even when there is no
+      // intermediate rung. Keep the full restriction for encoder overload.
+      if (retry_at_ceiling && !encoder_limited && confirmed_bps < required_bps &&
+          now_ms - failed_ms >= UpgradeWindow::kWindowMs)
+        return std::min(pixels, failed_pixels);
       // Spare bandwidth cannot fix an overloaded encoder. After a network
       // failure, price any larger retry at the failed rate per pixel plus
       // headroom. A small recovery must not immediately unlock native 4K.
@@ -169,6 +198,7 @@ public:
 
    private:
     int64_t failed_ms = -1;
+    int64_t backoff_until_ms = 0;
     int64_t required_bps = 0;
     int failed_pixels = 0;
     bool encoder_limited = false;

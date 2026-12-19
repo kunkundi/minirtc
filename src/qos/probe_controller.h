@@ -172,6 +172,7 @@ class ProbeController {
   bool enable_periodic_alr_probing_;
   Timestamp time_of_last_large_drop_ = Timestamp::MinusInfinity();
   DataRate bitrate_before_last_large_drop_ = DataRate::Zero();
+  DataRate direct_recovery_target_ = DataRate::Zero();
   bool last_drop_in_alr_ = false;
 
   const bool require_video_;

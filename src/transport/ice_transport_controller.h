@@ -667,17 +667,18 @@ class IceTransportController
     }
 
     int BackoffResolutionUpgrade(int64_t now_ms, bool encode_overload = false) {
-      if (resolution_upgrade_probe_active && resolution_upgrade_probe_bps > 0) {
-        const int pixels = resolution_upgrade_probe_target_width *
-                           resolution_upgrade_probe_target_height;
-        upgrade_failure.Record(now_ms, pixels, resolution_upgrade_probe_bps, encode_overload);
-      }
-      ClearResolutionUpgradeProbe();
-      initial_resolution_recovery = false;
       resolution_upgrade_probe_failure_count =
           std::min(resolution_upgrade_probe_failure_count + 1, 3);
       const int backoff_ms = 3000 << resolution_upgrade_probe_failure_count;
       next_resolution_upgrade_probe_ms = now_ms + backoff_ms;
+      if (resolution_upgrade_probe_active && resolution_upgrade_probe_bps > 0) {
+        const int pixels = resolution_upgrade_probe_target_width *
+                           resolution_upgrade_probe_target_height;
+        upgrade_failure.Record(now_ms, pixels, resolution_upgrade_probe_bps, encode_overload,
+                               next_resolution_upgrade_probe_ms);
+      }
+      ClearResolutionUpgradeProbe();
+      initial_resolution_recovery = false;
       return backoff_ms;
     }
 
@@ -775,6 +776,10 @@ class IceTransportController
 
   int MaxUpgradePixels(const StreamContext& context, int64_t now_ms,
                        size_t refresh_budget) const;
+  bool HasFullDesktopRate(const StreamContext& context, int64_t now_ms) const;
+  bool CanRetryLargeResize(const StreamContext& context, int64_t now_ms) const;
+  size_t UpgradeKeyframeBudget(const StreamContext& context, int64_t now_ms,
+                               const PacedSender::VideoBacklog& queue) const;
   void MaybeRefreshDesktopDetail();
   int QueueVideoLocked(const std::string& channel_name,
                        const std::shared_ptr<StreamContext>& context,
