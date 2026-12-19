@@ -131,6 +131,8 @@ class PeerConnection {
                          int max_spatial_id, int max_temporal_id);
   int SetVideoSendPaused(const std::string& remote_id, bool paused);
   int SetAudioSendPaused(const std::string& remote_id, bool paused);
+  int UpdateVideoMinimums(const std::string& remote_id, int min_short_edge,
+                          std::optional<MiniRtcVideoQualityFloor> min_quality);
   int UpdateVideoResolution(const std::string& remote_id, int width, int height);
   int UpdateVideoSettings(const std::string& remote_id, MiniRtcVideoQuality quality,
                           int frame_rate,

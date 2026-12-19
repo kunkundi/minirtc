@@ -116,6 +116,8 @@ class IceTransport {
   int SetVideoSendPaused(bool paused);
   int SetAudioSendPaused(bool paused);
   int UpdateVideoResolution(int width, int height);
+  int UpdateVideoMinimums(int min_short_edge,
+                          std::optional<MiniRtcVideoQualityFloor> min_quality);
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference);
 

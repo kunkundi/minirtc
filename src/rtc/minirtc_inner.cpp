@@ -9,6 +9,7 @@
 #include <memory>
 #include <new>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <system_error>
 
 #include "ice_agent.h"
@@ -468,6 +469,29 @@ int MiniRtcUpdateVideoResolution(MiniRtcPeerPtr* peer_ptr,
     return -1;
   return peer_ptr->peer_connection->UpdateVideoResolution(
       std::string(remote_id, remote_id_size), width, height);
+}
+
+static int UpdateVideoMinimums(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
+    int min_short_edge, std::optional<MiniRtcVideoQualityFloor> min_quality) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !remote_id || !remote_id_size ||
+      (min_short_edge != 0 && (min_short_edge < 2 || min_short_edge > 16384)))
+    return -1;
+  return peer_ptr->peer_connection->UpdateVideoMinimums(
+      std::string(remote_id, remote_id_size), (min_short_edge + 1) & ~1, min_quality);
+}
+
+int MiniRtcUpdateVideoMinimums(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
+    int min_short_edge, MiniRtcVideoQualityFloor min_quality) {
+  if (static_cast<unsigned>(min_quality) > MiniRtcVideoQualityFloorHigh) return -1;
+  return UpdateVideoMinimums(peer_ptr, remote_id, remote_id_size, min_short_edge, min_quality);
+}
+
+int MiniRtcUpdateVideoMinShortEdge(MiniRtcPeerPtr* peer_ptr,
+                                    const char* remote_id, size_t remote_id_size,
+                                    int min_short_edge) {
+  return UpdateVideoMinimums(peer_ptr, remote_id, remote_id_size, min_short_edge, std::nullopt);
 }
 
 int MiniRtcRequestAllVideoKeyFrames(MiniRtcPeerPtr* peer_ptr) {

@@ -170,6 +170,13 @@ int MiniRtcConnection::UpdateVideoResolution(int width, int height) {
   return ice_transport_ ? ice_transport_->UpdateVideoResolution(width, height) : -1;
 }
 
+int MiniRtcConnection::UpdateVideoMinimums(
+    int min_short_edge, std::optional<MiniRtcVideoQualityFloor> min_quality) {
+  return ice_transport_
+             ? ice_transport_->UpdateVideoMinimums(min_short_edge, min_quality)
+             : -1;
+}
+
 int MiniRtcConnection::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {

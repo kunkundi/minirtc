@@ -53,6 +53,18 @@ inline std::pair<int, int> FitVideoResolution(int source_width, int source_heigh
           fit_axis(source_height, source_width, max_height, max_width)};
 }
 
+// Use the short axis as the constraint so portrait and ultrawide sources
+// keep their shape. The caller supplies the source after hard size limits.
+inline std::pair<int, int> VideoShortEdgeFloor(int width, int height, int min_short_edge) {
+  if (min_short_edge <= 0) return {};
+  VideoResolutionLimits bounds;
+  if (width < height)
+    bounds.max_width = min_short_edge;
+  else
+    bounds.max_height = min_short_edge;
+  return FitVideoResolution(width, height, 0, 0, bounds);
+}
+
 // Prefer a delivered picture at the low end of the ladder. Before the first
 // IDR, use the bounded source instead. Never promote a failed upgrade or
 // jump back to a high-resolution picture on a constrained path.

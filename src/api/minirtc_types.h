@@ -202,6 +202,14 @@ typedef enum MiniRtcVideoQuality {
   MiniRtcVideoQualityHigh
 } MiniRtcVideoQuality;
 
+/// Optional encoding quality target, independent of the video quality preset.
+typedef enum MiniRtcVideoQualityFloor {
+  MiniRtcVideoQualityFloorOff = 0,
+  MiniRtcVideoQualityFloorLow,
+  MiniRtcVideoQualityFloorMedium,
+  MiniRtcVideoQualityFloorHigh
+} MiniRtcVideoQualityFloor;
+
 /// Preferred native video codec. H.265 requires hardware HEVC Main encoding to send and decoding to receive.
 typedef uint8_t MiniRtcVideoCodec;
 enum {

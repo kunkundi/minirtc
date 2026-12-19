@@ -119,6 +119,9 @@ class ConnectionInterface {
   virtual int SetVideoLayerLimit(const char*, int, int) { return -1; }
   virtual int SetVideoSendPaused(bool) { return -1; }
   virtual int SetAudioSendPaused(bool) { return -1; }
+  virtual int UpdateVideoMinimums(int, std::optional<MiniRtcVideoQualityFloor>) {
+    return -1;
+  }
   virtual int UpdateVideoResolution(int, int) { return -1; }
   virtual int UpdateVideoSettings(MiniRtcVideoQuality, int,
                                   MiniRtcVideoDegradationPreference) {

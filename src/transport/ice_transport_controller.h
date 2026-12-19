@@ -146,6 +146,8 @@ class IceTransportController
   int SetVideoSendPaused(bool paused);
   int SetAudioSendPaused(bool paused);
   int UpdateVideoResolution(int width, int height);
+  int UpdateVideoMinimums(int min_short_edge,
+                          std::optional<MiniRtcVideoQualityFloor> min_quality);
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference);
 
@@ -327,7 +329,8 @@ class IceTransportController
     std::optional<int> target_width;
     std::optional<int> target_height;
     VideoResolutionLimits encoder_limits;  // published by the encode queue
-    std::pair<int, int> encoder_floor{};  // learned after a rejected downscale
+    // Configured minimum, raised if the encoder rejects a smaller picture.
+    std::pair<int, int> resolution_floor{};
     int source_width = 0;   // capture fitted to viewport and encoder limits
     int source_height = 0;  // aspect-ratio anchor for further adaptation
     std::optional<int64_t> last_active_time;
@@ -355,6 +358,7 @@ class IceTransportController
     EncoderInputCadence encoder_input_cadence;
     std::optional<int> admission_frame_rate;
     int quality_frame_rate_limit = 0;
+    VideoAdaptationPolicy::QualityFloorCadence quality_floor_cadence;
     VideoAdaptationPolicy::CadenceRecovery cadence_recovery;
     VideoAdaptationPolicy::UpgradeWindow upgrade_window;
     VideoAdaptationPolicy::EncoderBudget encoder_budget;
@@ -575,10 +579,10 @@ class IceTransportController
     int64_t first_unanswered_decode_ms = 0;  // Decode queue only.
     int64_t last_decode_stall_request_ms = 0;
 
-    void ApplyEncoderFloor(int& width, int& height) const {
-      if (width < encoder_floor.first || height < encoder_floor.second) {
-        width = encoder_floor.first;
-        height = encoder_floor.second;
+    void ApplyResolutionFloor(int& width, int& height) const {
+      if (width < resolution_floor.first || height < resolution_floor.second) {
+        width = resolution_floor.first;
+        height = resolution_floor.second;
       }
     }
 
@@ -588,7 +592,7 @@ class IceTransportController
       auto size = FitVideoResolution(source_width, source_height,
                                      target_width.value_or(source_width),
                                      target_height.value_or(source_height), {}, max_pixels);
-      ApplyEncoderFloor(size.first, size.second);
+      ApplyResolutionFloor(size.first, size.second);
       return size;
     }
 
@@ -870,6 +874,9 @@ class IceTransportController
   // Physical viewport bound for this peer; guarded by stream_senders_mutex_.
   int video_resolution_width_ = 0;
   int video_resolution_height_ = 0;
+  int video_min_short_edge_ = 0;
+  MiniRtcVideoQualityFloor video_min_quality_ = MiniRtcVideoQualityFloorOff;
+  void RefreshVideoResolutionLocked(bool changed);
   MiniRtcVideoQuality video_quality_;
 
   std::vector<uint8_t> local_key_;

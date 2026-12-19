@@ -2017,6 +2017,13 @@ int IceTransport::UpdateVideoResolution(int width, int height) {
   return ice_transport_controller_ ? ice_transport_controller_->UpdateVideoResolution(width, height) : -1;
 }
 
+int IceTransport::UpdateVideoMinimums(
+    int min_short_edge, std::optional<MiniRtcVideoQualityFloor> min_quality) {
+  return ice_transport_controller_
+             ? ice_transport_controller_->UpdateVideoMinimums(min_short_edge, min_quality)
+             : -1;
+}
+
 int IceTransport::UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                                       MiniRtcVideoDegradationPreference preference) {
   return ice_transport_controller_

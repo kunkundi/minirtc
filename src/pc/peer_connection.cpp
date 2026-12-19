@@ -691,6 +691,15 @@ int PeerConnection::SetAudioSendPaused(const std::string& remote_id, bool paused
   return it->second->SetAudioSendPaused(paused);
 }
 
+int PeerConnection::UpdateVideoMinimums(
+    const std::string& remote_id, int min_short_edge,
+    std::optional<MiniRtcVideoQualityFloor> min_quality) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  const auto it = peer_connection_map_.find(remote_id);
+  if (it == peer_connection_map_.end() || !it->second) return -1;
+  return it->second->UpdateVideoMinimums(min_short_edge, min_quality);
+}
+
 int PeerConnection::UpdateVideoResolution(const std::string& remote_id,
                                            int width, int height) {
   std::shared_lock lock(peer_connection_map_mutex_);

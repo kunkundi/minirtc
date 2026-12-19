@@ -28,9 +28,12 @@ bool IsRefreshPicture(const std::vector<uint8_t>& packet, bool hevc) {
   return false;
 }
 
-void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, bool balanced_hevc) {
-  // Keep balanced desktop HEVC deltas within one 16 Hz update even after rate changes.
-  const unsigned divisor = balanced_hevc ? 16u : 6u;
+void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, bool balanced_hevc, uint32_t fps) {
+  // Let slower HEVC cadence buy more bits per picture, leaving room for
+  // headers and repairs within the 120 ms desktop admission deadline.
+  unsigned divisor = balanced_hevc ? 16u : 6u;
+  if (balanced_hevc && fps < VideoAdaptationPolicy::kBalancedMinimumFrameRate)
+    divisor = std::max(10u, fps);
   rc.vbvBufferSize = std::max(1u, rc.averageBitRate / divisor);
   rc.vbvInitialDelay = rc.vbvBufferSize;
 }
@@ -291,7 +294,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       // QP, retaining a quality bound while subsequent deltas refine text.
       encodeConfig.rcParams.maxQP.qpIntra = codec_ == VideoCodecType::H264 ? 44 : 45;
       encodeConfig.rcParams.maxQP.qpInterP = max_delta_qp_;
-      ConfigureDesktopBuffer(encodeConfig.rcParams, balanced_hevc);
+      ConfigureDesktopBuffer(encodeConfig.rcParams, balanced_hevc, max_fps_);
 #ifdef _WIN32
       // Leave room for headers and other streams within the 120 ms pacer
       // deadline. The next rate update restores the regular desktop VBV.
@@ -722,7 +725,7 @@ int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
   encode_config.rcParams.maxBitRate = bitrate;
   if (UsesDesktopFrameBudget()) {
     encode_config.rcParams.maxQP.qpInterP = max_delta_qp;
-    ConfigureDesktopBuffer(encode_config.rcParams, UsesBalancedDesktopHevc());
+    ConfigureDesktopBuffer(encode_config.rcParams, UsesBalancedDesktopHevc(), fps);
   }
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.forceIDR = 0;
@@ -750,10 +753,10 @@ bool NvidiaVideoEncoder::PrefersAdmissionFrameRate() const {
 int NvidiaVideoEncoder::SetInputFrameRate(int fps) {
   if (fallback_) return fallback_->SetInputFrameRate(fps);
   if (!encoder_ || !UsesDesktopFrameBudget() || fps <= 0) return -1;
-  // Match the desktop admission ladder while bounding the per-picture
-  // budget after idle captures. A 30 fps floor defeats the 15/20/24 rungs.
+  // The transport passes the admission ceiling, not the measured idle
+  // rate. Keep the per-picture budget aligned even below balanced cadence.
   const uint32_t rate = std::min(initial_config_.max_frame_rate,
-      std::max(VideoAdaptationPolicy::kBalancedMinimumFrameRate, fps));
+      std::max(VideoAdaptationPolicy::kFrameRates.front(), fps));
   if (rate == admission_fps_) return 0;
   if (rate != max_fps_ && ReconfigureRate(average_bitrate_, rate, max_delta_qp_) != 0)
     return -1;

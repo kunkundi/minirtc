@@ -50,6 +50,16 @@ class Stream {
   std::mutex audio_encode_mutex_;
   std::mutex video_admission_mutex_;
   VideoFrameCadence video_frame_cadence_;
+  // A late asynchronous callback retains only its own settings' feedback.
+  struct QualityFeedback {
+    std::mutex mutex;
+    VideoAdaptationPolicy::QualityFloorCadence cadence;
+  };
+  void ResetQualityFeedback(MiniRtcVideoQualityFloor floor) {
+    quality_feedback_ = floor == MiniRtcVideoQualityFloorOff
+                            ? nullptr : std::make_shared<QualityFeedback>();
+  }
+  std::shared_ptr<QualityFeedback> quality_feedback_;
   int network_frame_rate_ = 0;  // Encode queue, before decoder pressure.
   std::atomic<int> adapted_frame_rate_{60};
   uint64_t audio_sample_count_ = 0;
@@ -91,6 +101,8 @@ class DataChannelTransport
       MiniRtcVideoContentType video_content_type,
       MiniRtcVideoDegradationPreference video_degradation_preference,
       bool desktop_realtime_rate_control);
+  int UpdateVideoMinimums(int min_short_edge,
+                          std::optional<MiniRtcVideoQualityFloor> min_quality);
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference);
   void ReportSelectedRoute();
@@ -153,6 +165,8 @@ class DataChannelTransport
 
   MediaCodecConfig media_config_;
   MiniRtcVideoQuality video_quality_ = MiniRtcVideoQualityHigh;
+  int video_min_short_edge_ = 0;
+  MiniRtcVideoQualityFloor video_min_quality_ = MiniRtcVideoQualityFloorOff;
   std::atomic<int> video_frame_rate_limit_{30};
   std::mutex video_settings_mutex_;
 

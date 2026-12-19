@@ -60,6 +60,8 @@ public:
   static constexpr size_t kLowFrameRateWindowCount = 3;
   static constexpr size_t kLowFrameRateRequiredWindows = 2;
   static constexpr int kBalancedFrameRate = 30;
+  static constexpr std::array<int, 14> kFrameRates = {
+      5, 8, 10, 12, 15, 20, 24, 30, 45, 60, 75, 90, 120, 144};
   static constexpr int kBalancedMinimumFrameRate = 15;
 
   // A probe or a temporary release of the pacing limit can raise the
@@ -179,6 +181,48 @@ public:
     float rollback_qp;
     float resize_qp;
     double motion_fraction;
+  };
+
+  // Optional quality floor. Sample only deltas so a costly resize IDR never
+  // forces a cadence change. A missing measurement leaves the bitrate model
+  // in charge, including after a hardware encoder switch.
+  struct QualityFloorCadence {
+    int Limit() const { return limit; }
+    int Apply(int fps) const { return limit ? std::min(limit, fps) : fps; }
+
+    void Observe(int64_t now_ms, int fps, float qp, float target) {
+      if (qp < 0 || target < 0) {
+        *this = {};
+        return;
+      }
+      if (start_ms < 0 || now_ms < start_ms || now_ms - start_ms > 2000) {
+        start_ms = now_ms;
+        sum = 0;
+        count = 0;
+      }
+      sum += qp;
+      ++count;
+      if (now_ms - start_ms < kFrameHealthWindowMs) return;
+      start_ms = -1;
+      if (count < 3) return;
+
+      // Step down promptly, but leave about two QP steps of headroom
+      // before raising cadence. Never raise it past another active limit.
+      const double mean = sum / count;
+      if (mean > target) {
+        const auto rung = std::lower_bound(kFrameRates.begin(), kFrameRates.end(), fps);
+        limit = rung == kFrameRates.begin() ? kFrameRates.front() : *(rung - 1);
+      } else if (limit && fps >= limit && mean < target - 0.04f) {
+        const auto next = std::upper_bound(kFrameRates.begin(), kFrameRates.end(), limit);
+        limit = next == kFrameRates.end() ? 0 : *next;
+      }
+    }
+
+   private:
+    int limit = 0;
+    int64_t start_ms = -1;
+    double sum = 0;
+    int count = 0;
   };
 
   // A busy high-detail screen can exhaust the entire cadence ladder while

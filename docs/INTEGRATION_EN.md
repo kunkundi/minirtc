@@ -233,6 +233,30 @@ With native output, `frame.data` may be null even though `size` still contains t
 
 The initial `video_frame_rate` accepts 30, 60, 120 or 144 fps. Other values normalize to 60. During a session, `MiniRtcUpdateVideoSettings` also accepts 15 fps. Degradation preferences are `MaintainFrameRate`, `MaintainResolution`, and `Balanced`. The application still supplies captured frames at an appropriate cadence.
 
+### Set video size and quality floors
+
+After `MiniRtcConnectionConnected`, the sender can set a floor for all displays on that connection using the remote ID and byte count from the callback. Apply it again after reconnecting.
+
+```c
+int result = MiniRtcUpdateVideoMinimums(
+    peer, remote_id, remote_id_size, 720, MiniRtcVideoQualityFloorMedium);
+```
+
+Pass 0 to remove the short-edge floor (the default), or 2–16384 physical pixels. Odd values round up to the next even number. The function returns 0 on success and -1 for invalid input or an unavailable connection. Each display keeps its aspect ratio. With a floor of 720, 1920×1080 can shrink to 1280×720, 1080×1920 to 720×1280, and 800×600 stays at its original size.
+
+The floor applies at startup, during bandwidth and encoder adaptation, and on keyframe retries. It takes precedence over the quality preset. The source, the viewport set by `MiniRtcUpdateVideoResolution`, the encoder and the negotiated receiver limits still bound the result. The floor constrains encoder input dimensions without changing SVC layer selection or reserving bandwidth. A constrained link may require heavier compression or longer frame intervals.
+
+The last argument sets a best-effort quality floor, independent of the preset in `MiniRtcUpdateVideoSettings`. Both floors default to off. Pass `0, MiniRtcVideoQualityFloorOff` to clear both. Use `MiniRtcUpdateVideoMinShortEdge` to change only the short edge.
+
+| Quality floor | H.264 QP | H.265 average QP | AV1 quantizer (0–63) |
+| --- | ---: | ---: | ---: |
+| `MiniRtcVideoQualityFloorOff` | — | — | — |
+| `MiniRtcVideoQualityFloorLow` | 40 | 38 | 46 |
+| `MiniRtcVideoQualityFloorMedium` | 37 | ≈35 | 42 |
+| `MiniRtcVideoQualityFloorHigh` | 34 | ≈31 | 36 |
+
+These are adaptation thresholds for delta frames. An enabled floor reduces the frame rate when the picture budget is tight or the mean quantizer stays above the threshold. The sender can step down to 5 fps and recover as conditions improve. When usable feedback is missing, including HEVC with only sample QP, the sender estimates cost from the bitrate and picture size. It can send frames below the target to avoid freezing. The thresholds do not impose a hard per-frame QP cap or guarantee identical visual quality across encoders.
+
 <a id="video-layers"></a>
 
 ### Scalable video coding (SVC) on native connections

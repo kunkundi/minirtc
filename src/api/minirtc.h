@@ -345,6 +345,27 @@ MINIRTC_API int MiniRtcSetVideoLayerLimit(
 MINIRTC_API int MiniRtcUpdateVideoResolution(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, int width, int height);
 
+/** Set both outgoing video minimums for one connected peer.
+ * Pass 0 (default) to remove the floor, or [2, 16384] physical pixels.
+ * Odd values round up to even. Applies to each display independently,
+ * including startup and recovery. The floor takes priority over adaptive
+ * resizing and the quality preset. It cannot enlarge the source or override
+ * viewport, encoder or negotiated receiver limits.
+ *
+ * min_quality is a best-effort target. Off (default) keeps normal adaptation.
+ * Low, Medium and High favor detail by reducing FPS under bitrate or codec-
+ * specific quantizer pressure. Frames can still be sent below the target.
+ * Neither minimum reserves bandwidth or changes the desktop mode.
+ * Returns 0 on success, -1 for invalid parameters or an unavailable peer.
+ */
+MINIRTC_API int MiniRtcUpdateVideoMinimums(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
+    int min_short_edge, MiniRtcVideoQualityFloor min_quality);
+
+/** Update only the short edge, preserving the current encoding quality floor. */
+MINIRTC_API int MiniRtcUpdateVideoMinShortEdge(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, int min_short_edge);
+
 /** Pause/resume all outgoing video channels for one peer. New frames and stale
  * encoder output are discarded while paused; queued video, RTX/FEC, probing
  * and padding are stopped on the pacer queue. Resume requests fresh keyframes.

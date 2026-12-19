@@ -85,6 +85,22 @@ void DataChannelTransport::SetVideoConfig(
   media_handler_->SetFrameDeadline(250);
 }
 
+int DataChannelTransport::UpdateVideoMinimums(
+    int min_short_edge, std::optional<MiniRtcVideoQualityFloor> min_quality) {
+  if (shutdown_) return -1;
+  std::unique_lock lock(video_streams_mutex_);
+  if (min_quality && *min_quality != video_min_quality_) {
+    video_min_quality_ = *min_quality;
+    for (auto& [id, stream] : video_streams_)
+      if (stream) stream->ResetQualityFeedback(video_min_quality_);
+  }
+  if (video_min_short_edge_ == min_short_edge) return 0;
+  video_min_short_edge_ = min_short_edge;
+  lock.unlock();
+  RequestAllVideoKeyFrames();
+  return 0;
+}
+
 int DataChannelTransport::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {
@@ -143,6 +159,7 @@ int DataChannelTransport::UpdateVideoSettings(
           for (auto& [stream, codec] : encoders) {
             stream->codec_.swap(codec);
             stream->applied_bitrate_ = stream->requested_frame_rate_ = 0;
+            stream->ResetQualityFeedback(self->video_min_quality_);
             stream->network_frame_rate_ = 0;
             stream->adapted_frame_rate_ = frame_rate;
             stream->adapted_width_ = stream->adapted_height_ = 0;
@@ -289,11 +306,17 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     // Keep a matching snapshot alive without locking during the encode.
     std::shared_ptr<ResolutionAdapter> active_adapter;
     WebVideoLimits limits;
+    int min_short_edge;
+    MiniRtcVideoQualityFloor min_quality;
+    std::shared_ptr<Stream::QualityFeedback> feedback;
     {
       std::shared_lock lock(self->video_streams_mutex_);
       if (codec != stream->codec_ || !stream->resolution_adapter_) return 0;
       active_adapter = stream->resolution_adapter_;
       limits = stream->video_limits_;
+      min_short_edge = self->video_min_short_edge_;
+      min_quality = self->video_min_quality_;
+      feedback = stream->quality_feedback_;
     }
     auto& adapter = *active_adapter;
 
@@ -316,14 +339,18 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     // Price the current picture, bounded by any new receiver limits.
     const auto budget_size = limits.Resolution(
         raw_frame.Width(), raw_frame.Height(), 1, codec->GetEncoderResolutionLimits(),
-        adapter.GetMaxPixelsForQuality());
-    const int network_fps = adapter.FrameRateForBudget(
+        min_short_edge ? kMaxVideoPixels : adapter.GetMaxPixelsForQuality());
+    int network_fps = adapter.FrameRateForBudget(
         budget.video_bps,
         stream->adapted_width_ > 0 ? std::min(stream->adapted_width_, budget_size.first)
                                    : budget_size.first,
         stream->adapted_height_ > 0 ? std::min(stream->adapted_height_, budget_size.second)
                                     : budget_size.second,
-        stream->network_frame_rate_);
+        stream->network_frame_rate_, 0, min_quality);
+    if (feedback) {
+      std::lock_guard lock(feedback->mutex);
+      network_fps = feedback->cadence.Apply(network_fps);
+    }
     stream->network_frame_rate_ = network_fps;
     const int effective_fps = keep_resolution
         ? std::min(network_fps, std::max(1, static_cast<int>(fps_limit * budget.decode_scale)))
@@ -333,16 +360,21 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
       // Optional encoder hint: unsupported/failed settings must not be retried
       // on every frame. Admission still enforces FPS, regardless of support.
       stream->requested_frame_rate_ = effective_fps;
-      codec->SetTargetFrameRate(effective_fps);
+      if (codec->SetTargetFrameRate(effective_fps) != 0 &&
+          codec->SupportsInputFrameRateUpdates())
+        codec->SetInputFrameRate(effective_fps);
     }
     // Estimate bandwidth for the frames admitted to this stream.
     // Keep the negotiated preference intact. MaintainResolution already maps
     // to the source dimensions, bounded by the selected quality tier.
     adapter.SetPreferences(self->video_quality_, effective_fps, preference);
+    // Apply the preset in the adapter. Only the negotiated and hardware
+    // limits may constrain an explicit minimum.
     const auto [source_width, source_height] = limits.Resolution(
         raw_frame.Width(), raw_frame.Height(), effective_fps,
         codec->GetEncoderResolutionLimits(),
-        adapter.GetMaxPixelsForQuality());
+        min_short_edge ? kMaxVideoPixels : adapter.GetMaxPixelsForQuality());
+    const auto floor = VideoShortEdgeFloor(source_width, source_height, min_short_edge);
     int target_width = source_width, target_height = source_height;
     adapter.GetResolution(
         std::max(16000,
@@ -408,6 +440,12 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
             std::max(ceiling, static_cast<int>(current_pixels)));
       }
     }
+    // A raised floor must also correct an existing stream immediately, even
+    // if the difference is smaller than the normal upgrade hysteresis.
+    if (target_width < floor.first || target_height < floor.second)
+      std::tie(target_width, target_height) = floor;
+    const bool below_floor = stream->adapted_width_ < floor.first ||
+                             stream->adapted_height_ < floor.second;
     const int64_t desired_pixels = int64_t(target_width) * target_height;
     const bool downscale = desired_pixels < current_pixels * 0.75;
     const bool upscale = desired_pixels > current_pixels * 1.35;
@@ -421,7 +459,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
         stream->downscale_since_ms_ >= 0 &&
         now_ms - stream->downscale_since_ms_ >= 2000;
     if (target_width > 0 && target_height > 0 &&
-        (new_source || !current_pixels ||
+        (new_source || !current_pixels || below_floor ||
          (downscale &&
           (pipeline_pressure || bandwidth_downscale || keyframe_recovery) &&
           now_ms - stream->last_resize_ms_ >= 1000) ||
@@ -492,10 +530,15 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
 
     const int encoded = codec->Encode(
         std::move(raw_frame),
-        [weak_self, track_shared,
-         stream_id](const EncodedFrame& encoded_frame) -> int {
+        [weak_self, track_shared, stream_id, feedback, active_adapter,
+         min_quality, effective_fps](const EncodedFrame& encoded_frame) -> int {
           auto self_track = weak_self.lock();
           if (!self_track) return -1;
+          if (feedback) {
+            std::lock_guard lock(feedback->mutex);
+            active_adapter->ObserveQuality(feedback->cadence, min_quality, encoded_frame,
+                                           self_track->clock_->CurrentTimeMs(), effective_fps);
+          }
 
           if (!track_shared || !track_shared->isOpen()) {
             LOG_WARN("[{}] Track closed, drop encoded frame size {}", stream_id,
@@ -857,6 +900,7 @@ void DataChannelTransport::ConfigureVideoFromAnswer(
           video_quality_, media_config_.max_frame_rate, media_config_.video_content_type,
           media_config_.video_degradation_preference, type);
       stream.video_limits_ = *limits;
+      stream.ResetQualityFeedback(video_min_quality_);
       stream.codec_ = std::move(encoder);
       LOG_INFO("Web video [{}] negotiated {} (PT {}) using {}, RTX PT={} AST={}",
                remote.mid(), accepted->format, pt, stream.codec_->GetEncoderName(),

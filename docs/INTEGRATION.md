@@ -233,6 +233,30 @@ int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
 
 `video_frame_rate` 初始配置支持 30、60、120 和 144 fps，其他值归一化为 60。会话中的 `MiniRtcUpdateVideoSettings` 还支持 15 fps。降级策略可选 `MaintainFrameRate`、`MaintainResolution`、`Balanced`。应用仍负责按合适的频率提交采集帧。
 
+### 设置编码尺寸和画质下限
+
+发送端在收到 `MiniRtcConnectionConnected` 后，使用回调提供的远端 ID 和字节数，为该连接的所有显示流设置下限。重新连接后需再次设置。
+
+```c
+int result = MiniRtcUpdateVideoMinimums(
+    peer, remote_id, remote_id_size, 720, MiniRtcVideoQualityFloorMedium);
+```
+
+短边参数传入 0 可取消尺寸下限，也是未调用接口时的默认行为。有效范围为 2～16384 个物理像素，奇数向上取偶。成功返回 0，参数无效或连接不可用时返回 -1。每个显示器按自身比例计算，例如设置 720 后，1920×1080 可降至 1280×720，1080×1920 可降至 720×1280，800×600 保持原尺寸。
+
+下限适用于启动、带宽或编码负载降档和关键帧重试，优先于画质预设。源尺寸、`MiniRtcUpdateVideoResolution` 设置的视口、编码器及接收端协商的上限仍然有效。下限约束编码输入尺寸，不改变 SVC 分层选择或预留带宽。弱网下可能出现更强的压缩或更长的帧间隔。
+
+最后一个参数配置最低画质，独立于 `MiniRtcUpdateVideoSettings` 的画质预设。两个下限默认都关闭。传入 `0, MiniRtcVideoQualityFloorOff` 可同时关闭。只想调整短边时，可调用 `MiniRtcUpdateVideoMinShortEdge` 保留当前画质下限。
+
+| 最低画质 | H.264 QP | H.265 平均 QP | AV1 量化值（0～63） |
+| --- | ---: | ---: | ---: |
+| `MiniRtcVideoQualityFloorOff` | — | — | — |
+| `MiniRtcVideoQualityFloorLow` | 40 | 38 | 46 |
+| `MiniRtcVideoQualityFloorMedium` | 37 | 约 35 | 42 |
+| `MiniRtcVideoQualityFloorHigh` | 34 | 约 31 | 36 |
+
+表中数值是预测帧的调节阈值。开启后，单帧可用码量不足或一段时间内的平均量化值超过阈值时，发送端优先降帧率，最低可调到 5 FPS，条件改善后逐档恢复。没有可靠反馈时（例如 H.265 只有局部 QP 样本），发送端按码率和画面尺寸估算。为了尽量保持出画，允许个别帧或弱网时段低于目标画质。接口不强制每帧的 QP 上限，也不保证各编码器的主观观感完全一致。
+
 <a id="video-layers"></a>
 
 ### 原生连接的可伸缩视频编码（SVC）

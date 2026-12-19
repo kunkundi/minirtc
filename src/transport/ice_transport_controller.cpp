@@ -1183,9 +1183,11 @@ int IceTransportController::QueueVideoLocked(
       context->ResetStartup();
       context->source_width = source_width;
       context->source_height = source_height;
-      context->encoder_floor = {};
+      context->resolution_floor =
+          VideoShortEdgeFloor(source_width, source_height, video_min_short_edge_);
       context->source_resolution_initialized_ms = clock_->CurrentTimeMs();
       context->quality_frame_rate_limit = 0;
+      context->quality_floor_cadence = {};
       context->upgrade_window = {};
       context->encoder_budget = {};
       context->upgrade_failure = {};
@@ -1284,7 +1286,7 @@ int IceTransportController::QueueVideoLocked(
         const bool mapped = resolution_adapter_->GetResolution(
             static_cast<int>(frame_bitrate), source_width, source_height,
             &width, &height, context->observed_motion_cost) == 0;
-        context->ApplyEncoderFloor(width, height);
+        context->ApplyResolutionFloor(width, height);
         if (mapped && width < context->target_width.value_or(source_width) &&
             height < context->target_height.value_or(source_height)) {
           NoteKeyframeBudgetFailure(context, width, height);
@@ -1417,7 +1419,7 @@ int IceTransportController::QueueVideoLocked(
                                        : std::make_pair(source_width, source_height);
             const auto retry = HevcDownscaleRetry(target_resolution, previous, encoder_limits);
             if (retry.first && retry.first <= source_width && retry.second <= source_height) {
-              context->encoder_floor = retry;
+              context->resolution_floor = retry;
               if (UsesKeyframeSizeBudget(self->media_config_))
                 std::tie(context->target_width, context->target_height) = retry;
               context->awaiting_budget_keyframe = true;
@@ -1490,6 +1492,18 @@ int IceTransportController::QueueVideoLocked(
         max_spatial_id = context->max_spatial_id;
         context->encoder_limits = encoder_limits;
         context->video_rate_control.OnEncoderInput(input_time_ms);
+        // A new size can arrive before the next allocation. VideoToolbox
+        // counts skipped inputs after an IDR at the old rate, so changing
+        // 30 to 5 fps one frame late can stall updates for several seconds.
+        if ((source_changed || force_i_frame) &&
+            self->video_min_quality_ != MiniRtcVideoQualityFloorOff) {
+          const int previous = context->admission_frame_rate.value_or(
+              self->media_config_.max_frame_rate);
+          const int budget_fps = self->resolution_adapter_->FrameRateForBudget(
+              context->video_rate_control.target_bitrate_bps(), target_width,
+              target_height, previous, 0, self->video_min_quality_);
+          context->admission_frame_rate = std::min(previous, budget_fps);
+        }
         // Publish a new budget ceiling before its first encode, including an
         // IDR. Waiting for a measured cadence leaves rate control at the old FPS.
         if (!repeat) {
@@ -1655,6 +1669,7 @@ bool IceTransportController::PrepareStartupKeyframe(
               mapped_width, mapped_height, 0, 0, context->encoder_limits, 1920 * 1080);
         }
       }
+      context->ApplyResolutionFloor(width, height);
       // Preserve a working HEVC encoder on a live switch.
       if (!high_detail || !context->video_settings_generation ||
           !IsStreamActive(*context, now_ms, /*include_capture=*/false) ||
@@ -1840,16 +1855,14 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       fast_recovery ? 200 : (screen_content ? 1000 : 2000);
   const int upgrade_cooldown_ms =
       fast_recovery ? 200 : (screen_content ? 1000 : 3000);
+  if (!resolution_adapter_) return;
+  if (video_min_quality_ != MiniRtcVideoQualityFloorOff)
+    resolution_adapter_->ObserveQuality(context->quality_floor_cadence, video_min_quality_,
+                                        encoded_frame, now_ms, admission_fps);
   context->last_encoder_quality_stats = encoded_frame.QualityStats();
-  // HEVC thresholds use whole-picture averages. Quick Sync's sample QP
-  // tracks coded residuals and can stay high on an otherwise cheap desktop.
-  // Keep it in frame diagnostics without throttling admission or resizes.
-  const bool hevc = video_codec_type_ == VideoCodecType::H265;
-  const bool usable_qp = context->last_encoder_quality_stats.HasQp() &&
-                         (!hevc || context->last_encoder_quality_stats.is_average_qp);
+  const float normalized_qp = resolution_adapter_->FeedbackQp(encoded_frame);
+  const bool usable_qp = normalized_qp >= 0;
   if (usable_qp) {
-    const float normalized_qp = std::clamp(
-        context->last_encoder_quality_stats.NormalizedQp(), 0.0f, 1.0f);
     context->normalized_qp_ewma =
         context->normalized_qp_ewma < 0.0f
             ? normalized_qp
@@ -2154,7 +2167,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         "pacer_rejected_projected_total={} copy_avg_us={} copy_p95_us={} encode_sync_avg_us={} "
         "encode_sync_p95_us={} enc_upload_avg_us={} enc_upload_p95_us={} "
         "enc_submit_avg_us={} enc_submit_p95_us={} "
-        "spatial_id={} temporal_id={} dropped_t1_total={}",
+        "spatial_id={} temporal_id={} dropped_t1_total={} "
+        "min_short_edge={} min_quality={} quality_floor_fps_limit={}",
         channel_name, context->measured_encoded_frame_rate,
         low_frame_rate_window_count,
         context->encoded_frame_rate_valid_window_count,
@@ -2192,7 +2206,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         context->pacer_rejected_projected_total, copy_avg, copy_p95, sync_avg,
         sync_p95, upload_avg, upload_p95,
         submit_avg, submit_p95, encoded_frame.Layers().spatial_id,
-        encoded_frame.Layers().temporal_id, context->dropped_temporal_enhancements);
+        encoded_frame.Layers().temporal_id, context->dropped_temporal_enhancements,
+        video_min_short_edge_, static_cast<int>(video_min_quality_),
+        context->quality_floor_cadence.Limit());
   }
 #endif
   if (context->startup.limit.pixels) return;
@@ -2224,7 +2240,10 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     context->observed_motion_cost = resolution_adapter_->UpdateMotionCost(
         encoder_width, encoder_height, delta_bits, context->observed_motion_cost,
         healthy_queues && context->normalized_qp_ewma <= admission_qp);
-    if (resolution_adapter_->IsHighDetailBalancedDesktop() &&
+    // With a quality floor, spend more time on each picture before
+    // exchanging pixels for a higher cadence.
+    if (video_min_quality_ == MiniRtcVideoQualityFloorOff &&
+        resolution_adapter_->IsHighDetailBalancedDesktop() &&
         media_config_.max_frame_rate >= VideoAdaptationPolicy::CadenceRecovery::kTargetFps) {
       const bool sustained = context->cadence_recovery.Observe(
           admission_fps, context->quality_frame_rate_limit,
@@ -2808,7 +2827,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       const int resume_fps =
           VideoAdaptationPolicy::ReferenceFrameRate(media_config_.max_frame_rate);
       if (resolution_adapter_->FrameRateForBudget(
-              context->video_rate_control.target_bitrate_bps(), nw, nh, 0) < resume_fps)
+              context->video_rate_control.target_bitrate_bps(), nw, nh, 0, 0,
+              video_min_quality_) < resume_fps)
         return;
       context->last_static_detail_refresh_ms = now_ms;
     }
@@ -2857,7 +2877,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     nw = next.first;
     nh = next.second;
   }
-  context->ApplyEncoderFloor(nw, nh);
+  context->ApplyResolutionFloor(nw, nh);
   if (nw <= 0 || nh <= 0 || nw >= bw || nh >= bh) {
     context->encode_exceed_count = 0;
     return;
@@ -3083,7 +3103,7 @@ int IceTransportController::OnVideoEncoded(
     if (enforce_budget && encoded_frame.Size() > budget) {
       std::tie(floor_width, floor_height) = ResolutionAdapter::MinimumResolution(
           context->source_width, context->source_height);
-      context->ApplyEncoderFloor(floor_width, floor_height);
+      context->ApplyResolutionFloor(floor_width, floor_height);
       at_floor = static_cast<int>(encoded_frame.EncodedWidth()) <= floor_width ||
                  static_cast<int>(encoded_frame.EncodedHeight()) <= floor_height;
       // A text-heavy refresh can exceed the regular 180 ms allowance. On a
@@ -4237,6 +4257,30 @@ int IceTransportController::UpdateVideoResolution(int width, int height) {
                        video_resolution_height_ != height;
   video_resolution_width_ = width;
   video_resolution_height_ = height;
+  RefreshVideoResolutionLocked(changed);
+  return 0;
+}
+
+int IceTransportController::UpdateVideoMinimums(
+    int min_short_edge, std::optional<MiniRtcVideoQualityFloor> min_quality) {
+  std::unique_lock lock(stream_senders_mutex_);
+  if (!is_running_.load()) return -1;
+  if (min_quality && *min_quality != video_min_quality_) {
+    video_min_quality_ = *min_quality;
+    for (auto& [name, context] : stream_senders_) {
+      if (!context || context->type != StreamType::kVideo) continue;
+      context->quality_floor_cadence = {};
+      context->cadence_recovery = {};
+    }
+  }
+  if (video_min_short_edge_ != min_short_edge) {
+    video_min_short_edge_ = min_short_edge;
+    RefreshVideoResolutionLocked(true);
+  }
+  return 0;
+}
+
+void IceTransportController::RefreshVideoResolutionLocked(bool changed) {
   for (auto& [name, context] : stream_senders_) {
     if (!context || context->type != StreamType::kVideo) continue;
     // Discard pending output at the old dimensions. The next admitted frame
@@ -4253,7 +4297,6 @@ int IceTransportController::UpdateVideoResolution(int width, int height) {
     // Also refresh unchanged dimensions when a paused subscription resumes.
     FullIntraRequest(name);
   }
-  return 0;
 }
 
 int IceTransportController::UpdateVideoSettings(
@@ -4325,6 +4368,10 @@ int IceTransportController::UpdateVideoSettings(
             context->encoder_limits, adapter.GetMaxPixelsForQuality());
         adapter.GetResolution(config.init_bitrate, width, height, &config.init_width,
                               &config.init_height);
+        const auto floor = VideoShortEdgeFloor(context->source_width, context->source_height,
+                                               self->video_min_short_edge_);
+        if (config.init_width < floor.first || config.init_height < floor.second)
+          std::tie(config.init_width, config.init_height) = floor;
       }
       config.init_bitrate = config.average_bitrate = std::min(
           config.init_bitrate, adapter.MaxMediaBitrate(config.init_width, config.init_height));
@@ -4383,6 +4430,7 @@ int IceTransportController::UpdateVideoSettings(
       context->detail_refresh.reset();
       context->admission_frame_rate.reset();
       context->quality_frame_rate_limit = 0;
+      context->quality_floor_cadence = {};
       context->upgrade_window = {};
       context->encoder_budget = {};
       context->upgrade_failure = {};
@@ -4407,7 +4455,8 @@ int IceTransportController::UpdateVideoSettings(
       }
       context->bitrate_update_queued = false;
       context->bitrate_retry_after_ms = 0;
-      context->encoder_floor = {};
+      context->resolution_floor = VideoShortEdgeFloor(
+          context->source_width, context->source_height, self->video_min_short_edge_);
       context->initial_resolution_recovery = true;
       context->native_resolution_probe_attempted = false;
       context->source_resolution_initialized_ms = self->clock_->CurrentTimeMs();
@@ -5050,7 +5099,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
                   &target_width, &target_height, context->observed_motion_cost) != 0) {
             continue;
           }
-          context->ApplyEncoderFloor(target_width, target_height);
+          context->ApplyResolutionFloor(target_width, target_height);
           if (context->freeze_resolution) {
             // Low traffic must not lower a static desktop's recovery ceiling.
             // A sustained higher estimate can still raise it below, including
@@ -5123,7 +5172,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
                 VideoAdaptationPolicy::ReferenceFrameRate(media_config_.max_frame_rate);
             while (width > context->target_width.value_or(source_width) &&
                    resolution_adapter_->FrameRateForBudget(
-                       sub_target_bitrate, width, height, 0) < resume_fps) {
+                       sub_target_bitrate, width, height, 0, 0, video_min_quality_) < resume_fps) {
               std::tie(width, height) = resolution_adapter_->GetNextLowerResolution(
                   width, height, source_width, source_height);
             }
@@ -5848,7 +5897,8 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
       int encoder_budget = std::min(media_bps, ceiling);
       int admission_fps = resolution_adapter_->FrameRateForBudget(
           encoder_budget, width, height, context->admission_frame_rate.value_or(0),
-          delta_fps);
+          delta_fps, video_min_quality_);
+      admission_fps = context->quality_floor_cadence.Apply(admission_fps);
       // Do not test a large spatial increase at peak cadence when the new
       // picture cannot yet be funded at its full rate.
       if (context->resolution_upgrade_probe_fast && media_bps < ceiling)

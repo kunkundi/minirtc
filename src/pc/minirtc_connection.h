@@ -43,6 +43,8 @@ class MiniRtcConnection : public ConnectionInterface {
   int SetVideoSendPaused(bool paused) override;
   int SetAudioSendPaused(bool paused) override;
   int UpdateVideoResolution(int width, int height) override;
+  int UpdateVideoMinimums(int min_short_edge,
+                          std::optional<MiniRtcVideoQualityFloor> min_quality) override;
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference) override;
   int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,

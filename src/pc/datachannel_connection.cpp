@@ -134,6 +134,13 @@ int DataChannelConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                                        stream_id ? stream_id : "");
 }
 
+int DataChannelConnection::UpdateVideoMinimums(
+    int min_short_edge, std::optional<MiniRtcVideoQualityFloor> min_quality) {
+  return dc_ready_ && dc_transport_
+             ? dc_transport_->UpdateVideoMinimums(min_short_edge, min_quality)
+             : -1;
+}
+
 int DataChannelConnection::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {

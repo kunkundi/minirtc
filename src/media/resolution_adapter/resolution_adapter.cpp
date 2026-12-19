@@ -192,6 +192,30 @@ VideoAdaptationPolicy::DesktopProfile ResolutionAdapter::Profile() const {
   return {0.60f, 0.68f, 38.f / 51, 0.20};
 }
 
+float ResolutionAdapter::FeedbackQp(const EncodedFrame& frame) const {
+  // Quick Sync HEVC sample QP describes residuals, not the whole picture.
+  // Keep the sample in diagnostics without throttling cadence or resizes.
+  const auto& stats = frame.QualityStats();
+  if (codec_ == VideoCodecType::H265 && !stats.is_average_qp) return -1.f;
+  return stats.NormalizedQp();
+}
+
+void ResolutionAdapter::ObserveQuality(
+    VideoAdaptationPolicy::QualityFloorCadence& cadence,
+    MiniRtcVideoQualityFloor floor, const EncodedFrame& frame,
+    int64_t now_ms, int fps) const {
+  if (frame.FrameType() != VideoFrameType::kVideoFrameDelta) return;
+  const auto profile = Profile();
+  float target = -1;
+  switch (floor) {
+    case MiniRtcVideoQualityFloorHigh: target = profile.upgrade_qp; break;
+    case MiniRtcVideoQualityFloorMedium: target = profile.rollback_qp; break;
+    case MiniRtcVideoQualityFloorLow: target = profile.resize_qp; break;
+    case MiniRtcVideoQualityFloorOff: break;
+  }
+  cadence.Observe(now_ms, fps, FeedbackQp(frame), target);
+}
+
 int ResolutionAdapter::MaxUpgradePixels(int confirmed_bps, double motion_cost,
                                          size_t refresh_budget) const {
   if (!IsHighDetailBalancedDesktop()) return GetMaxPixelsForQuality();
@@ -262,29 +286,40 @@ double ResolutionAdapter::UpdateMotionCost(int width, int height,
 
 int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
                                           int previous_fps,
-                                          int affordable_delta_fps) const {
-  if (video_content_type_ != MiniRtcVideoContentTypeScreenContent ||
-      video_degradation_preference_ == MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
-      width <= 0 || height <= 0) {
+                                          int affordable_delta_fps,
+                                          MiniRtcVideoQualityFloor min_quality) const {
+  const bool screen = video_content_type_ == MiniRtcVideoContentTypeScreenContent;
+  const bool protect_quality = min_quality != MiniRtcVideoQualityFloorOff;
+  const bool keep_fps = video_degradation_preference_ ==
+                        MiniRtcVideoDegradationPreferenceMaintainFrameRate;
+  if (width <= 0 || height <= 0 || (!protect_quality && (!screen || keep_fps)))
     return video_frame_rate_;
-  }
-  const int pixels = video_bitrate::EffectivePixels(video_quality_, width, height);
-  const double rate_at_60 = video_bitrate::ScreenRateAt60(pixels);
-  // Reduce cadence before spending pixels. Price both decisions at the
-  // same lowest rung so a 30 fps request can fall to 24, 20 or 15 fps.
+
+  // Reserve a larger per-picture budget for higher floors. This estimate
+  // works before the first QP sample and for encoders without QP feedback.
+  const double cost = min_quality == MiniRtcVideoQualityFloorHigh ? 1.5
+                    : min_quality == MiniRtcVideoQualityFloorMedium ? 1.25 : 1.0;
+  const int pixels = video_bitrate::EffectivePixels(
+      protect_quality ? MiniRtcVideoQualityHigh : video_quality_, width, height);
+  const double base_rate = screen ? video_bitrate::ScreenRateAt60(pixels)
+                                  : video_bitrate::RealtimeRate(pixels);
+  // Let an explicit quality floor use the lower cadence rungs even in
+  // balanced mode. Keep the usual spatial adaptation thresholds intact.
   const int floor =
-      video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced
-          ? BalancedCadenceFloor() : std::min(video_frame_rate_, 5);
+      !protect_quality && video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced
+          ? BalancedCadenceFloor()
+          : std::min(video_frame_rate_, VideoAdaptationPolicy::kFrameRates.front());
   // Small desktop changes can sustain up to 30 fps at low rates. Allow
   // another step on faster links only with most of the motion budget in
   // hand, so a scroll can fall back without a large burst.
   const int delta_fps = std::min(affordable_delta_fps, 60);
   int accepted = floor;
-  for (int rung : {5, 8, 10, 12, 15, 20, 24, 30, 45, 60, 75, 90, 120, 144}) {
+  for (int rung : VideoAdaptationPolicy::kFrameRates) {
     const int fps = std::min(rung, video_frame_rate_);
     if (fps > floor) {
       // Require the full budget to move up. Allow 10% jitter before moving down.
-      const double threshold = rate_at_60 * ScreenMotionScale(fps);
+      const double scale = screen ? ScreenMotionScale(fps) : fps / 30.0;
+      const double threshold = base_rate * scale * cost;
       const double required = threshold * (fps <= previous_fps ? 0.9 : 1.0);
       if (media_bps < required &&
           (fps > delta_fps || (fps > VideoAdaptationPolicy::kBalancedFrameRate &&

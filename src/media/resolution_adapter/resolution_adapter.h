@@ -16,6 +16,7 @@
 
 namespace minirtc {
 
+class EncodedFrame;
 enum class VideoCodecType : uint8_t;
 
 class ResolutionAdapter {
@@ -31,6 +32,10 @@ class ResolutionAdapter {
   ~ResolutionAdapter();
 
   VideoAdaptationPolicy::DesktopProfile Profile() const;
+  float FeedbackQp(const EncodedFrame& frame) const;
+  void ObserveQuality(VideoAdaptationPolicy::QualityFloorCadence& cadence,
+                      MiniRtcVideoQualityFloor floor, const EncodedFrame& frame,
+                      int64_t now_ms, int fps) const;
 
  public:
   int GetResolution(int target_bitrate, int current_width, int current_height,
@@ -57,7 +62,8 @@ class ResolutionAdapter {
 
   int GetMaxPixelsForQuality() const;
   int FrameRateForBudget(int media_bps, int width, int height, int previous_fps,
-                         int affordable_delta_fps = 0) const;
+                         int affordable_delta_fps = 0,
+                         MiniRtcVideoQualityFloor floor = MiniRtcVideoQualityFloorOff) const;
   double UpdateMotionCost(int width, int height, double delta_bits,
                           double previous, bool allow_discount) const;
   int MinimumMediaBitrate() const;
