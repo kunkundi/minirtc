@@ -291,6 +291,7 @@ class RtpVideoReceiver : public ThreadBase {
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;
 
   std::mutex nack_mtx_;
+  webrtc::Timestamp last_nack_copy_ = webrtc::Timestamp::MinusInfinity();
   std::function<int(const char*, size_t)> data_send_func_ = nullptr;
 
  private:

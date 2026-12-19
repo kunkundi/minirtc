@@ -172,6 +172,7 @@ class LossBasedBweV2 {
   // Returns `0.0` if not enough loss statistics have been received.
   void UpdateAverageReportedLossRatio();
   double EstimateRandomLossAllowance() const;
+  bool HasLowDelayLossWindow(bool dispersed) const;
   double CalculateAverageReportedPacketLossRatio() const;
   // Calculates the average loss ratio over the last `observation_window_size`
   // observations but skips the observation with min and max loss ratio in order

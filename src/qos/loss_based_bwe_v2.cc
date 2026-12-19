@@ -288,11 +288,22 @@ void LossBasedBweV2::UpdateBandwidthEstimate(
       last_hold_info_.rate =
           std::max(lower_bound, last_hold_info_.rate);
     }
-    // BWE is not allowed to increase above the HOLD rate. The purpose of
-    // HOLD is to not immediately ramp up BWE to a rate that may cause loss.
-    loss_based_result_.bandwidth_estimate =
-        std::min(last_hold_info_.rate, bounded_bandwidth_estimate);
-    return;
+    // Repeated small losses can double HOLD up to a minute even while
+    // the queue drains. On an active stream, let the normal estimator
+    // take one bounded step after a second of dispersed, low-delay loss.
+    // Keep the ACK, delay and loss bounds and apply cuts immediately.
+    if (!in_alr && uncongested && last_hold_info_.duration > kInitHoldDuration * 4 &&
+        bounded_bandwidth_estimate > last_hold_info_.rate &&
+        acknowledged_bitrate_ && *acknowledged_bitrate_ >= last_hold_info_.rate * 0.75 &&
+        HasLowDelayLossWindow(/*dispersed=*/true)) {
+      bounded_bandwidth_estimate =
+          std::min(bounded_bandwidth_estimate, last_hold_info_.rate * 1.1);
+      last_hold_info_.duration = kInitHoldDuration * 2;
+    } else {
+      loss_based_result_.bandwidth_estimate =
+          std::min(last_hold_info_.rate, bounded_bandwidth_estimate);
+      return;
+    }
   }
 
   if (IsEstimateIncreasingWhenLossLimited(
@@ -354,21 +365,30 @@ bool LossBasedBweV2::CanRecheckLossLimit() const {
   // sending rate. Require repeated returns to baseline delay across a
   // second of traffic before testing capacity. Dispersed losses and
   // persistent queues still need the normal loss-based recovery.
+  return HasLowDelayLossWindow(/*dispersed=*/false);
+}
+
+bool LossBasedBweV2::HasLowDelayLossWindow(bool dispersed) const {
   constexpr int kWindows = 4;
   if (!IsInLossLimitedState() || num_observations_ < kWindows ||
       !partial_observation_.lost_packets.empty())
     return false;
   int packets = 0, lost = 0, adjacent = 0, reports = 0, low_delay = 0;
+  int lossy_windows = 0;
   for (int age = 0; age < kWindows; ++age) {
     const auto& obs = observations_[
         (num_observations_ - age - 1) % config_.observation_window_size];
     if (!obs.low_delay_reports) return false;
+    if (obs.num_lost_packets) ++lossy_windows;
     packets += obs.num_packets;
     lost += obs.num_lost_packets;
     adjacent += obs.adjacent_losses;
     reports += obs.reports;
     low_delay += obs.low_delay_reports;
   }
+  if (dispersed)
+    return packets >= 40 && low_delay * 2 >= reports && lossy_windows >= 2 &&
+           lost * 8 <= packets && adjacent * 4 <= lost;
   return packets >= 20 && low_delay * 2 >= reports && lost * 12 <= packets &&
          (lost == 0 || adjacent * 3 >= lost * 2);
 }

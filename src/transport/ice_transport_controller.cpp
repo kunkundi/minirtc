@@ -1805,14 +1805,14 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
   // The confirmed ceiling can outlive the allocation (e.g. an idle screen
   // or another display resuming). Check the current media share as well.
-  auto budget_resolution = [&]() -> std::pair<int, int> {
-    const int64_t media_bps = context->fec_protection.media_bitrate_bps;
+  const int64_t media_bps = context->fec_protection.media_bitrate_bps;
+  auto budget_resolution = [&](int64_t bps, double min_motion_cost = 0) -> std::pair<int, int> {
     int width = 0, height = 0;
-    if (media_bps <= 0 || !resolution_adapter_ ||
+    if (bps <= 0 || !resolution_adapter_ ||
         resolution_adapter_->GetResolution(
-            static_cast<int>(std::min<int64_t>(media_bps, std::numeric_limits<int>::max())),
+            static_cast<int>(std::min<int64_t>(bps, std::numeric_limits<int>::max())),
             context->source_width, context->source_height, &width, &height,
-            context->observed_motion_cost) != 0) {
+            std::max(context->observed_motion_cost, min_motion_cost)) != 0) {
       return {};
     }
     return {width, height};
@@ -2462,7 +2462,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         (probe_window_ready && send_pressure) || sustained_high_pacer_rejection;
     bool insufficient_bitrate = false;
     if (probe_window_ready && !probe_send_pressure) {
-      const auto [width, height] = budget_resolution();
+      const auto [width, height] = budget_resolution(media_bps);
       insufficient_bitrate = int64_t(width) * height <
           int64_t(context->resolution_upgrade_probe_target_width) *
               context->resolution_upgrade_probe_target_height;
@@ -2799,7 +2799,32 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       upgrade_budget = UpgradeKeyframeBudget(*context, now_ms, backlog);
       if (upgrade_budget == 0) return;
     }
-    auto [budget_width, budget_height] = budget_resolution();
+    // During sustained motion, price a resize at balanced cadence. Pricing
+    // the next picture at the 15 fps floor can halve the frame rate as
+    // soon as the resize succeeds. Leave idle refreshes and explicit
+    // quality floors alone, and keep the usual hysteresis after resizing.
+    const int ceiling = resolution_adapter_->MaxMediaBitrate(bw, bh);
+    const int encoder_bps = context->video_rate_control.target_bitrate_bps();
+    // A full-rate capturer can be sending just a caret or a few glyphs.
+    // Keep the spatial budget if recent deltas already fit at 30 fps
+    // with half the allocation and without coarse quantization.
+    const bool cheap_updates = usable_qp && context->normalized_qp_ewma <= 0.5f &&
+        context->video_rate_control.DeltaFrameRateForBudget(now_ms, encoder_bps / 2) >=
+            VideoAdaptationPolicy::kBalancedFrameRate;
+    const bool preserve_cadence =
+        resolution_adapter_->IsHighDetailBalancedDesktop() &&
+        video_min_quality_ == MiniRtcVideoQualityFloorOff && !keyframe_recovery &&
+        !quiet_probe && !fully_funded && !cheap_updates &&
+        media_config_.max_frame_rate >= VideoAdaptationPolicy::kBalancedFrameRate &&
+        context->measured_source_frame_rate >= VideoAdaptationPolicy::kBalancedFrameRate &&
+        (!context->static_content_candidate ||
+         context->video_rate_control.encoded_bitrate_bps(now_ms) > encoder_bps / 4);
+    // A probe can briefly lift the allocation before the encoder budget
+    // catches up. Ignore a cap imposed solely by the current picture size.
+    const int64_t upgrade_bps = preserve_cadence && encoder_bps > 0 && encoder_bps < ceiling
+        ? std::min<int64_t>(media_bps, encoder_bps) : media_bps;
+    auto [budget_width, budget_height] = budget_resolution(
+        upgrade_bps, preserve_cadence ? profile.motion_fraction : 0);
     if (!keyframe_recovery && resolution_adapter_->IsBalancedDesktop()) {
       const int pixels = MaxUpgradePixels(*context, now_ms, upgrade_budget);
       if (int64_t(budget_width) * budget_height > pixels) {
@@ -2901,7 +2926,6 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     const auto fitted = context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
     const bool startup_picture = context->startup.sent_pixels > 0 &&
         int64_t(fitted.first) * fitted.second <= context->startup.sent_pixels;
-    const int ceiling = resolution_adapter_->MaxMediaBitrate(bw, bh);
     // A subsequent FIR clears the startup IDR record. A small encoder
     // running at its ceiling can itself put the link in ALR. Permit one
     // step within the trial's QP tolerance if the next ceiling is funded.

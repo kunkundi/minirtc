@@ -781,7 +781,12 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
         result.delay_detector_state == BandwidthUsage::kBwNormal)))
     validated_probe = result.target_bitrate;
   if (!report.packet_feedbacks.empty() || validated_probe) {
-    const bool uncongested = direct_video && no_pushback && min_wire_rtt <= kDirectMaxRtt &&
+    // A long propagation delay is compatible with dispersed random loss.
+    // Require a fresh baseline and a drained queue on long video paths.
+    const bool uncongested = direct_video && no_pushback &&
+        (min_wire_rtt <= kDirectMaxRtt ||
+         (wait_for_video_ && previous_wire_rtt.IsFinite() &&
+          min_wire_rtt < kDirectFeedbackTimeout && report.feedback_time >= burst_hold_until_)) &&
         min_wire_rtt <= direct_min_rtt_ + kLowQueueDelay &&
         result.delay_detector_state == BandwidthUsage::kBwNormal;
     bandwidth_estimation_->UpdateLossBasedEstimator(

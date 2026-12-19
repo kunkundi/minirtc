@@ -895,6 +895,7 @@ RtpVideoReceiver::GetFrameRecoveryTiming() {
 void RtpVideoReceiver::ResetPathTiming() {
   std::lock_guard<std::mutex> lock(nack_mtx_);
   nack_->ResetPathTiming();
+  last_nack_copy_ = Timestamp::MinusInfinity();
   playout_timing_.Reset();
   recovery_rtt_ms_.store(0, std::memory_order_relaxed);
   if (nack_->HasPendingNacks()) RequestProcess();
@@ -1794,13 +1795,25 @@ void RtpVideoReceiver::SendPreparedNackBatch(
     std::vector<uint16_t> datagram_batch(nack_batch.begin() + offset,
                                          nack_batch.begin() + end);
     const bool send_successful = SendNack(datagram_batch);
+    bool repeat = false;
     {
       std::lock_guard<std::mutex> lock(nack_mtx_);
       if (nack_) {
         nack_->OnNackBatchSent(datagram_batch, send_successful);
         ScheduleNextNackLocked();
+        // Losing a feedback datagram costs another round trip. Protect
+        // small gaps on long paths with one extra RTCP datagram, capped
+        // at ten per second. The sender suppresses pending and recent RTX.
+        const auto now = clock_->CurrentTime();
+        if (send_successful && nack_batch.size() <= 4 &&
+            nack_->HasRecentRtt(now) && nack_->RttMs() >= 150 &&
+            now >= last_nack_copy_ + TimeDelta::Millis(100)) {
+          last_nack_copy_ = now;
+          repeat = true;
+        }
       }
     }
+    if (repeat) SendNack(datagram_batch);
     if (!send_successful && !rtcp_stop_.load()) {
       LOG_WARN("Failed sending NACK datagram containing {} packets",
                datagram_batch.size());
