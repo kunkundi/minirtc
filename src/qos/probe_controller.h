@@ -110,6 +110,12 @@ class ProbeController {
 
   [[nodiscard]] std::vector<ProbeClusterConfig> RequestProbe(Timestamp at_time);
 
+  // Trigger one bounded upward probe when the application raises video
+  // quality or cadence. Direct paths only; congestion and in-flight probes
+  // keep precedence so manual changes cannot inject a burst during backoff.
+  [[nodiscard]] std::vector<ProbeClusterConfig> RequestManualProbe(
+      Timestamp at_time);
+
   // Resets the ProbeController to a state equivalent to as if it was just
   // created EXCEPT for configuration settings like
   // `enable_periodic_alr_probing_`, `network_available_` and the path profile.

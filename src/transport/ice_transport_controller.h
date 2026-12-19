@@ -805,6 +805,7 @@ class IceTransportController
   bool IsStreamActive(const StreamContext& context, int64_t now_ms,
                       bool include_capture = true) const;
   void HoldStartupProbes(int64_t duration_ms);
+  void RequestManualBandwidthProbe();
   bool PrepareStartupKeyframe(const std::shared_ptr<StreamContext>& context,
                               int64_t frame_bitrate, bool* force_keyframe);
   void NoteKeyframeBudgetFailure(const std::shared_ptr<StreamContext>& context,
