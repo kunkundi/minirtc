@@ -48,6 +48,9 @@ class CongestionControl {
   void HoldProbesUntil(Timestamp until) {
     probe_controller_->HoldProbesUntil(until);
   }
+  std::vector<ProbeClusterConfig> RequestManualProbe(Timestamp at_time) {
+    return probe_controller_->RequestManualProbe(at_time);
+  }
   void OnProbeCompleted(int cluster_id, int sent_packets, Timestamp at_time);
   void OnProbeAborted(int cluster_id, Timestamp at_time, const char* reason);
   void OnVideoSendPaused(bool paused, Timestamp at_time);

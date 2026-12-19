@@ -473,6 +473,18 @@ target("turn_policy_test")
     add_includedirs("src/api", "src/ice")
     add_packages("nlohmann_json")
 
+-- Direct desktop probing regression coverage (CrossDesk #1184 / #1192).
+target("probe_controller_recovery_test")
+    set_kind("binary")
+    set_default(false)
+    add_deps("log")
+    add_files("tests/qos/probe_controller_recovery_test.cpp",
+              "src/qos/probe_controller.cc",
+              "src/qos/packet_loss_tracker.cc",
+              "src/common/api/units/*.cc")
+    add_includedirs("src/common", "src/qos", "src/api", "src/common/api",
+                    "src/media/resolution_adapter")
+
 target("turn_relay_probe")
     set_kind("binary")
     set_default(false)
