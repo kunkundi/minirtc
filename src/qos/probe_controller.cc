@@ -521,6 +521,30 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
   return std::vector<ProbeClusterConfig>();
 }
 
+std::vector<ProbeClusterConfig> ProbeController::RequestManualProbe(
+    Timestamp at_time) {
+  if (!network_available_ || relay_path_ || (require_video_ && !video_started_) ||
+      video_paused_ || at_time < probe_hold_until_ ||
+      state_ != State::kProbingComplete)
+    return {};
+  if (next_probe_cluster_id_ > min_valid_probe_id_ &&
+      at_time - time_last_probing_initiated_ < ProbeResultWaitTime())
+    return {};
+  if (bandwidth_limited_cause_ == BandwidthLimitedCause::kRttBasedBackOffHighRtt ||
+      bandwidth_limited_cause_ ==
+          BandwidthLimitedCause::kDelayBasedLimitedDelayIncreased ||
+      bandwidth_limited_cause_ == BandwidthLimitedCause::kLossLimitedBwe)
+    return {};
+  if (HasSignificantSettledLoss(at_time)) return {};
+  DataRate ceiling = max_bitrate_;
+  if (max_total_allocated_bitrate_ > DataRate::Zero())
+    ceiling = std::min(ceiling, max_total_allocated_bitrate_);
+  const DataRate base = std::max(estimated_bitrate_, start_bitrate_);
+  const DataRate target = std::min(ceiling, base * config_.alr_probe_scale);
+  if (base <= DataRate::Zero() || target <= estimated_bitrate_) return {};
+  return InitiateProbing(at_time, {target}, /*probe_further=*/false);
+}
+
 void ProbeController::Reset(Timestamp at_time) {
   probe_hold_until_ = Timestamp::MinusInfinity();
   rate_before_allocation_limit_ = DataRate::Zero();

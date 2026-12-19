@@ -4635,6 +4635,9 @@ int IceTransportController::UpdateVideoSettings(
         return;
       }
     }
+    const bool raised_settings =
+        static_cast<int>(quality) > static_cast<int>(self->video_quality_) ||
+        frame_rate > self->media_config_.max_frame_rate;
     self->media_config_.max_frame_rate = frame_rate;
     self->media_config_.video_degradation_preference = preference;
     self->video_quality_ = quality;
@@ -4721,6 +4724,7 @@ int IceTransportController::UpdateVideoSettings(
     LOG_INFO("Live video settings: quality={}, fps={}, preference={}",
              static_cast<int>(quality), frame_rate,
              static_cast<int>(preference));
+    if (raised_settings) self->RequestManualBandwidthProbe();
     completion->set_value(0);
   });
   // PostTask may reject during shutdown. Drop our promise reference so a
@@ -4731,6 +4735,21 @@ int IceTransportController::UpdateVideoSettings(
   } catch (const std::future_error&) {
     return -1;
   }
+}
+
+void IceTransportController::RequestManualBandwidthProbe() {
+  if (!is_running_.load() || !task_queue_cc_ || !controller_) return;
+  auto weak = weak_from_this();
+  task_queue_cc_->PostTask([weak] {
+    auto self = weak.lock();
+    if (!self || !self->is_running_.load() || !self->controller_) return;
+    auto probes =
+        self->controller_->RequestManualProbe(self->webrtc_clock_->CurrentTime());
+    if (probes.empty()) return;
+    webrtc::NetworkControlUpdate update;
+    update.probe_cluster_configs = std::move(probes);
+    self->PostUpdates(std::move(update));
+  });
 }
 
 void IceTransportController::PopulateVideoCodecStats(
