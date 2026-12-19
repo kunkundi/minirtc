@@ -27,6 +27,7 @@
 #include "audio_decoder.h"
 #include "audio_encoder.h"
 #include "audio_jitter_buffer.h"
+#include "base_rtt_tracker.h"
 #include "bitrate_allocator.h"
 #include "bitrate_prober.h"
 #include "clock/system_clock.h"
@@ -99,8 +100,10 @@ class IceTransportController
   // Create() starts the media pipelines. Keep the controller in sync when the
   // remote peer does not advertise a DTLS fingerprint.
   void SetHevcAggregation(bool enabled) { hevc_aggregation_ = enabled; }
-  void SetFecEnabled(bool video, bool audio, bool audio_red = false) {
+  void SetFecEnabled(bool video, bool audio, bool audio_red = false,
+                     bool video_span = false) {
     video_fec_enabled_ = video;
+    video_fec_span_ = video && video_span;
     media_config_.audio_fec_enabled = audio;
     audio_red_negotiated_ = audio_red;
   }
@@ -140,6 +143,7 @@ class IceTransportController
                        const std::string& channel_name);
 
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
+  void SetVideoPlayoutSmoothing(bool enabled) { playout_->enabled.store(enabled); }
   int VideoSourceFrameRateLimit();
   int SetVideoLayerLimit(const std::string& channel_name, int max_spatial_id,
                          int max_temporal_id);
@@ -854,6 +858,10 @@ class IceTransportController
   bool video_rtx_enabled_ = false;
   bool hevc_aggregation_ = false;
   bool video_fec_enabled_ = false;
+  const std::shared_ptr<VideoPlayoutControl> playout_ =
+      std::make_shared<VideoPlayoutControl>();
+  // The peer accepts FEC blocks that span several frames.
+  bool video_fec_span_ = false;
   bool audio_red_negotiated_ = false;
   std::atomic<FecMode> fec_mode_{FecMode::kAdaptive};
   uint64_t fec_config_version_ = 0;
@@ -876,6 +884,10 @@ class IceTransportController
   double cwnd_reduce_ratio_ = 0;  // Protected by stream_senders_mutex_.
   std::atomic<int64_t> video_transport_bitrate_bps_{MINIRTC_INIT_BITRATE};
   std::optional<webrtc::NetworkEstimate> video_network_estimate_;
+  // Route propagation floor of video_network_estimate_->round_trip_time.
+  // Accessed only on task_queue_cc_, like the estimate itself.
+  BaseRttTracker base_rtt_tracker_;
+  VideoAdaptationPolicy::NetworkHealth VideoNetworkHealth() const;
   // Physical viewport bound for this peer; guarded by stream_senders_mutex_.
   int video_resolution_width_ = 0;
   int video_resolution_height_ = 0;

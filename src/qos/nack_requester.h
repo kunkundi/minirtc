@@ -90,6 +90,7 @@ class NackRequester {
   std::vector<uint16_t> GetNackBatch(NackFilterOptions options);
   void RecordRepair(Timestamp first_sent, Timestamp now);
   TimeDelta RecentRtt(Timestamp now) const;
+  TimeDelta RtxLifetime() const;
   void UpdateReorderingStatistics(uint16_t seq_num);
   int WaitNumberOfPackets(float probability) const;
   TimeDelta SendNackDelay(Timestamp now) const;

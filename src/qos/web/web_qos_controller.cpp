@@ -116,6 +116,7 @@ void WebQosController::UpdateNetworkFeedback(int64_t lost, int64_t expected,
       rtt_pressure_since_ms_ = -1;
     }
     budget_.rtt_ms = rtt_ms;
+    budget_.queueing_delay_ms = rtt_ms - min_rtt_ms_;
     estimator_.UpdateRtt(TimeDelta::Millis(rtt_ms), Timestamp::Millis(now_ms));
     estimator_.UpdatePropagationRtt(Timestamp::Millis(now_ms),
                                     TimeDelta::Millis(rtt_ms));

@@ -17,7 +17,8 @@ int64_t BitrateAllocator::VideoBudget(int64_t target_bps,
 }
 
 int64_t BitrateAllocator::PacerBudget::Apply(int64_t now_ms, int64_t video_bps,
-                                             int64_t paced_bps, bool backlogged) {
+                                             int64_t paced_bps, bool backlogged,
+                                             bool queue_pressure) {
   if (video_bps <= 0 || paced_bps <= 0 || now_ms < last_change_ms_) {
     *this = {};
     return video_bps;
@@ -25,9 +26,17 @@ int64_t BitrateAllocator::PacerBudget::Apply(int64_t now_ms, int64_t video_bps,
   // Leave room to drain the queue. Once it clears, keep respecting the
   // pacer ceiling until the limiter releases it. Ramp up on elapsed time,
   // independently of the frequency of transport feedback.
-  if (!backlogged && !limit_bps_) return video_bps;
-  const int64_t ceiling = backlogged ? std::max<int64_t>(1, paced_bps * 9 / 10)
-                                    : paced_bps;
+  if (!queue_pressure) pressure_since_ms_ = -1;
+  else if (pressure_since_ms_ < 0 || now_ms < pressure_since_ms_)
+    pressure_since_ms_ = now_ms;
+  const bool sustained = queue_pressure && now_ms - pressure_since_ms_ >= 75;
+  if (!backlogged && !sustained && !limit_bps_) return video_bps;
+  int64_t ceiling = backlogged ? std::max<int64_t>(1, paced_bps * 9 / 10)
+                               : paced_bps;
+  // Give a persistent delta backlog room to drain before admission stops.
+  // Take the tighter ceiling once, even if CWND is also pushing back.
+  if (sustained)
+    ceiling = std::min(ceiling, std::max<int64_t>(1, video_bps * 4 / 5));
   if (!limit_bps_ || ceiling < limit_bps_) {
     limit_bps_ = ceiling;
     last_change_ms_ = now_ms;

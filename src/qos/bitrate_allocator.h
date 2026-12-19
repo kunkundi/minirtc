@@ -34,11 +34,12 @@ class BitrateAllocator {
   class PacerBudget {
    public:
     int64_t Apply(int64_t now_ms, int64_t video_bps, int64_t paced_bps,
-                  bool backlogged);
+                  bool backlogged, bool queue_pressure = false);
     double RemainingPushback(double reduction) const;
 
    private:
     int64_t limit_bps_ = 0;
+    int64_t pressure_since_ms_ = -1;
     int64_t last_change_ms_ = -1;
     double allocated_fraction_ = 1;
   };

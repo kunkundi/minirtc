@@ -20,7 +20,7 @@ struct VideoChannelSend::FecSendState {
   std::shared_ptr<SystemClock> clock;
   std::string channel;
   uint32_t rtx_ssrc = 0;
-  bool timer_pending = false;  // Pacer queue only.
+  int64_t flush_due_ms = -1;  // Pacer queue only.
   std::atomic<bool> active{true};
 };
 
@@ -43,20 +43,25 @@ void VideoChannelSend::EnqueueRepairs(const std::shared_ptr<FecSendState>& state
 }
 
 void VideoChannelSend::ScheduleFecFlush(const std::shared_ptr<FecSendState>& state) {
-  if (state->timer_pending || !state->active.load()) return;
+  if (!state->active.load()) return;
   const int64_t since = state->sender.PendingSinceMs();
   auto pacer = state->pacer.lock();
   if (since < 0 || !pacer) return;
-  state->timer_pending = true;
-  const int delay = int(std::max<int64_t>(1, since + 20 - state->clock->CurrentTimeMs()));
+  // A keyframe can supersede a longer delta span. Honor the earlier timer.
+  const int64_t due = since + state->sender.BlockWindowMs();
+  if (state->flush_due_ms >= 0 && state->flush_due_ms <= due) return;
+  const int64_t previous_due = state->flush_due_ms;
+  state->flush_due_ms = due;
+  const int delay = int(std::max<int64_t>(
+      1, due - state->clock->CurrentTimeMs()));
   // The task owns only FEC state, never the channel. Destroy cancels via active.
-  if (!pacer->PostFecTask([state] {
-        state->timer_pending = false;
-        if (!state->active.load()) return;
+  if (!pacer->PostFecTask([state, due] {
+        if (!state->active.load() || state->flush_due_ms != due) return;
+        state->flush_due_ms = -1;
         EnqueueRepairs(state, state->sender.FlushExpired(
                                  state->rtx_ssrc, state->clock->CurrentTimeMs()));
         ScheduleFecFlush(state);
-      }, delay)) state->timer_pending = false;
+      }, delay)) state->flush_due_ms = previous_due;
 }
 
 void VideoChannelSend::SetFecProtection(const FecProtectionConfig& config) {
@@ -199,11 +204,13 @@ void VideoChannelSend::OnSentRtpPacket(
 void VideoChannelSend::StoreForRetransmission(
     std::unique_ptr<webrtc::RtpPacketToSend> packet) {
   // A paced IDR can take longer than its repair window to serialize. Each
-  // fragment gets one window, independent of earlier RTX attempts.
+  // fragment gets one window, independent of earlier RTX attempts. Use the
+  // longest window: the receiver stops NACKing at its own RTT-scaled
+  // deadline, which can move before the next receiver report arrives.
   const int64_t sent_us = clock_->CurrentTimeUs();
   packet->set_repair_deadline(
       webrtc::Timestamp::Micros(sent_us) +
-      webrtc::TimeDelta::Millis(video_recovery::kRtxLifetimeMs));
+      webrtc::TimeDelta::Millis(video_recovery::kMaxRtxLifetimeMs));
   task_queue_history_->PostTask(
       [this, sent_us, packet = std::move(packet)]() mutable {
         // The pacer already supersedes older media on a new keyframe.

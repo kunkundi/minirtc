@@ -426,6 +426,13 @@ int MiniRtcGetVideoSourceFrameRateLimit(MiniRtcPeerPtr* peer_ptr,
       std::string(remote_id, remote_id_size));
 }
 
+int MiniRtcSetVideoPlayoutSmoothing(MiniRtcPeerPtr* peer, const char* remote_id,
+                                    size_t remote_id_size, bool enabled) {
+  if (!peer || !peer->peer_connection || !remote_id || !remote_id_size) return -1;
+  return peer->peer_connection->SetVideoPlayoutSmoothing(
+      std::string(remote_id, remote_id_size), enabled);
+}
+
 int MiniRtcSetExperimentalSvc(MiniRtcPeerPtr* peer, bool enabled) {
   if (!peer || !peer->peer_connection) return -1;
   peer->peer_connection->SetExperimentalSvc(enabled);

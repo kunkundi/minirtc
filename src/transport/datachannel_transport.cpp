@@ -423,10 +423,10 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     const int64_t current_pixels =
         int64_t(stream->adapted_width_) * stream->adapted_height_;
     if (adapter.IsHighDetailBalancedDesktop()) {
+      const VideoAdaptationPolicy::NetworkHealth network{budget.loss_ratio,
+                                                        budget.queueing_delay_ms};
       const bool healthy = budget.decode_scale >= 0.95 && budget.keyframe_scale >= 1 &&
-          budget.feedback_age_ms <= 1500 &&
-          budget.loss_ratio <= VideoAdaptationPolicy::kStaticContentMaxLossRate &&
-          budget.rtt_ms <= VideoAdaptationPolicy::kStaticContentMaxRttMs;
+          budget.feedback_age_ms <= 1500 && network.Healthy();
       stream->upgrade_window_.Observe(now_ms, healthy ? budget.video_bps : 0, 0);
       // Limit only upward transitions. A single bad report must not shrink
       // the current desktop or bypass the normal downgrade hysteresis.

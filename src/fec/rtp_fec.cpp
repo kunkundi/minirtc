@@ -51,6 +51,20 @@ bool SupportsRsFec(const std::string& section) {
   return attribute && payload;
 }
 
+bool SupportsRsFecSpan(const std::string& section) {
+  if (!SupportsRsFec(section)) return false;
+  std::istringstream lines(section);
+  std::string line;
+  bool found = false;
+  while (std::getline(lines, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.rfind("a=x-minirtc-fec-span:", 0) != 0) continue;
+    if (found || line != kFecSpanSdpAttribute) return false;
+    found = true;
+  }
+  return found;
+}
+
 bool SupportsOpusFec(const std::string& section) {
   std::istringstream lines(section);
   std::string line;
@@ -91,10 +105,14 @@ void RtpFecSender::SetProtection(const FecProtectionConfig& config, int64_t now_
   next.source_ratio = std::isfinite(next.source_ratio) ?
       std::clamp(next.source_ratio, 0.0, 0.25) : 0;
   next.recovery_window_ms = std::clamp<int64_t>(next.recovery_window_ms, 20, 150);
+  next.span_window_ms = std::min({next.span_window_ms, kFecMaxSpanMs,
+                                  next.recovery_window_ms / 2});
+  if (next.span_window_ms < kFecFrameBlockWindowMs) next.span_window_ms = 0;
   if (config_.source_ratio > 0 && next.source_ratio < config_.source_ratio)
     credit_bytes_ *= next.source_ratio / config_.source_ratio;
   if (!next.source_ratio || next.fec_bitrate_bps == 0 ||
-      (next.keyframe_only && !keyframe_)) {
+      (next.keyframe_only && !keyframe_) ||
+      (block_config_.span_window_ms && !next.span_window_ms && !pending_.empty())) {
     pending_.clear();
     credit_bytes_ = 0;
   }
@@ -105,7 +123,7 @@ void RtpFecSender::SetProtection(const FecProtectionConfig& config, int64_t now_
 
 FecSymbols RtpFecSender::FlushExpired(uint32_t repair_ssrc, int64_t now_ms) {
   repair_deadline_ms_ = -1;
-  if (pending_.empty() || now_ms - first_ms_ < 20) return {};
+  if (pending_.empty() || now_ms - first_ms_ < BlockWindowMs()) return {};
   return Flush(repair_ssrc, now_ms);
 }
 
@@ -136,23 +154,35 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
     pending_.clear();
   }
   last_packet_ms_ = now_ms;
-  credit_bytes_ = std::min(credit_bytes_ + size * config_.source_ratio, 4800.0);
   if (!pending_.empty()) {
+    // Small frames protected one at a time rarely earn a repair from the
+    // ratio credit. A negotiated span keeps collecting consecutive frames.
     const auto& last = pending_.back();
-    if (Read32(last.data() + 8) != Read32(p + 8) ||
-        Read32(last.data() + 4) != Read32(p + 4) ||
+    const bool new_frame = Read32(last.data() + 4) != Read32(p + 4);
+    if (Read32(last.data() + 8) != Read32(p + 8) || keyframe != keyframe_ ||
+        (new_frame != bool(last[1] & 0x80)) ||
+        (new_frame && (keyframe || !block_config_.span_window_ms)) ||
         uint16_t(Read16(last.data() + 2) + 1) != Read16(p + 2) ||
-        now_ms < first_ms_ || now_ms - first_ms_ >= 20) {
+        now_ms < first_ms_ || now_ms - first_ms_ >= BlockWindowMs()) {
       result = Flush(repair_ssrc, now_ms);
     }
   }
+  // Let a refresh earn the extra parity allowed by its block ratio.
+  // Both the stream and aggregate wire budgets still limit transmission.
+  const double ratio = keyframe && config_.keyframe_priority
+                           ? std::min(0.25, config_.source_ratio + 0.05)
+                           : config_.source_ratio;
+  credit_bytes_ = std::min(credit_bytes_ + size * ratio, 4800.0);
   if (pending_.empty()) {
     first_ms_ = now_ms;
     block_config_ = config_;
     keyframe_ = keyframe;
   }
   pending_.emplace_back(p, p + size);
-  if (pending_.size() == kFecMaxSources || (p[1] & 0x80)) {
+  // Avoid delaying an IDR or a substantial block to collect another frame.
+  const bool can_span = block_config_.span_window_ms && !keyframe_ &&
+                        pending_.size() < kFecMaxSources / 2;
+  if (pending_.size() == kFecMaxSources || ((p[1] & 0x80) && !can_span)) {
     auto tail = Flush(repair_ssrc, now_ms);
     for (auto& repair : tail) result.push_back(std::move(repair));
   }
@@ -174,6 +204,9 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
   for (const auto& p : pending) size = std::max(size, p.size() + 2);
   const auto& last = pending.back();
   const size_t header = HeaderSize(last.data(), last.size());
+  const bool spans = std::any_of(pending.begin(), pending.end(), [&](const auto& p) {
+    return Read32(p.data() + 4) != Read32(last.data() + 4);
+  });
   const size_t wire_size = header + kFecHeaderSize + size;
   if (wire_size > kFecMaxWirePacket) {
     ++stats_.budget_skips;
@@ -186,7 +219,8 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
       std::min({kFecMaxRepairs, size_t(std::ceil(pending.size() * block_ratio)),
                 size_t(credit_bytes_ / (wire_size + 64))});
   size_t affordable = 0;
-  while (affordable < repair_count && rate_budget_.Consume(wire_size + 64, now_ms))
+  while (affordable < repair_count &&
+         rate_budget_.Consume(wire_size + 64, now_ms, /*preparing_repair=*/true))
     ++affordable;
   repair_count = affordable;
   if (!repair_count) {
@@ -221,7 +255,8 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
     Write16(h + 6, size);
     Write32(h + 8, Read32(pending.front().data() + 8));
     Write16(h + 12, Read16(pending.front().data() + 2));
-    h[14] = h[15] = 0;
+    h[14] = spans ? kFecSpanFlag : 0;
+    h[15] = 0;
     std::copy(repairs[i].begin(), repairs[i].end(),
               packet.begin() + header + kFecHeaderSize);
     packets.push_back(std::move(packet));
@@ -239,13 +274,15 @@ struct RtpFecReceiver::Block {
   size_t k = 0, r = 0, size = 0;
   int64_t arrival = 0;
   bool done = false;
+  bool span = false;  // Sources may belong to several frames.
   FecSymbols repairs;
   std::vector<bool> present;
 };
 
 RtpFecReceiver::RtpFecReceiver(uint32_t media_ssrc, uint32_t repair_ssrc,
-                               uint8_t media_pt)
-    : media_ssrc_(media_ssrc), repair_ssrc_(repair_ssrc), media_pt_(media_pt) {}
+                               uint8_t media_pt, bool allow_span)
+    : media_ssrc_(media_ssrc), repair_ssrc_(repair_ssrc), media_pt_(media_pt),
+      allow_span_(allow_span) {}
 RtpFecReceiver::~RtpFecReceiver() = default;
 
 void RtpFecReceiver::Expire(int64_t now_ms) {
@@ -298,7 +335,9 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
              Read32(p + 8) == repair_ssrc_ && size - header >= kFecHeaderSize) {
     const uint8_t* h = p + header;
     const size_t k = h[3], r = h[4], id = h[5], symbol_size = Read16(h + 6);
-    if (h[0] != 'M' || h[1] != 'F' || h[2] != 1 || h[14] || h[15] || !k ||
+    const bool span = h[14] == kFecSpanFlag;
+    if (h[0] != 'M' || h[1] != 'F' || h[2] != 1 || h[15] || !k ||
+        (h[14] && (!span || !allow_span_ || k == 1)) ||
         k > kFecMaxSources || !r || r > kFecMaxRepairs || id < k ||
         id >= k + r || symbol_size < 14 ||
         symbol_size > kFecMaxMediaPacket + 2 ||
@@ -324,13 +363,14 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
       block->k = k;
       block->r = r;
       block->size = symbol_size;
+      block->span = span;
       block->arrival = now_ms;
       block->repairs.resize(r);
       block->present.assign(r, false);
       it = blocks_.emplace(key, std::move(block)).first;
     }
     auto& b = *it->second;
-    if (b.k != k || b.r != r || b.size != symbol_size) {
+    if (b.k != k || b.r != r || b.size != symbol_size || b.span != span) {
       ++stats_.rejected_packets;
       return recovered;
     }
@@ -353,7 +393,8 @@ void RtpFecReceiver::TryDecode(Block& b, FecSymbols* recovered) {
   for (size_t i = 0; i < b.k; ++i) {
     const auto it = sources_.find(uint16_t(b.base + i));
     if (it == sources_.end() ||
-        Read32(it->second.bytes.data() + 4) != b.timestamp)
+        ((!b.span || i + 1 == b.k) &&
+         Read32(it->second.bytes.data() + 4) != b.timestamp))
       continue;
     const auto& bytes = it->second.bytes;
     if (bytes.size() + 2 > b.size) {
@@ -400,12 +441,36 @@ void RtpFecReceiver::TryDecode(Block& b, FecSymbols* recovered) {
     const size_t length = Read16(symbol.data());
     const uint8_t* p = symbol.data() + 2;
     if (length > b.size - 2 || !HeaderSize(p, length) ||
-        Read32(p + 8) != media_ssrc_ || Read32(p + 4) != b.timestamp ||
+        Read32(p + 8) != media_ssrc_ ||
+        ((!b.span || i + 1 == b.k) && Read32(p + 4) != b.timestamp) ||
         Read16(p + 2) != uint16_t(b.base + i) || (p[1] & 127) != media_pt_) {
       ++stats_.rejected_packets;
       return;
     }
     result.emplace_back(p, p + length);
+  }
+  // A span still has a known last timestamp. Every change of timestamp
+  // must follow a marker, including when a boundary packet was recovered.
+  if (b.span) {
+    size_t index = 0;
+    const uint8_t* prev = nullptr;
+    bool crossed = false;
+    for (size_t i = 0; i < b.k; ++i) {
+      const auto* p = present[i] ? present[i]->data() : result[index++].data();
+      if (prev) {
+        const bool changed = Read32(prev + 4) != Read32(p + 4);
+        if (changed != bool(prev[1] & 0x80)) {
+          ++stats_.rejected_packets;
+          return;
+        }
+        crossed |= changed;
+      }
+      prev = p;
+    }
+    if (!crossed) {
+      ++stats_.rejected_packets;
+      return;
+    }
   }
   stats_.recovered_packets += result.size();
   for (auto& packet : result) recovered->push_back(std::move(packet));

@@ -87,6 +87,9 @@ struct FecProtectionConfig {
   FecDecision reason = FecDecision::kFixed;
   // In hybrid mode source_ratio then applies only to keyframe blocks.
   bool keyframe_only = false;
+  // Nonzero only for peers that negotiated kFecSpanSdpAttribute: a block may
+  // then cover consecutive frames sent within this many milliseconds.
+  int64_t span_window_ms = 0;
 };
 
 class FecAdaptationController {
@@ -124,7 +127,7 @@ public:
   // RTX can allow a short repair burst; FEC retains its 4800-byte default.
   void SetMaxBurstBytes(size_t bytes);
   void SetRate(int64_t bps, int64_t now_ms);
-  bool Consume(size_t bytes, int64_t now_ms);
+  bool Consume(size_t bytes, int64_t now_ms, bool preparing_repair = false);
 
 private:
   void Refill(int64_t now_ms);

@@ -38,6 +38,8 @@
 #include "rtp_timestamp.h"
 #include "sender_report.h"
 #include "thread_base.h"
+#include "video_playout_timing.h"
+#include "video_recovery_timing.h"
 
 namespace minirtc {
 using namespace webrtc;
@@ -81,7 +83,10 @@ class RtpVideoReceiver : public ThreadBase {
     InsertRtpPacket(packet, clock_->CurrentTime());
   }
   void InsertRtpPacket(RtpPacket& packet, webrtc::Timestamp arrival);
-  void SetFecEnabled(bool enabled);
+  void SetFecEnabled(bool enabled, bool allow_span = false);
+  void SetPlayoutControl(std::shared_ptr<VideoPlayoutControl> control) {
+    playout_ = std::move(control);
+  }
   void SetTransportOverhead(size_t bytes) {
     feedback_->SetTransportOverhead(bytes);
   }
@@ -187,6 +192,9 @@ class RtpVideoReceiver : public ThreadBase {
     int64_t soft_deadline_ms;
     int64_t soft_fir_confirmation_delay_ms;
     int64_t hard_deadline_ms;
+    // Total assembly budget of a delta frame. Grows with the RTT-scaled
+    // repair window so a long path keeps its final RTX opportunity.
+    int64_t delta_assembly_limit_ms = video_recovery::kDeltaAssemblyLimitMs;
   };
   FrameRecoveryTiming GetFrameRecoveryTiming();
   void ResetPathTiming();
@@ -240,6 +248,7 @@ class RtpVideoReceiver : public ThreadBase {
   struct PendingFrame {
     std::unique_ptr<ReceivedFrame> frame;
     bool is_complete = false;
+    std::optional<int64_t> playout_due_ms;
     int64_t arrival_time = 0;
     bool is_keyframe = false;
     std::optional<uint16_t> last_sequence_number;
@@ -254,6 +263,7 @@ class RtpVideoReceiver : public ThreadBase {
       return !is_complete && !tail_received && last_sequence_number.has_value();
     }
   };
+  bool WaitForPlayoutLocked(PendingFrame& ready, int64_t now_ms);
   struct RecoverySchedule {
     int64_t warning_ms;
     int64_t fir_delay_ms;
@@ -271,6 +281,8 @@ class RtpVideoReceiver : public ThreadBase {
   };
   std::map<uint32_t, PendingFrame, RtpTimestampLess> pending_frames_;
   std::mutex pending_frames_mtx_;
+  std::shared_ptr<VideoPlayoutControl> playout_;
+  VideoPlayoutTiming playout_timing_;
   std::function<bool(bool is_keyframe)> frame_admission_;
   bool awaiting_keyframe_ = false;
   std::optional<uint32_t> last_discarded_frame_ts_;
@@ -295,7 +307,10 @@ class RtpVideoReceiver : public ThreadBase {
   std::condition_variable rtcp_cv_;
   std::chrono::steady_clock::time_point last_send_rtcp_rr_ts_;
   std::atomic<bool> rtcp_stop_ = false;
-  int rtcp_rr_interval_ms_ = 5000;
+  // WebRTC reports video every second. The sender's RTX history window and
+  // per-stream RTT come from these blocks, so a five-second cadence left
+  // both stale for several seconds after every path change.
+  int rtcp_rr_interval_ms_ = 1000;
   int rtcp_scheduler_interval_ms_ = 200;
   std::atomic<bool> keyframe_request_pending_{false};
   std::atomic<int64_t> keyframe_request_started_ms_{0};

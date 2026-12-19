@@ -322,6 +322,14 @@ MINIRTC_API int MiniRtcGetVideoSourceFrameRateLimit(
  */
 MINIRTC_API int MiniRtcSetExperimentalSvc(MiniRtcPeerPtr* peer, bool enabled);
 
+/** Enable adaptive video smoothing on an active native connection.
+ * Defaults to off. Holds early frames for at most 50 ms before decoding.
+ * Sending mouse or keyboard data temporarily bypasses the delay.
+ * Returns -1 for an invalid peer, remote ID or unsupported transport.
+ */
+MINIRTC_API int MiniRtcSetVideoPlayoutSmoothing(
+    MiniRtcPeerPtr* peer, const char* remote_id, size_t remote_id_size, bool enabled);
+
 /** Limit the outgoing spatial and temporal layers of one native video stream.
  * Each maximum ID is 0 (base only) or 1 (allow both, the default). The
  * encoder and network can select fewer layers. Single-layer encoders keep

@@ -1394,6 +1394,7 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
       BuildLocalAbsoluteSendTimeExtmap({audio_abs_send_time_ext_id_,
                                         audio_abs_recv_time_ext_id_});
   video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
+                      kFecSpanSdpAttribute + "\r\n" +
                       "a=rtpmap:122 x-minirtc-rs/90000\r\n";
   audio_ssrc_lines += OpusAttributes(true);
   std::string data_ssrc_lines;
@@ -1412,9 +1413,9 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
 
 int IceTransport::AppendLocalCapabilitiesToAnswer() {
   const std::string protocol = "UDP/TLS/RTP/SAVPF ";
+  const auto video_section = GetMediaSection(remote_sdp_, "video");
   const VideoTransportCapabilities remote_video_capabilities =
-      ParseVideoTransportCapabilities(GetMediaSection(remote_sdp_, "video"),
-                                      negotiated_video_pt_);
+      ParseVideoTransportCapabilities(video_section, negotiated_video_pt_);
 
   std::string negotiated_video_capability =
       protocol + std::to_string(negotiated_video_pt_);
@@ -1423,8 +1424,7 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
     negotiated_video_capability +=
         " " + std::to_string(remote_video_capabilities.rtx_pt);
   }
-  const bool fec_enabled =
-      use_rtx && SupportsRsFec(GetMediaSection(remote_sdp_, "video"));
+  const bool fec_enabled = use_rtx && SupportsRsFec(video_section);
   if (fec_enabled) negotiated_video_capability += " 122";
   const std::string negotiated_audio_pt =
       protocol + std::to_string(negotiated_audio_pt_) +
@@ -1444,12 +1444,15 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
       BuildLocalAbsoluteSendTimeExtmap({audio_abs_send_time_ext_id_,
                                         audio_abs_recv_time_ext_id_});
   if (negotiated_video_pt_ == rtp::H265 &&
-      SupportsUniqueIceAttribute(GetMediaSection(remote_sdp_, "video"),
+      SupportsUniqueIceAttribute(video_section,
                                  "a=x-minirtc-h265-ap:", kHevcAggregation))
     video_ssrc_lines += std::string(kHevcAggregation) + "\r\n";
-  if (fec_enabled)
-    video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
-                        "a=rtpmap:122 x-minirtc-rs/90000\r\n";
+  if (fec_enabled) {
+    video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n";
+    if (SupportsRsFecSpan(video_section))
+      video_ssrc_lines += std::string(kFecSpanSdpAttribute) + "\r\n";
+    video_ssrc_lines += "a=rtpmap:122 x-minirtc-rs/90000\r\n";
+  }
   if (send_av1_svc_) video_ssrc_lines += std::string(kAv1SvcSend) + "\r\n";
   if (receive_av1_svc_) video_ssrc_lines += std::string(kAv1SvcReceive) + "\r\n";
   audio_ssrc_lines += OpusAttributes(audio_red_negotiated_);
@@ -1785,7 +1788,8 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
           ParseVideoTransportCapabilities(video_section, negotiated_video_pt_).rtx_pt;
       ice_transport_controller_->SetFecEnabled(
           rtx_pt != rtp::UNDEFINED && SupportsRsFec(video_section),
-          SupportsOpusFec(audio_section), audio_red_negotiated_);
+          SupportsOpusFec(audio_section), audio_red_negotiated_,
+          SupportsRsFecSpan(video_section));
       if (offer_peer_) {
         ice_transport_controller_->Create(
             offer_peer_, remote_user_id_, negotiated_video_pt_, rtx_pt,
@@ -1990,6 +1994,12 @@ int IceTransport::RequestVideoKeyFrame(const std::string& stream_name) {
 
 int IceTransport::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return ice_transport_controller_ ? ice_transport_controller_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
+}
+
+int IceTransport::SetVideoPlayoutSmoothing(bool enabled) {
+  if (!ice_transport_controller_) return -1;
+  ice_transport_controller_->SetVideoPlayoutSmoothing(enabled);
+  return 0;
 }
 
 int IceTransport::VideoSourceFrameRateLimit() {

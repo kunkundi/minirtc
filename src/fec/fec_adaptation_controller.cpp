@@ -69,8 +69,11 @@ FecFeedbackTracker::Snapshot(int64_t now_ms, int64_t rtt_ms) {
   // Wait after a negative report for reordering, but do not wait a full RTT.
   const int64_t grace = std::clamp<int64_t>(rtt_ms / 4, 20, 100);
   const int64_t end = now_ms - grace;
-  for (const auto &entry : packets_) {
-    const auto &p = entry.second;
+  // Count newest first. Near the video bitrate floor a long-RTT stream
+  // may send fewer than 40 packets per second. Extend only its loss sample
+  // to at most two seconds, keeping wire rates on the one-second window.
+  for (auto it = packets_.rbegin(); it != packets_.rend(); ++it) {
+    const auto &p = it->second;
     if (!p.committed)
       continue;
     auto &s = result[p.ssrc];
@@ -86,7 +89,9 @@ FecFeedbackTracker::Snapshot(int64_t now_ms, int64_t rtt_ms) {
     // Original observation time stays unchanged on a late positive report.
     s.last_feedback_ms = std::max(s.last_feedback_ms, p.first_feedback_ms);
     s.feedback_generation = std::max(s.feedback_generation, p.generation);
-    if (p.first_feedback_ms < end - 1000 || p.first_feedback_ms > end ||
+    const bool extend = rtt_ms > 75 && s.samples < 40 &&
+                        s.last_feedback_ms >= end - 1000;
+    if (p.first_feedback_ms < end - (extend ? 2000 : 1000) || p.first_feedback_ms > end ||
         p.first_feedback_ms < 0) {
       runs[p.ssrc] = 0;
       continue;
@@ -110,6 +115,23 @@ void FecFeedbackTracker::Reset() {
   packets_.clear();
   ++generation_;
 }
+
+namespace {
+// Conservative initial bands, exercised by erasure/trace tests. These are
+// deployment tuning parameters, not a guarantee that r/k == loss rate.
+double LossBandRatio(const FecFeedbackSnapshot &f, int64_t rtt_ms) {
+  const double p = f.loss_rate();
+  double desired = p < 0.005   ? 0
+                   : p < 0.015 ? 0.05
+                   : p < 0.03  ? 0.10
+                   : p < 0.05  ? 0.15
+                   : p < 0.08  ? 0.20
+                               : 0.25;
+  if (p >= 0.005 && (rtt_ms >= 100 || f.max_loss_run >= 3))
+    desired = std::min(0.25, desired + 0.05);
+  return desired;
+}
+}  // namespace
 
 void FecAdaptationController::Reset() { *this = FecAdaptationController(); }
 FecProtectionConfig
@@ -143,6 +165,12 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
   const bool fresh = f.last_feedback_ms >= 0 &&
                      n.now_ms >= f.last_feedback_ms &&
                      n.now_ms - f.last_feedback_ms <= stale_ms;
+  // rs-v1 repairs at most four erasures per block. When most losses are
+  // in a single long run and RTX can return quickly, keep some parity for
+  // isolated losses and leave more of the shared repair budget for NACKs.
+  const bool long_burst_fast_rtx = n.rtx_available && n.rtt_ms > 0 &&
+                                   n.rtt_ms <= 75 && f.max_loss_run >= 8 &&
+                                   f.max_loss_run * 2 >= f.lost;
   if (mode == FecMode::kOff) {
     desired = 0;
     reason = FecDecision::kOff;
@@ -151,10 +179,12 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
         fresh && f.samples >= 40 && f.loss_rate() >= 0.02;
     const bool blocked =
         n.congested || n.queue_ms >= 250 || n.transport_bps <= 0;
-    // Keep a small repair share inside the existing transport budget. A
-    // transient local queue or bitrate decrease must not latch FEC at zero
-    // throughout a keyframe recovery episode with actual packet loss.
-    desired = blocked ? 0 : repair_needed ? 0.10 : std::min(ratio_, 0.05);
+    // A falling GCC rate already reduces the wire budget. Preserve parity
+    // for measured losses if the local queue has drained.
+    if (blocked) desired = 0;
+    else if (!repair_needed) desired = std::min(ratio_, 0.05);
+    else if (n.queue_ms >= 40 || long_burst_fast_rtx) desired = 0.10;
+    else desired = std::max(0.10, LossBandRatio(f, n.rtt_ms));
     reason = FecDecision::kCongested;
   } else if (mode == FecMode::kFixed) {
     desired = 0.25;
@@ -163,23 +193,9 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
     desired = std::min(ratio_, 0.10);
     reason = !fresh ? FecDecision::kStale : FecDecision::kInsufficientSamples;
   } else {
-    // Conservative initial bands, exercised by erasure/trace tests. These are
-    // deployment tuning parameters, not a guarantee that r/k == loss rate.
-    const double p = f.loss_rate();
-    desired = p < 0.005   ? 0
-              : p < 0.015 ? 0.05
-              : p < 0.03  ? 0.10
-              : p < 0.05  ? 0.15
-              : p < 0.08  ? 0.20
-                          : 0.25;
-    if (p >= 0.005 && (n.rtt_ms >= 100 || f.max_loss_run >= 3))
-      desired = std::min(0.25, desired + 0.05);
+    desired = LossBandRatio(f, n.rtt_ms);
     reason = desired == 0 ? FecDecision::kHealthy : FecDecision::kLoss;
-    // rs-v1 repairs at most four erasures per block. When most losses are
-    // in a single long run and RTX can return quickly, keep some parity for
-    // isolated losses and leave more of the shared repair budget for NACKs.
-    if (n.rtx_available && n.rtt_ms > 0 && n.rtt_ms <= 75 &&
-        f.max_loss_run >= 8 && f.max_loss_run * 2 >= f.lost) {
+    if (long_burst_fast_rtx) {
       desired = std::min(desired, 0.10);
       reason = FecDecision::kBurstLoss;
     }
@@ -288,17 +304,21 @@ void FecRateBudget::SetMaxBurstBytes(size_t bytes) {
 void FecRateBudget::SetRate(int64_t bps, int64_t now_ms) {
   Refill(now_ms);
   bps = std::clamp<int64_t>(bps, 0, 1000000000);
-  if (rate_bps_ > 0 && bps < rate_bps_)
+  if (credit_ > 0 && rate_bps_ > 0 && bps < rate_bps_)
     credit_ *= double(bps) / rate_bps_;
   if (!bps)
     credit_ = 0;
   rate_bps_ = bps;
 }
-bool FecRateBudget::Consume(size_t bytes, int64_t now_ms) {
+bool FecRateBudget::Consume(size_t bytes, int64_t now_ms, bool preparing_repair) {
   if (rate_bps_ < 0)
     return true;
   Refill(now_ms);
-  if (bytes > credit_)
+  // RS generation can run one clock tick ahead of transmission. Charge
+  // that tick as debt, including when a whole block arrives in one tick.
+  // The pacer's stream and aggregate budgets still require accrued credit.
+  const double lead = preparing_repair ? std::min(max_credit_, rate_bps_ / 8000.0) : 0;
+  if (bytes > max_credit_ || bytes > credit_ + lead)
     return false;
   credit_ -= bytes;
   return true;

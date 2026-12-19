@@ -148,6 +148,10 @@ int MiniRtcConnection::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return ice_transport_ ? ice_transport_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
 }
 
+int MiniRtcConnection::SetVideoPlayoutSmoothing(bool enabled) {
+  return ice_transport_ ? ice_transport_->SetVideoPlayoutSmoothing(enabled) : -1;
+}
+
 int MiniRtcConnection::VideoSourceFrameRateLimit() {
   return ice_transport_ ? ice_transport_->VideoSourceFrameRateLimit() : 0;
 }

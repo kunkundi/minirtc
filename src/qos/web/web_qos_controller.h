@@ -37,6 +37,7 @@ class WebQosController {
     double keyframe_scale = 1.0;
     double loss_ratio = 0;
     int rtt_ms = 0;
+    int queueing_delay_ms = 0;
     int64_t feedback_age_ms = 0;
   };
 

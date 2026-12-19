@@ -122,6 +122,7 @@ class PeerConnection {
   int RequestVideoKeyFrame(const char* stream_id);
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(const std::string& remote_id, int max_bitrate_bps);
+  int SetVideoPlayoutSmoothing(const std::string& remote_id, bool enabled);
   void SetExperimentalSvc(bool enabled) {
     std::lock_guard lock(connection_info_mutex_);
     connection_info_.experimental_svc = enabled;

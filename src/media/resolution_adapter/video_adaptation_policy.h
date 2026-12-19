@@ -43,10 +43,29 @@ public:
   static constexpr int64_t kFrameHealthWindowMs = 1000;
   static constexpr int64_t kFrameHealthSustainMs = 1500;
 
-  static constexpr float kStaticContentMaxLossRate = 0.02f;
-  static constexpr int64_t kStaticContentMaxRttMs = 150;
+  static constexpr double kStaticContentMaxLossRate = 0.02;
+  static constexpr int64_t kMaxQueueingDelayMs = 150;
   static constexpr float kStaticContentCriticalLossRate = 0.05f;
-  static constexpr int64_t kStaticContentCriticalRttMs = 300;
+  static constexpr int64_t kCriticalQueueingDelayMs = 300;
+
+  // Queueing is measured above the current route's RTT floor. Low-cost
+  // refreshes keep the strict loss gate. An RTX stream can fund a spatial
+  // upgrade from its post-repair budget at up to 5% loss.
+  struct NetworkHealth {
+    double loss_rate;
+    int64_t queueing_ms;
+
+    bool LowDelay() const { return queueing_ms <= kMaxQueueingDelayMs; }
+    bool Healthy(bool has_rtx = false) const {
+      return LowDelay() && loss_rate >= 0 &&
+             loss_rate <= (has_rtx ? kStaticContentCriticalLossRate
+                                   : kStaticContentMaxLossRate);
+    }
+    bool Critical() const {
+      return !(loss_rate <= kStaticContentCriticalLossRate) ||
+             queueing_ms >= kCriticalQueueingDelayMs;
+    }
+  };
 
   // Ignore small bandwidth-estimate movements. A spatial downgrade is only
   // useful when the mapped area is at least 20% below the current area.
@@ -372,13 +391,6 @@ public:
            now_ms - pressure_since_ms >= kFrameHealthSustainMs;
   }
 
-  static bool IsStaticContentCandidate(bool is_screen_content, bool in_alr,
-                                       float loss_rate, int64_t rtt_ms) {
-    return is_screen_content && in_alr &&
-           loss_rate <= kStaticContentMaxLossRate &&
-           rtt_ms <= kStaticContentMaxRttMs;
-  }
-
   // A caret or small animation can keep a quiet page above the 1-2 fps
   // still-image threshold. Count two low-rate windows instead of waiting
   // for another full motion window. A burst must fit 100 ms of media.
@@ -388,11 +400,6 @@ public:
            capture_fps > 2 && capture_fps <= 10 && encoded_fps == capture_fps &&
            media_bps > 0 && encoded_bps > 0 && encoded_bps < media_bps / 4 &&
            largest_delta > 0 && largest_delta <= static_cast<size_t>(media_bps / 80);
-  }
-
-  static bool IsStaticContentNetworkCritical(float loss_rate, int64_t rtt_ms) {
-    return loss_rate >= kStaticContentCriticalLossRate ||
-           rtt_ms >= kStaticContentCriticalRttMs;
   }
 
   // The media budget already excludes FEC and measured retransmissions.

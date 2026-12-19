@@ -14,9 +14,20 @@ namespace minirtc {
 namespace video_recovery {
 
 constexpr int64_t kDecodeOutputTimeoutMs = 2000;
+// Shortest repair window, used on low-RTT paths and before an RTT sample.
 constexpr int64_t kRtxLifetimeMs = 1000;
+// Longest repair window. The sender keeps every packet repairable for this
+// long so that the receiver alone decides, from its own RTT, when to stop.
+constexpr int64_t kMaxRtxLifetimeMs = 2500;
 constexpr int64_t kDeltaAssemblyLimitMs = 1500;
 constexpr int64_t kKeyframeAssemblyLimitMs = 5000;
+
+// Reserve four attempts and the final reply on 200-500 ms paths. The
+// receiver shortens the last backoff when the upper bound takes effect.
+constexpr int64_t RtxLifetimeMs(int64_t rtt_ms) {
+  return std::clamp<int64_t>(5 * rtt_ms + 300, kRtxLifetimeMs,
+                             kMaxRtxLifetimeMs);
+}
 
 // `successful_nack_count` is the number of successful NACK transmissions for
 // one missing packet.  Once an RTT sample exists, keep the early recovery
@@ -60,7 +71,14 @@ constexpr int64_t HardFrameRecoveryDeadlineMs(int64_t rtt_ms) {
   // SoftFirConfirmationDelayMs so a low-RTT loss still gets the normal
   // soft-warning -> FIR escalation path, and above the 200 ms sparse-desktop
   // discovery window (HardFrameRecoveryDeadlineMs(0) is used for that).
-  return std::clamp<int64_t>(5 * rtt_ms + 80, 250, kRtxLifetimeMs);
+  return std::clamp<int64_t>(5 * rtt_ms + 80, 250, RtxLifetimeMs(rtt_ms));
+}
+
+// A delta frame's total assembly budget must outlive its repair deadline,
+// otherwise a high-RTT path abandons the frame before the last RTX can land.
+constexpr int64_t DeltaAssemblyLimitMs(int64_t rtt_ms) {
+  return std::max<int64_t>(kDeltaAssemblyLimitMs,
+                           HardFrameRecoveryDeadlineMs(rtt_ms) + 250);
 }
 
 }  // namespace video_recovery

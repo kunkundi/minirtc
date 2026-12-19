@@ -43,8 +43,9 @@ uint16_t SequenceNumberAt(uint16_t start_sequence_number, uint32_t offset) {
 // Near the 300 kbps floor, audio and repair traffic can leave less than
 // 200 kbps for a 150 KiB desktop IDR. Let it finish only while it is the
 // sole pending picture. The RTT-based no-progress timeout still applies.
-constexpr int64_t FrameAssemblyLimitMs(bool keyframe, bool sole_pending) {
-  if (!keyframe) return video_recovery::kDeltaAssemblyLimitMs;
+constexpr int64_t FrameAssemblyLimitMs(bool keyframe, bool sole_pending,
+                                       int64_t delta_limit_ms) {
+  if (!keyframe) return delta_limit_ms;
   return sole_pending ? 8000 : video_recovery::kKeyframeAssemblyLimitMs;
 }
 
@@ -331,12 +332,13 @@ std::unique_ptr<ReceivedFrame> RtpVideoReceiver::CreateReceivedFrame(
   return frame;
 }
 
-void RtpVideoReceiver::SetFecEnabled(bool enabled) {
+void RtpVideoReceiver::SetFecEnabled(bool enabled, bool allow_span) {
   std::lock_guard<std::mutex> lock(fec_mtx_);
   fec_receiver_.reset();
   if (enabled && RtxEnabled())
     fec_receiver_ = std::make_unique<RtpFecReceiver>(
-        remote_ssrc_.load(), rtx_ssrc_.load(), uint8_t(media_payload_type_));
+        remote_ssrc_.load(), rtx_ssrc_.load(), uint8_t(media_payload_type_),
+        allow_span);
 }
 
 void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet,
@@ -887,12 +889,13 @@ RtpVideoReceiver::GetFrameRecoveryTiming() {
   const int64_t hard_deadline_ms =
       video_recovery::HardFrameRecoveryDeadlineMs(rtt_ms);
   return {soft_deadline_ms, soft_fir_confirmation_delay_ms,
-          hard_deadline_ms};
+          hard_deadline_ms, video_recovery::DeltaAssemblyLimitMs(rtt_ms)};
 }
 
 void RtpVideoReceiver::ResetPathTiming() {
   std::lock_guard<std::mutex> lock(nack_mtx_);
   nack_->ResetPathTiming();
+  playout_timing_.Reset();
   recovery_rtt_ms_.store(0, std::memory_order_relaxed);
   if (nack_->HasPendingNacks()) RequestProcess();
 }
@@ -1053,7 +1056,8 @@ bool RtpVideoReceiver::IsReceivingKeyFrame() {
     if (frame.is_keyframe &&
         (frame.is_complete ||
          (now_ms - frame.arrival_time <=
-              FrameAssemblyLimitMs(true, pending_frames_.size() == 1) &&
+              FrameAssemblyLimitMs(true, pending_frames_.size() == 1,
+                                   timing.delta_assembly_limit_ms) &&
           now_ms - frame.last_progress_time <= timing.soft_deadline_ms)))
       return true;
   }
@@ -1264,6 +1268,27 @@ RtpVideoReceiver::RecoverySchedule RtpVideoReceiver::GetRecoveryScheduleLocked(
   return schedule;
 }
 
+bool RtpVideoReceiver::WaitForPlayoutLocked(PendingFrame& ready, int64_t now_ms) {
+  // Schedule once, before taking a decoder slot. Packet arrivals and NACK
+  // timers can wake this thread while a frame is waiting.
+  if (!playout_ || !playout_->Active(now_ms) || ready.is_keyframe ||
+      ready.recovery_escalated || !ready.frame) {
+    playout_timing_.Reset();
+    return false;
+  }
+  if (!ready.playout_due_ms) {
+    const auto arrived = ready.frame->ReceivedTimestamp() / 1000;
+    const auto delay = playout_timing_.DelayMs(
+        ready.frame->CapturedTimestamp() / 1000, arrived);
+    // Subtract any time spent waiting for an earlier frame or the decoder.
+    ready.playout_due_ms = now_ms + std::clamp<int64_t>(
+        arrived + delay - system_clock_->CurrentTimeMs(), 0, delay);
+  }
+  if (*ready.playout_due_ms <= now_ms) return false;
+  RequestProcess(std::chrono::milliseconds(*ready.playout_due_ms - now_ms));
+  return true;
+}
+
 bool RtpVideoReceiver::Process() {
   if (!is_running_.load()) {
     return false;
@@ -1303,7 +1328,8 @@ bool RtpVideoReceiver::Process() {
       recovery_request_generation = it->second.request_generation;
       const int64_t frame_age_ms = now_ms - it->second.arrival_time;
       const int64_t assembly_limit_ms = FrameAssemblyLimitMs(
-          it->second.is_keyframe, pending_frames_.size() == 1);
+          it->second.is_keyframe, pending_frames_.size() == 1,
+          recovery_timing.delta_assembly_limit_ms);
       const auto missing_since =
           nack_ ? nack_->FirstMissingTime(it->second.last_sequence_number)
                 : std::nullopt;
@@ -1375,6 +1401,7 @@ bool RtpVideoReceiver::Process() {
       } else if (it->second.is_complete &&
                  (!has_blocking_nacks || it->second.is_keyframe) &&
                  (it->second.is_keyframe || frame_age_ms <= assembly_limit_ms)) {
+        if (WaitForPlayoutLocked(it->second, now_ms)) break;
         if (frame_admission_ && !frame_admission_(it->second.is_keyframe)) {
           recovery_admission_stalls_.fetch_add(1, std::memory_order_relaxed);
           // Completion normally wakes us. Keep a fallback for lost output

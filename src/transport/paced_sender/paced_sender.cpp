@@ -269,7 +269,7 @@ bool PacedSender::RtxExpired(const webrtc::RtpPacketToSend& packet) const {
     return clock_->CurrentTime() >= *deadline;
   return packet.capture_time().IsFinite() &&
          clock_->CurrentTime() - packet.capture_time() >=
-             webrtc::TimeDelta::Millis(video_recovery::kRtxLifetimeMs);
+             webrtc::TimeDelta::Millis(video_recovery::kMaxRtxLifetimeMs);
 }
 
 void PacedSender::DeferRtx(std::unique_ptr<webrtc::RtpPacketToSend> packet) {
