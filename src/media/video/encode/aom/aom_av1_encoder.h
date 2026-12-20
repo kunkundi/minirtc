@@ -49,6 +49,7 @@ class AomAv1Encoder : public MediaCodec {
                  on_encoded_image) override;
 
   int ForceIdr() override;
+  bool SupportsDetailRepeat() const override { return true; }
 
   int SetTargetBitrate(int bitrate) override;
 

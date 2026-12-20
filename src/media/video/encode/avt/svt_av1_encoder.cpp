@@ -199,6 +199,9 @@ int SvtAv1Encoder::Encode(
       frame_size > std::numeric_limits<uint32_t>::max()) {
     return -1;
   }
+  // Leave reconfiguration, IDRs and pending rate changes to live inputs.
+  const bool resize = !svt_av1_encoder_ || width != frame_width_ || height != frame_height_;
+  if (raw_frame.IsDetailRepeat() && resize) return 0;
   const size_t pixels = static_cast<size_t>(width) * height;
   const size_t chroma_bytes = frame_size - pixels;
   if (chroma_planes_capacity_ < chroma_bytes) {
@@ -208,13 +211,17 @@ int SvtAv1Encoder::Encode(
     chroma_planes_capacity_ = chroma_bytes;
   }
 
-  if (!svt_av1_encoder_ || width != frame_width_ || height != frame_height_) {
+  if (resize) {
     const auto size = PrepareEncodeResolution(width, height);
     if (size.first != int(width) || size.second != int(height)) return -1;
     if (ResetEncodeResolution(width, height) != 0) {
       return -1;
     }
   }
+
+  bool key_frame = force_idr_ ||
+                   (key_frame_interval_ > 0 && seq_ % key_frame_interval_ == 0);
+  if (raw_frame.IsDetailRepeat() && key_frame) return 0;
 
 #ifdef SAVE_RECEIVED_NV12_STREAM
   fwrite(raw_frame.Buffer(), 1, raw_frame.Size(), file_nv12_);
@@ -237,15 +244,12 @@ int SvtAv1Encoder::Encode(
   input.p_buffer = reinterpret_cast<uint8_t*>(&picture);
   input.n_filled_len = static_cast<uint32_t>(frame_size);
   input.pts = raw_frame.CapturedTimestamp();
-  bool key_frame = force_idr_ ||
-                   (key_frame_interval_ > 0 && seq_ % key_frame_interval_ == 0);
-
   // SVT 3.0.2 copies RATE_CHANGE_EVENT during send_picture and applies it
   // only on a key frame. Coalesce requests between key frames.
   SvtAv1RateInfo rate_info{};
   EbPrivDataNode rate_event{RATE_CHANGE_EVENT, &rate_info, sizeof(rate_info),
                             nullptr};
-  if (target_bitrate_ != applied_bitrate_ &&
+  if (!raw_frame.IsDetailRepeat() && target_bitrate_ != applied_bitrate_ &&
       (key_frame || NeedsRateKeyFrame(clock_->CurrentTimeMs()))) {
     rate_info.target_bit_rate = target_bitrate_;
     input.p_app_private = &rate_event;

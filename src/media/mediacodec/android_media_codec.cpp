@@ -69,6 +69,8 @@ struct AndroidCodecState {
   std::mutex mutex;
   AMediaCodec* codec = nullptr;
   bool started = false, failed = false;
+  // A keyframe already in flight cannot satisfy a later sync request.
+  int64_t keyframe_after_pts = 0;
   bool encoder = false, surface_output = false;
   bool surface_rejected = false;
   VideoCodecType type = VideoCodecType::H264;
@@ -294,6 +296,7 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
         return {};
       }
     }
+    if (key && info.presentationTimeUs > s.keyframe_after_pts) s.keyframe_after_pts = -1;
     EncodedFrame frame(bytes.data(), bytes.size(), s.width, s.height);
     frame.SetCapturedTimestamp(metadata.captured);
     frame.SetEncodedTimestamp(clock->CurrentTimeUs());
@@ -581,6 +584,11 @@ AndroidMediaCodec::Result AndroidMediaCodec::Encode(
   std::lock_guard<std::mutex> lock(mutex_);
   if (!encoder_ || !IsValidSize(frame.Width(), frame.Height()))
     return Result::InvalidInput;
+  // A detail repeat must not reconfigure the codec or wait behind
+  // normal captures for an input buffer.
+  if (frame.IsDetailRepeat() &&
+      (!state_ || width_ != int(frame.Width()) || height_ != int(frame.Height())))
+    return Result::Ok;
   if ((!state_ || width_ != int(frame.Width()) ||
        height_ != int(frame.Height())) &&
       !Configure(frame.Width(), frame.Height())) {
@@ -588,12 +596,21 @@ AndroidMediaCodec::Result AndroidMediaCodec::Encode(
   }
   bool success = false;
   {
-    std::lock_guard<std::mutex> codec_lock(state_->mutex);
+    std::unique_lock<std::mutex> codec_lock(state_->mutex, std::defer_lock);
+    if (frame.IsDetailRepeat()) {
+      if (!codec_lock.try_lock() || state_->failed || state_->keyframe_after_pts >= 0 ||
+          !state_->pending.empty()) return Result::Ok;
+    } else {
+      codec_lock.lock();
+    }
     auto& s = *state_;
     const size_t size = size_t(width_) * height_ * 3 / 2;
     if (!frame.Buffer() || frame.Size() < size) return Result::InvalidInput;
     if (!s.failed) {
-      const ssize_t index = AMediaCodec_dequeueInputBuffer(s.codec, 10000);
+      const ssize_t index =
+          AMediaCodec_dequeueInputBuffer(s.codec, frame.IsDetailRepeat() ? 0 : 10000);
+      if (frame.IsDetailRepeat() && index == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
+        return Result::Ok;
       if (index >= 0) {
         size_t capacity = 0;
         auto* input = AMediaCodec_getInputBuffer(s.codec, index, &capacity);
@@ -626,6 +643,9 @@ AndroidMediaCodec::Result AndroidMediaCodec::Encode(
         }
       }
     }
+    // A failed queue operation can leave an acquired buffer unusable.
+    // Let the next live capture handle fallback, never retry the repeat.
+    if (!success && frame.IsDetailRepeat()) s.failed = true;
   }
   if (success) {
     ++input_sequence_;
@@ -713,8 +733,9 @@ int AndroidMediaCodec::ForceIdr() {
   std::lock_guard<std::mutex> codec_lock(state_->mutex);
   auto f = NewFormat();
   AMediaFormat_setInt32(f.get(), "request-sync", 0);
-  return AMediaCodec_setParameters(state_->codec, f.get()) == AMEDIA_OK ? 0
-                                                                        : -1;
+  if (AMediaCodec_setParameters(state_->codec, f.get()) != AMEDIA_OK) return -1;
+  state_->keyframe_after_pts = next_pts_;
+  return 0;
 }
 int AndroidMediaCodec::SetTargetBitrate(int bitrate) {
   std::lock_guard<std::mutex> lock(mutex_);

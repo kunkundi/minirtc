@@ -240,6 +240,10 @@ int OpenH264Encoder::Init(const MediaCodecConfig& config) {
 int OpenH264Encoder::Encode(
     const RawFrame& raw_frame,
     std::function<int(const EncodedFrame& encoded_frame)> on_encoded_image) {
+  if (raw_frame.IsDetailRepeat() &&
+      (idr_pending_ || raw_frame.Width() != frame_width_ ||
+       raw_frame.Height() != frame_height_ || !key_frame_interval_ ||
+       seq_ % key_frame_interval_ == 0)) return 0;
   if (!openh264_encoder_) {
     LOG_ERROR("Invalid openh264 encoder");
     return -1;
@@ -353,6 +357,7 @@ int OpenH264Encoder::Encode(
     }
   }
   encoded_frame_size_ = encoded_frame_size;
+  if (encoded_frame_size_ && frame_type == kVideoFrameKey) idr_pending_ = false;
 
   SEncoderStatistics encoder_statistics{};
   const bool has_qp =
@@ -369,7 +374,7 @@ int OpenH264Encoder::Encode(
     encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
     if (has_qp) {
       encoded_frame.SetQp(static_cast<int>(encoder_statistics.uiAverageFrameQP),
-                          0, 51, true);
+                          0, 51, true, encoder_params_.iMaxQp);
     }
     on_encoded_image(encoded_frame);
 #ifdef SAVE_ENCODED_H264_STREAM
@@ -384,7 +389,9 @@ int OpenH264Encoder::Encode(
 
 int OpenH264Encoder::ForceIdr() {
   if (openh264_encoder_) {
-    return openh264_encoder_->ForceIntraFrame(true);
+    const int result = openh264_encoder_->ForceIntraFrame(true);
+    if (result == cmResultSuccess) idr_pending_ = true;
+    return result;
   }
 
   return 0;

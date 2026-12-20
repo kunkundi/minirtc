@@ -1062,7 +1062,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       ComPtr<IDXGIKeyedMutex> mutex;
       hr = texture->QueryInterface(IID_PPV_ARGS(&mutex));
       if (FAILED(hr)) return hr;
-      hr = mutex->AcquireSync(0, 100);
+      hr = mutex->AcquireSync(0, raw.IsDetailRepeat() ? 0 : 100);
+      if (raw.IsDetailRepeat() && hr == WAIT_TIMEOUT) return S_FALSE;
       if (hr != S_OK) return FAILED(hr) ? hr : E_FAIL;
       context->CopySubresourceRegion(target.Get(), index, 0, 0, 0, texture, 0, nullptr);
       hr = mutex->ReleaseSync(0);
@@ -1432,9 +1433,17 @@ class WmfVideoEncoder::Impl : public WmfTransform {
                          MediaEventType& event_type,
                          std::chrono::steady_clock::time_point recovery_deadline) {
     bool restarted_stream = false;
+    // An optional delta must not reopen the MFT, consume an IDR or count
+    // as a fresh capture in ShouldChangeFrameRate's recovery window.
+    const bool repeat = raw.IsDetailRepeat();
+    if (repeat && (!encoder_ || reconfigure_ || force_idr_ || standby_status_.valid() ||
+                   !config_.key_frame_interval || sequence_ % config_.key_frame_interval == 0 ||
+                   raw.Width() != static_cast<uint32_t>(config_.init_width) ||
+                   raw.Height() != static_cast<uint32_t>(config_.init_height))) return S_FALSE;
     const bool keep_reference = CanKeepDesktopReference();
     const bool bitrate_restart = ShouldRestartForBitrate(keep_reference);
-    bool change_fps = !keep_reference && ShouldChangeFrameRate(bitrate_restart);
+    if (repeat && bitrate_restart) return S_FALSE;
+    bool change_fps = !repeat && !keep_reference && ShouldChangeFrameRate(bitrate_restart);
     // A nominal cadence change also restarts a read-only encoder. Do not
     // bypass the restart cooldown while recovering from a transient dip.
     if (change_fps && !bitrate_restart && bitrate_read_only_ && !force_idr_ &&
@@ -1521,10 +1530,10 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         RecentDeltasFit(std::min(config_.init_bitrate, streaming_bitrate_),
                         update_fps))
       submission_fps = update_fps;
-    const auto timing = sample_clock_.Next(
-        raw.CapturedTimestamp(), clock_->CurrentTimeUs(),
-        std::min(input_frame_rate_, submission_fps > 0 ? submission_fps
-                                                        : config_.max_frame_rate));
+    const int sample_fps = std::min(
+        input_frame_rate_, submission_fps > 0 ? submission_fps : config_.max_frame_rate);
+    const auto timing = sample_clock_.Next(raw.CapturedTimestamp(), clock_->CurrentTimeUs(),
+                                           repeat ? std::min(sample_fps, 15) : sample_fps);
     if (preparing && standby_status_.valid() && config_.init_bitrate < streaming_bitrate_) {
       // During a downshift the old MFT still spends its old per-picture budget.
       // Space its frames out until the lower-rate stream is ready.
@@ -1532,7 +1541,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
           int64_t(streaming_fps_) * config_.init_bitrate / streaming_bitrate_);
       submission_fps = std::min(submission_fps, std::max(1, affordable_fps));
     }
-    if (submission_fps > 0 && submission_fps < config_.max_frame_rate) {
+    if (!repeat && submission_fps > 0 && submission_fps < config_.max_frame_rate) {
       // Always deliver the first frame and requested IDRs.
       if (force_idr_) quality_cadence_ = {};
       if (!quality_cadence_.Accept(timing.time_100ns / 10, submission_fps))
@@ -1550,6 +1559,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     HRESULT hr = capture_device_
         ? CreateSurfaceSample(raw, timing.time_100ns, timing.duration_100ns, input)
         : wmf::CreateSample(raw.Buffer(), input_size, timing.time_100ns, timing.duration_100ns, input);
+    if (hr == S_FALSE) return S_FALSE;
     if (SUCCEEDED(hr) && restarted_stream)
       hr = input->SetUINT32(MFSampleExtension_Discontinuity, TRUE);
     if (FAILED(hr)) return hr;
@@ -1682,6 +1692,11 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       event = MEUnknown;
       const HRESULT hr = EncodeHardware(raw, frames, event, deadline);
       if (abandoned_) return E_ABORT;
+      // Leave recovery and backend selection to the next real input.
+      if (raw.IsDetailRepeat()) {
+        if (FAILED(hr)) reconfigure_ = force_idr_ = true;
+        return hr;
+      }
       if (event == MEError && quick_sync_desktop_ && sequence_) {
         // A running transform can accept a rate update and fail on the
         // next picture. Reopen at the latest target before dropping any
@@ -1947,7 +1962,7 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
                                                std::vector<EncodedFrame>& frames) {
     if (!state->initialized_ || state->hevc_timed_out_) return -1;
     if (!state->fallback_) {
-      if (!state->CanRetryEncoder(raw.Width(), raw.Height())) return -1;
+      if (!raw.IsDetailRepeat() && !state->CanRetryEncoder(raw.Width(), raw.Height())) return -1;
       const HRESULT hr = state->EncodePicture(raw, frames);
       // The selector already moved on. A late completion must never
       // initialize a second fallback, encode again or publish output.
@@ -1957,6 +1972,7 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
         state->abandoned_ = true;
         return -1;
       }
+      if (raw.IsDetailRepeat()) return -1;
       if (state->capture_device_) {
         LOG_WARN("Capture-adapter surface encoding failed (0x{:08x})",
                  static_cast<uint32_t>(hr));
@@ -1988,7 +2004,7 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
       return 0;
     };
     const int result = state->fallback_->Encode(raw, collect);
-    if (result == 0 || !state->UsingCpuAmf()) return result;
+    if (result == 0 || raw.IsDetailRepeat() || !state->UsingCpuAmf()) return result;
     LOG_WARN("AMD AMF encoding failed; retrying the current frame with software {}", state->CodecName());
     frames.clear();
     if (!state->StartSoftwareFallback(raw.Width(), raw.Height())) return -1;

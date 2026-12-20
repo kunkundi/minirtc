@@ -328,6 +328,10 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
 int AomAv1Encoder::Encode(
     const RawFrame& raw_frame,
     std::function<int(const EncodedFrame& encoded_frame)> on_encoded_image) {
+  if (raw_frame.IsDetailRepeat() &&
+      (!frame_for_encode_ || raw_frame.Width() != frame_width_ ||
+       raw_frame.Height() != frame_height_ || force_i_frame_.load() ||
+       !key_frame_interval_ || seq_ % key_frame_interval_ == 0)) return 0;
 #ifdef SAVE_RECEIVED_NV12_STREAM
   fwrite(raw_frame.Buffer(), 1, raw_frame.Size(), file_nv12_);
 #endif
@@ -367,7 +371,7 @@ int AomAv1Encoder::Encode(
   frame_for_encode_->stride[AOM_PLANE_U] = raw_frame.Width();
   frame_for_encode_->stride[AOM_PLANE_V] = 0;
 
-  const bool force_key_frame = force_i_frame_.exchange(false);
+  const bool force_key_frame = !raw_frame.IsDetailRepeat() && force_i_frame_.exchange(false);
   if (0 == seq_++ % key_frame_interval_ || force_key_frame) {
     force_i_frame_flags_ = AOM_EFLAG_FORCE_KF;
   } else {
@@ -413,7 +417,7 @@ int AomAv1Encoder::Encode(
         encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
         encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
         if (has_qp) {
-          encoded_frame.SetQp(qp, 0, 63, false);
+          encoded_frame.SetQp(qp, 0, 63, false, kQpMax);
         }
         on_encoded_image(encoded_frame);
 #ifdef SAVE_ENCODED_AV1_STREAM

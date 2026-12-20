@@ -32,7 +32,7 @@ class NvidiaVideoEncoder : public MediaCodec {
 
   int ForceIdr() override;
   bool SupportsDetailRepeat() const override {
-    return codec_ == VideoCodecType::H265 && encoder_ != nullptr;
+    return encoder_ || (fallback_ && fallback_->SupportsDetailRepeat());
   }
 #ifdef _WIN32
   bool WorkerStalled() const override {

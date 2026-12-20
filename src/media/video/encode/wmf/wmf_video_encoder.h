@@ -28,6 +28,7 @@ class WmfVideoEncoder final : public MediaCodec {
   int Encode(const RawFrame& frame,
              std::function<int(const EncodedFrame&)> callback) override;
   int ForceIdr() override;
+  bool SupportsDetailRepeat() const override { return true; }
   int SetTargetBitrate(int bitrate) override;
   int SetTargetFrameRate(int frame_rate) override;
   void UpdateCaptureFrameRateLimit(int frame_rate);

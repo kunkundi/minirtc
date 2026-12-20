@@ -40,7 +40,7 @@ class VideoToolboxEncoder : public MediaCodec {
              std::function<int(const EncodedFrame&)> on_encoded_image) override;
 
   int ForceIdr() override;
-  bool SupportsDetailRepeat() const override;
+  bool SupportsDetailRepeat() const override { return true; }
 
   int SetTargetBitrate(int bitrate) override;
 

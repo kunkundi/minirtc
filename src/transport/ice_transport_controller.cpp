@@ -61,6 +61,17 @@ webrtc::TimeDelta PacerBurstInterval(bool relay_path, bool host_direct_lan) {
   return webrtc::PacingController::kDefaultBurstInterval;
 }
 
+// Slice and sample QPs are less representative than whole-frame averages.
+// SVT and AOM report AV1 quantizers on a 0..63 scale.
+float DetailQpThreshold(VideoCodecType codec, bool average) {
+  switch (codec) {
+    case VideoCodecType::H264: return (average ? 34.f : 37.f) / 51;
+    case VideoCodecType::AV1: return (average ? 36.f : 42.f) / 63;
+    case VideoCodecType::H265: return average ? 0.60f : 0.68f;
+  }
+  return 1.f;
+}
+
 bool AdaptsDesktopResolution(const MediaCodecConfig& config) {
   return config.video_content_type == MiniRtcVideoContentTypeScreenContent &&
          config.video_degradation_preference !=
@@ -887,7 +898,6 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   // both continuous high-rate motion and the one-second idle keepalive.
   const auto gap_ms = capture_ms - context->last_capture_time.value_or(capture_ms);
   const bool detail_candidate = gap_ms >= 45 && gap_ms <= 250 &&
-      video_codec_type_ == VideoCodecType::H265 &&
       media_config_.UseDesktopRealtimeRateControl();
   context->last_capture_time = capture_ms;
   // Encoder minimum rates must not defeat an exhausted transport allocation.
@@ -1345,8 +1355,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
 void IceTransportController::MaybeRefreshDesktopDetail() {
   // Share the 25 ms congestion-control tick. Never block it behind capture.
   std::unique_lock lock(stream_senders_mutex_, std::try_to_lock);
-  if (!lock.owns_lock() || !task_queue_encode_ || !paced_sender_ ||
-      video_codec_type_ != VideoCodecType::H265) return;
+  if (!lock.owns_lock() || !task_queue_encode_ || !paced_sender_) return;
   const auto now = clock_->CurrentTimeMs();
   for (const auto& [name, context] : stream_senders_) {
     if (!context || !context->detail_refresh) continue;
@@ -1412,7 +1421,8 @@ void IceTransportController::EncodeDesktopDetail(
       context->video_rate_control.encoded_bitrate_bps(now_ms) +
           int64_t(detail.bytes) * 8 > budget) return;
   if (detail.quality.HasQp()) {
-    if (detail.quality.NormalizedQp() <= (detail.quality.is_average_qp ? 0.60f : 0.68f))
+    if (detail.quality.NormalizedQp() <=
+        DetailQpThreshold(video_codec_type_, detail.quality.is_average_qp))
       return;
   } else if (budget >= resolution_adapter_->MaxMediaBitrate(width, height) / 2 ||
              detail.bytes < static_cast<size_t>(budget / (8 * 120))) {
@@ -2592,6 +2602,10 @@ int IceTransportController::OnVideoEncoded(
       } else {
         detail->bytes = encoded_frame.Size();
         detail->quality = encoded_frame.QualityStats();
+        // OpenH264 and AOM cap QP at or below the usual detail threshold.
+        // At that ceiling use the single, size-gated attempt for uncertain
+        // samples. Keep the real QP for normal rate control and diagnostics.
+        if (detail->quality.at_qp_limit) detail->quality = {};
         if (!detail->quality.HasQp() || !detail->quality.is_average_qp) {
           detail->remaining = 1;
           detail->due_ms += 50;

@@ -87,7 +87,7 @@ int AndroidVideoEncoder::Encode(
   if (!AndroidMediaCodec::IsValidSize(frame.Width(), frame.Height())) return -1;
   const auto result = hardware_.Encode(frame, callback);
   if (result == AndroidMediaCodec::Result::Ok) return 0;
-  if (result == AndroidMediaCodec::Result::InvalidInput) return -1;
+  if (frame.IsDetailRepeat() || result == AndroidMediaCodec::Result::InvalidInput) return -1;
   config_.init_width = frame.Width();
   config_.init_height = frame.Height();
   if (Fallback(result == AndroidMediaCodec::Result::ConfigureFailed

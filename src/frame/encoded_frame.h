@@ -16,6 +16,8 @@ struct EncoderQualityStats {
   int min_qp = 0;
   int max_qp = 0;
   bool is_average_qp = false;
+  // A configured ceiling can be lower than the codec's full QP range.
+  bool at_qp_limit = false;
 
   bool HasQp() const { return qp >= 0 && max_qp > min_qp; }
 
@@ -69,11 +71,13 @@ class EncodedFrame : public VideoFrame {
 
   const EncoderQualityStats &QualityStats() const { return quality_stats_; }
 
-  void SetQp(int qp, int min_qp, int max_qp, bool is_average_qp) {
+  void SetQp(int qp, int min_qp, int max_qp, bool is_average_qp,
+             int configured_max_qp = -1) {
     quality_stats_.qp = qp;
     quality_stats_.min_qp = min_qp;
     quality_stats_.max_qp = max_qp;
     quality_stats_.is_average_qp = is_average_qp;
+    quality_stats_.at_qp_limit = configured_max_qp >= 0 && qp >= configured_max_qp;
   }
 
  private:

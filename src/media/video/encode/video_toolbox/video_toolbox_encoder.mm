@@ -38,7 +38,6 @@ class VideoToolboxEncoder::Impl {
   }
   int Encode(const RawFrame& raw_frame, function<int(const EncodedFrame&)> on_encoded_image);
   int ForceIdr();
-  bool SupportsDetailRepeat() const { return hevc_; }
   int SetTargetBitrate(int bitrate);
   int SetTargetFrameRate(int frame_rate);
   int SetInputFrameRate(int frame_rate);
@@ -748,7 +747,7 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
   const int keyframe_interval = std::max(1, keyframe_interval_);
   // Leave refreshes and encoder recovery to the next real capture.
   if (raw_frame.IsDetailRepeat() &&
-      (!hevc_ || recovering || resized || force_idr_.load() ||
+      (recovering || resized || force_idr_.load() ||
        seq_ % keyframe_interval == 0)) {
     CFRelease(pixel_buffer);
     return 0;
@@ -1230,8 +1229,6 @@ int VideoToolboxEncoder::Encode(const RawFrame& raw_frame,
 }
 
 int VideoToolboxEncoder::ForceIdr() { return impl_->ForceIdr(); }
-
-bool VideoToolboxEncoder::SupportsDetailRepeat() const { return impl_->SupportsDetailRepeat(); }
 
 int VideoToolboxEncoder::SetTargetBitrate(int bitrate) { return impl_->SetTargetBitrate(bitrate); }
 

@@ -35,6 +35,7 @@ class OpenH264Encoder : public MediaCodec {
                  on_encoded_image) override;
 
   int ForceIdr() override;
+  bool SupportsDetailRepeat() const override { return true; }
 
   int SetTargetBitrate(int bitrate) override;
 
@@ -87,6 +88,7 @@ class OpenH264Encoder : public MediaCodec {
   std::string nv12_file_name_;
   unsigned char* nv12_data_ = nullptr;
   unsigned int seq_ = 0;
+  bool idr_pending_ = false;
 
   // openh264
   ISVCEncoder* openh264_encoder_ = nullptr;

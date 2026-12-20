@@ -279,12 +279,13 @@ int NvidiaVideoEncoder::Encode(
     std::function<int(const EncodedFrame& encoded_frame)> on_encoded_image) {
   // The encode queue owns backend transitions. Only complete, initialized
   // replacements are published to the statistics reader.
-  // Use the existing HEVC P-frame budget. A repeat must never start a new
-  // sequence, consume a pending IDR or reach an unprepared fallback codec.
-  if (raw_frame.IsDetailRepeat() &&
-      (!SupportsDetailRepeat() || raw_frame.Width() != frame_width_ ||
-       raw_frame.Height() != frame_height_ || next_frame_is_key_ ||
-       !key_frame_interval_ || seq_ % key_frame_interval_ == 0)) return 0;
+  // An active fallback owns its own GOP and pending keyframe requests.
+  if (raw_frame.IsDetailRepeat()) {
+    if (!SupportsDetailRepeat()) return 0;
+    if (encoder_ && (raw_frame.Width() != frame_width_ ||
+                     raw_frame.Height() != frame_height_ || next_frame_is_key_ ||
+                     !key_frame_interval_ || seq_ % key_frame_interval_ == 0)) return 0;
+  }
   if (const auto* native = raw_frame.NativeFrame();
       native && !SupportsNativeFrameInput(native->type)) {
     RawFrame cpu(*native);
@@ -391,7 +392,7 @@ int NvidiaVideoEncoder::EncodeHardware(
 #ifdef _WIN32
   if (directx_) {
     // An unreadable capture surface is a dropped input, not a failed encoder.
-    if (!directx_->Prepare(raw_frame)) return -1;
+    if (!directx_->Prepare(raw_frame)) return raw_frame.IsDetailRepeat() ? 0 : -1;
   } else
 #endif
   {
