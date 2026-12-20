@@ -31,6 +31,9 @@ class NvidiaVideoEncoder : public MediaCodec {
                  on_encoded_image) override;
 
   int ForceIdr() override;
+  bool SupportsDetailRepeat() const override {
+    return codec_ == VideoCodecType::H265 && encoder_ != nullptr;
+  }
 #ifdef _WIN32
   bool WorkerStalled() const override {
     auto fallback = std::atomic_load(&fallback_);

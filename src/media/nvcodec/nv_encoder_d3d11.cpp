@@ -100,7 +100,8 @@ bool NvEncoderD3D11::Prepare(const RawFrame& frame) {
   if (native && native->type == MiniRtcNativeVideoFrameD3D11Nv12) {
     auto* input = OpenShared(*native);
     if (input) {
-      const HRESULT acquired = input->mutex->AcquireSync(0, 100);
+      // Optional detail must not hold up a new capture on a busy texture.
+      const HRESULT acquired = input->mutex->AcquireSync(0, frame.IsDetailRepeat() ? 0 : 100);
       if (acquired != S_OK) {
         if (FAILED(device_->GetDeviceRemovedReason()))
           NVENC_THROW_ERROR("NVENC input device was removed", NV_ENC_ERR_DEVICE_NOT_EXIST);
@@ -115,6 +116,7 @@ bool NvEncoderD3D11::Prepare(const RawFrame& frame) {
       }
       return true;
     }
+    if (frame.IsDetailRepeat()) return false;
   }
   if (shared_logged_) {
     LOG_INFO("NVENC switching to CPU NV12 input ({}x{})", frame.Width(),

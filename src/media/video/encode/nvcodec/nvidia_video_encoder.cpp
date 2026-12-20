@@ -279,10 +279,17 @@ int NvidiaVideoEncoder::Encode(
     std::function<int(const EncodedFrame& encoded_frame)> on_encoded_image) {
   // The encode queue owns backend transitions. Only complete, initialized
   // replacements are published to the statistics reader.
+  // Use the existing HEVC P-frame budget. A repeat must never start a new
+  // sequence, consume a pending IDR or reach an unprepared fallback codec.
+  if (raw_frame.IsDetailRepeat() &&
+      (!SupportsDetailRepeat() || raw_frame.Width() != frame_width_ ||
+       raw_frame.Height() != frame_height_ || next_frame_is_key_ ||
+       !key_frame_interval_ || seq_ % key_frame_interval_ == 0)) return 0;
   if (const auto* native = raw_frame.NativeFrame();
       native && !SupportsNativeFrameInput(native->type)) {
     RawFrame cpu(*native);
     cpu.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
+    cpu.SetDetailRepeat(raw_frame.IsDetailRepeat());
     if (!cpu.MaterializeNativeFrame()) return -1;
     return Encode(cpu, std::move(on_encoded_image));
   }
@@ -299,6 +306,10 @@ int NvidiaVideoEncoder::Encode(
     } catch (const NVENCException& error) {
       LOG_WARN("NVENC failed while encoding {}x{}: {}", raw_frame.Width(),
                raw_frame.Height(), error.what());
+      if (raw_frame.IsDetailRepeat()) {
+        next_frame_is_key_ = true;
+        return -1;
+      }
 #ifdef _WIN32
       const auto config = CurrentConfig(raw_frame.Width(), raw_frame.Height());
       ReleaseEncoderResources();

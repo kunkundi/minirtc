@@ -38,6 +38,7 @@ class VideoToolboxEncoder::Impl {
   }
   int Encode(const RawFrame& raw_frame, function<int(const EncodedFrame&)> on_encoded_image);
   int ForceIdr();
+  bool SupportsDetailRepeat() const { return hevc_; }
   int SetTargetBitrate(int bitrate);
   int SetTargetFrameRate(int frame_rate);
   int SetInputFrameRate(int frame_rate);
@@ -743,6 +744,15 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
 
   const bool recovering =
       !session_ || failed_generation_.load() == session_generation_.load();
+  const bool resized = raw_width != width_ || raw_height != height_;
+  const int keyframe_interval = std::max(1, keyframe_interval_);
+  // Leave refreshes and encoder recovery to the next real capture.
+  if (raw_frame.IsDetailRepeat() &&
+      (!hevc_ || recovering || resized || force_idr_.load() ||
+       seq_ % keyframe_interval == 0)) {
+    CFRelease(pixel_buffer);
+    return 0;
+  }
   if (recovering && clock_->CurrentTimeMs() < next_recovery_attempt_ms_) {
     CFRelease(pixel_buffer);
     return -1;
@@ -750,9 +760,7 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
   // A low-rate HEVC refresh can use several seconds of hardware rate
   // control credit. BaseFrameQP disables that control and must be supplied
   // on every frame in a session. Only switch at an already required IDR.
-  const bool resized = raw_width != width_ || raw_height != height_;
-  const int keyframe_interval = std::max(1, keyframe_interval_);
-  const bool refresh = !recovering && !resized && seq_ > 0 &&
+  const bool refresh = !raw_frame.IsDetailRepeat() && !recovering && !resized && seq_ > 0 &&
       (force_idr_.load() || seq_ % keyframe_interval == 0);
   const bool narrow = limit_desktop_refresh_ && low_latency_active_ &&
       average_bitrate_ > 0 && 8LL * average_bitrate_ < 5LL * width_ * height_;
@@ -794,7 +802,7 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
 
   CMTime pts = CMTimeMake(raw_frame.CapturedTimestamp(), 1000000);
   const bool periodic_keyframe = seq_++ % keyframe_interval == 0;
-  const bool force_idr_requested = force_idr_.exchange(false);
+  const bool force_idr_requested = !raw_frame.IsDetailRepeat() && force_idr_.exchange(false);
   const bool force_keyframe = periodic_keyframe || force_idr_requested;
   const auto restore_force_idr_request = [this, force_idr_requested] {
     if (force_idr_requested) {
@@ -806,7 +814,8 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
     frame_options = CFDictionaryCreateMutable(nullptr, 2, &kCFTypeDictionaryKeyCallBacks,
                                              &kCFTypeDictionaryValueCallBacks);
     if (frame_options && frame_qp_option_) {
-      const int qp = NextFrameQp(force_keyframe);
+      const int target = NextFrameQp(force_keyframe);
+      const int qp = raw_frame.IsDetailRepeat() ? std::max(14, target - 2) : target;
       CFNumberRef value = CFNumberCreate(nullptr, kCFNumberIntType, &qp);
       if (value) {
         CFDictionarySetValue(frame_options, frame_qp_option_, value);
@@ -841,8 +850,9 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
   // Hardware without per-frame control can still bound just this IDR.
   const bool limited = costly && force_keyframe && !frame_qp_option_ &&
       low_latency_active_ && SetMinimumFrameQP(session_, RefreshQp()) == noErr;
+  const CMTime duration = raw_frame.IsDetailRepeat() ? CMTimeMake(1, 15) : kCMTimeInvalid;
   OSStatus status = VTCompressionSessionEncodeFrame(
-      session_, pixel_buffer, pts, kCMTimeInvalid, frame_options,
+      session_, pixel_buffer, pts, duration, frame_options,
       frame_callback, nullptr);
   if (limited) {
     // Restore the full QP range for subsequent deltas. The initial
@@ -1220,6 +1230,8 @@ int VideoToolboxEncoder::Encode(const RawFrame& raw_frame,
 }
 
 int VideoToolboxEncoder::ForceIdr() { return impl_->ForceIdr(); }
+
+bool VideoToolboxEncoder::SupportsDetailRepeat() const { return impl_->SupportsDetailRepeat(); }
 
 int VideoToolboxEncoder::SetTargetBitrate(int bitrate) { return impl_->SetTargetBitrate(bitrate); }
 

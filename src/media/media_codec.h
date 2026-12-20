@@ -190,6 +190,10 @@ class MediaCodec {
   virtual bool PrefersAdmissionFrameRate() const { return false; }
   virtual int SetInputFrameRate(int frame_rate) { return -1; }
 
+  // Queried on the encode queue. Opt in only if a detail repeat can be
+  // skipped without consuming a refresh request or restarting the encoder.
+  virtual bool SupportsDetailRepeat() const { return false; }
+
   virtual bool SupportsDynamicEncodingSpeedPriority() const { return false; }
 
   virtual bool SupportsNativeFrameInput(

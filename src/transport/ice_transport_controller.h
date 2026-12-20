@@ -353,6 +353,18 @@ class IceTransportController
       uint64_t settings;
     };
     std::optional<QueuedFrame> queued_frame;
+    // The candidate never occupies the live input slot. Even a capture
+    // rejected by admission invalidates the old picture.
+    struct DetailRefresh {
+      RawFrame frame;
+      int64_t due_ms;
+      int remaining;
+      size_t bytes = 0;
+      EncoderQualityStats quality{};
+      bool queued = false;
+    };
+    uint64_t capture_serial = 0;
+    std::optional<DetailRefresh> detail_refresh;
     std::optional<int64_t> last_encode_stall_ms;
     std::atomic<uint64_t> encode_queue_dropped_frame_total{0};
     int64_t frame_admission_window_started_ms = 0;
@@ -464,6 +476,7 @@ class IceTransportController
     void InvalidateVideoReference() {
       // Queued inputs and late encoder callbacks may still depend on
       // the discarded reference frame.
+      detail_refresh.reset();
       ++video_settings_generation;
       awaiting_keyframe = true;
     }
@@ -581,6 +594,10 @@ class IceTransportController
     bool reliable;
   };
 
+  void MaybeRefreshDesktopDetail();
+  void EncodeDesktopDetail(const std::string& name,
+                           const std::shared_ptr<StreamContext>& context,
+                           uint64_t capture_serial);
   void PostVideoBitrateUpdate(
       const std::string& channel_name,
       const std::shared_ptr<StreamContext>& context,

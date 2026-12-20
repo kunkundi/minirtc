@@ -91,6 +91,13 @@ class WindowsCaptureEncoder final : public MediaCodec {
 
   int Encode(const RawFrame& raw,
              std::function<int(const EncodedFrame&)> callback) override {
+    // Reuse the encoder that accepted this capture. A repeat must not
+    // select a new adapter, start a probe, or trigger backend fallback.
+    if (raw.IsDetailRepeat()) {
+      auto active = Active();
+      return active && active->SupportsDetailRepeat()
+                 ? EncodeWith(*active, raw, callback) : 0;
+    }
     // A CPU-scaled copy of a texture is not a switch to CPU capture.
     if (raw.NativeFrame()) SelectSource(raw, raw.Width(), raw.Height());
     const int w = raw.Width(), h = raw.Height();
@@ -150,6 +157,10 @@ class WindowsCaptureEncoder final : public MediaCodec {
   bool SupportsInputFrameRateUpdates() const override {
     auto active = Active();
     return active && active->SupportsInputFrameRateUpdates();
+  }
+  bool SupportsDetailRepeat() const override {
+    auto active = Active();
+    return active && active->SupportsDetailRepeat();
   }
   bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override {
     auto active = Active();
