@@ -55,6 +55,8 @@ class CongestionControl {
                                     bool route_changed = false,
                                     bool host_direct_path = false);
 
+  PacerConfig GetPacingRates(Timestamp at_time) const;
+
   bool IsLanDirectLowLatencyActive() const {
     return lan_low_latency_policy_.active();
   }
@@ -66,7 +68,6 @@ class CongestionControl {
   void ClampConstraints();
   std::vector<ProbeClusterConfig> ResetConstraints(
       TargetRateConstraints new_constraints);
-  PacerConfig GetPacingRates(Timestamp at_time) const;
   void UpdatePacketLoss(Timestamp at_time);
   void ResetDirectFeedback();
 

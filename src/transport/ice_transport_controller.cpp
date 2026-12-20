@@ -15,6 +15,7 @@
 #include "bulk_data_channel.h"
 #include "data_channel_send.h"
 #include "native_video_frame.h"
+#include "opus_red.h"
 #include "resolution_adapter.h"
 #include "video_adaptation_policy.h"
 #include "video_recovery_timing.h"
@@ -111,6 +112,8 @@ IceTransportController::IceTransportController(
 }
 
 IceTransportController::~IceTransportController() {
+  is_running_.store(false);
+  if (task_queue_audio_) task_queue_audio_->Stop();
   if (paced_sender_) {
     paced_sender_->Shutdown();
   }
@@ -485,6 +488,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
           std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
               ->Initialize(video_codec_payload_type, video_rtx_pt);
         } else if (context->type == StreamType::kAudio) {
+          context->transceiver->SetFecEnabled(audio_red_negotiated_);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
               audio_abs_recv_time_ext_id_);
           context->transceiver->Initialize(rtp::PAYLOAD_TYPE::OPUS);
@@ -505,6 +509,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
 
 void IceTransportController::Destroy() {
   is_running_.store(false);
+  if (task_queue_audio_) task_queue_audio_->Stop();
 
   if (paced_sender_) {
     paced_sender_->Shutdown();
@@ -2828,13 +2833,8 @@ void IceTransportController::SetRelayPath(bool relay_path,
         const auto now = webrtc_clock_->CurrentTime();
         auto update = controller_->SetRelayPath(relay_path, now, true,
                                                 normalized_host_direct);
-        if (paced_sender_) {
-          paced_sender_->ApplyRouteChange(
-              now, PacerBurstInterval(relay_path, normalized_host_direct),
-              update.pacer_config);
-          update.pacer_config.reset();
-        }
-        PostUpdates(std::move(update));
+        PostUpdates(std::move(update),
+                    PacerBurstInterval(relay_path, normalized_host_direct));
       });
 }
 
@@ -3256,25 +3256,51 @@ void IceTransportController::OnReceiveCompleteAudio(
     const char* data, size_t size, const std::string& channel_name,
     uint16_t sequence, uint32_t timestamp) {
   std::shared_lock lock(stream_receivers_mutex_);
+  if (!is_running_.load() || !task_queue_audio_) return;
   auto it = stream_receivers_.find(channel_name);
   if (it == stream_receivers_.end() || !it->second) {
     LOG_ERROR("Failed to find stream receiver [{}]", channel_name);
     return;
   }
-  auto& context = it->second;
-  if (!CheckStreamContext(channel_name, context, StreamType::kAudio)) {
-    return;
-  } else {
-    auto decoder = std::static_pointer_cast<AudioDecoder>(context->codec);
-    int num_frame_returned = decoder->DecodePacket(
-        (const uint8_t*)data, size, sequence, timestamp,
-        [this, channel_name](uint8_t* data, int size) {
-          if (on_receive_audio_) {
-            on_receive_audio_((const char*)data, size, remote_user_id_.data(),
-                              remote_user_id_.size(), channel_name.data(),
-                              channel_name.size(), user_data_);
-          }
-        });
+  const auto& context = it->second;
+  if (!CheckStreamContext(channel_name, context, StreamType::kAudio) ||
+      !context->audio_jitter_buffer) return;
+  if (context->audio_jitter_buffer->Insert(
+          reinterpret_cast<const uint8_t*>(data), size, sequence, timestamp,
+          clock_->CurrentTimeUs())) {
+    task_queue_audio_->PostTask([this, context] { DrainAudio(context); });
+  }
+}
+
+void IceTransportController::DrainAudio(
+    const std::shared_ptr<StreamContext>& context) {
+  // Destroy stops and joins this queue before releasing codecs or callbacks.
+  const auto decoder = std::static_pointer_cast<AudioDecoder>(context->codec);
+  const auto deliver = [this, &context](uint8_t* pcm, int bytes) {
+    if (is_running_.load())
+      on_receive_audio_(reinterpret_cast<const char*>(pcm), bytes,
+                        remote_user_id_.data(), remote_user_id_.size(),
+                        context->name.data(), context->name.size(), user_data_);
+  };
+  while (is_running_.load()) {
+    int64_t delay_us;
+    auto packet = context->audio_jitter_buffer->Pop(clock_->CurrentTimeUs(),
+                                                    &delay_us);
+    if (!packet) {
+      if (delay_us > 0)
+        task_queue_audio_->PostDelayedHighPrecisionTask(
+            [this, context] { DrainAudio(context); },
+            std::chrono::microseconds(delay_us));
+      return;
+    }
+    if (packet->reset) decoder->ResetPlayout();
+    if (packet->recovery) {
+      decoder->DecodeMissingPacket(packet->payload.data(), packet->payload.size(),
+                                   packet->sequence, packet->timestamp, deliver);
+    } else {
+      decoder->DecodePacket(packet->payload.data(), packet->payload.size(),
+                            packet->sequence, packet->timestamp, deliver);
+    }
   }
 }
 
@@ -3839,6 +3865,12 @@ int IceTransportController::ConfigureStreamCodecs(
         return -1;
       }
       context->codec = std::move(decoder);
+      if (on_receive_audio_) {
+        if (!task_queue_audio_)
+          task_queue_audio_ = std::make_unique<TaskQueue>(
+              "audio playout", TaskQueue::Precision::kHigh);
+        context->audio_jitter_buffer = std::make_unique<AudioJitterBuffer>();
+      }
       if (audio_receiver_init_first_time) {
         LOG_INFO("Create audio decoder [{}] finish",
                  context->codec->GetDecoderName());
@@ -3944,6 +3976,18 @@ void IceTransportController::OnReceiverReport(
           stream_senders_.begin(), stream_senders_.end(), [&](const auto& item) {
             return item.second && item.second->ssrc == report_block.SourceSsrc();
           });
+      if (sender != stream_senders_.end() &&
+          sender->second->type == StreamType::kAudio) {
+        // Two losses per second at 100 packets/s. Keep protection
+        // through one lost RR, then retire it even if reports stop.
+        if (audio_red_negotiated_ &&
+            report_block.FractionLost() >= opus_red::kLossThreshold) {
+          sender->second->audio_red_distance.store(
+              opus_red::DistanceFromHint(report_block.ProfileExtension()));
+          sender->second->audio_red_until_ms.store(clock_->CurrentTimeMs() + 2500);
+        }
+        continue;
+      }
       // An RR can carry recovery results before the first SR/RTT exchange.
       if (video_fec_.feedback && sender != stream_senders_.end() &&
           sender->second->type == StreamType::kVideo) {
@@ -4116,13 +4160,42 @@ void IceTransportController::OnSentPacket(
   }
 }
 
-void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
+void IceTransportController::PostUpdates(
+    webrtc::NetworkControlUpdate update,
+    std::optional<webrtc::TimeDelta> route_burst) {
   if (update.congestion_window) {
     congestion_window_size_ = *update.congestion_window;
     UpdateCongestedState();
   }
 
-  if (update.pacer_config && task_queue_pacer_ && paced_sender_) {
+  if (update.target_rate) {
+    {
+      std::unique_lock lock(stream_senders_mutex_);
+      cwnd_reduce_ratio_ = update.target_rate->cwnd_reduce_ratio;
+      video_network_estimate_ = update.target_rate->network_estimate;
+    }
+    available_transport_bitrate_ = std::max<int64_t>(0, update.target_rate->target_rate.bps());
+    target_bitrate_ = available_transport_bitrate_;
+  }
+  UpdateFecProtection();
+
+  // Audio bypasses video pacing. Refresh the original GCC limits when only
+  // the audio reserve changes, then apply it once, including on route changes.
+  if (!update.pacer_config && controller_ &&
+      applied_audio_reserve_bps_ != audio_reserve_bps_)
+    update.pacer_config = controller_->GetPacingRates(webrtc_clock_->CurrentTime());
+  if (update.pacer_config && paced_sender_) {
+    applied_audio_reserve_bps_ = audio_reserve_bps_;
+    auto& config = *update.pacer_config;
+    const auto reserve = std::min(config.data_window / 2,
+        DataRate::BitsPerSec(audio_reserve_bps_) * config.time_window);
+    config.data_window -= reserve;
+    config.pad_window -= std::min(config.pad_window, reserve);
+  }
+  if (route_burst && paced_sender_) {
+    paced_sender_->ApplyRouteChange(webrtc_clock_->CurrentTime(), *route_burst,
+                                    update.pacer_config);
+  } else if (update.pacer_config && task_queue_pacer_ && paced_sender_) {
     const DataRate data_rate = update.pacer_config->data_rate();
     const DataRate pad_rate = update.pacer_config->pad_rate();
     const auto max_burst_size = update.pacer_config->max_burst_size;
@@ -4148,17 +4221,6 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
       paced_sender_->CreateProbeClusters(std::move(probe_cluster_configs));
     });
   }
-
-  if (update.target_rate) {
-    {
-      std::unique_lock lock(stream_senders_mutex_);
-      cwnd_reduce_ratio_ = update.target_rate->cwnd_reduce_ratio;
-      video_network_estimate_ = update.target_rate->network_estimate;
-    }
-    available_transport_bitrate_ = std::max<int64_t>(0, update.target_rate->target_rate.bps());
-    target_bitrate_ = available_transport_bitrate_;
-  }
-  UpdateFecProtection();
 
   // A stable estimate need not produce another target-rate notification.
   // Advance confirmation timers on regular controller ticks as well.
@@ -4572,6 +4634,10 @@ void IceTransportController::ResetFecAdaptation(bool reset_feedback) {
     if (!item.second)
       continue;
     item.second->fec_controller.Reset();
+    item.second->audio_red_until_ms.store(0);
+    if (item.second->type == StreamType::kAudio && item.second->transceiver)
+      std::static_pointer_cast<AudioChannelSend>(item.second->transceiver)
+          ->SetRedDistance(0);
   }
 }
 
@@ -4632,8 +4698,23 @@ void IceTransportController::UpdateFecProtection() {
     }
     // Audio currently bypasses the video pacer. Reserve its 32 kbit/s Opus
     // payload plus 100 RTP packets/s headers conservatively, per active stream.
-    const int64_t other =
-        int64_t(audio) * 64000 + (data ? target_bitrate_ / 10 : 0);
+    audio_reserve_bps_ = int64_t(audio) * 64000;
+    if (audio_red_negotiated_) {
+      // Audio bypasses the video pacer. Reserve RED in both the encoder
+      // and pacer budgets, and leave room for the original audio first.
+      const int64_t protected_audio = audio_reserve_bps_ +
+                                      int64_t(audio) * opus_red::kExtraBps;
+      for (const auto& [_, c] : stream_senders_) {
+        if (!c || c->type != StreamType::kAudio || !c->transceiver) continue;
+        const bool protect = now_ms < c->audio_red_until_ms.load() &&
+                             target_bitrate_ >= 2 * protected_audio &&
+                             IsStreamActive(*c, now_ms);
+        std::static_pointer_cast<AudioChannelSend>(c->transceiver)
+            ->SetRedDistance(protect ? c->audio_red_distance.load() : 0);
+        if (protect) audio_reserve_bps_ += opus_red::kExtraBps;
+      }
+    }
+    const int64_t other = audio_reserve_bps_ + (data ? target_bitrate_ / 10 : 0);
     // Bound padding probes by the active displays, with room for repair and
     // RTP overhead. Preserve the negotiated aggregate DeskHub limit.
     if (videos && media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {

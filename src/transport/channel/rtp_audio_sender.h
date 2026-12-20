@@ -7,12 +7,14 @@
 #ifndef _RTP_AUDIO_SENDER_H_
 #define _RTP_AUDIO_SENDER_H_
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <optional>
 
 #include "clock/system_clock.h"
 #include "io_statistics.h"
+#include "opus_red.h"
 #include "receiver_report.h"
 #include "ringbuffer.h"
 #include "rtp_packet.h"
@@ -33,6 +35,7 @@ class RtpAudioSender : public ThreadBase {
                int64_t media_time_us);
   void SetSendDataFunc(std::function<int(const char *, size_t)> data_send_func);
   void SetPaused(bool paused);
+  void SetRedDistance(int slots) { red_distance_.store(slots); }
   uint32_t GetSsrc() { return ssrc_; }
   void SetAbsoluteSendTimeExtensionId(
       std::optional<uint8_t> extension_id) {
@@ -59,6 +62,8 @@ class RtpAudioSender : public ThreadBase {
   std::mutex send_mutex_;
   bool paused_ = false;
   uint64_t generation_ = 0;
+  std::atomic<int> red_distance_{0};
+  opus_red::Encoder red_encoder_;
 
  private:
   uint32_t ssrc_ = 0;

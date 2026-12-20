@@ -47,6 +47,7 @@ void RtpAudioSender::SetPaused(bool paused) {
   paused_ = paused;
   if (paused) {
     ++generation_;
+    red_encoder_.Reset();
     // Drain to release packet storage; also invalidate a packet already popped
     // by Process() if pause/resume happens before its send begins.
     while (rtp_packet_queue_.pop()) {}
@@ -79,9 +80,15 @@ int RtpAudioSender::SendRtpPacket(QueuedAudioPacket queued_packet) {
     }
   }
 
+  const int distance = red_distance_.load();
+  if (distance > 0)
+    red_encoder_.Protect(rtp_packet, send_time_us / 1000, distance);
+  else
+    red_encoder_.Reset();
   int ret = data_send_func_((const char*)rtp_packet.Buffer().data(),
                             rtp_packet.Size());
   if (-2 == ret) {
+    red_encoder_.Reset();
     rtp_packet_queue_.clear();
     return -1;
   }

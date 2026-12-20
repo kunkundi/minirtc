@@ -25,6 +25,7 @@
 #include "audio_channel_send.h"
 #include "audio_decoder.h"
 #include "audio_encoder.h"
+#include "audio_jitter_buffer.h"
 #include "bitrate_prober.h"
 #include "clock/system_clock.h"
 #include "congestion_control.h"
@@ -92,9 +93,11 @@ class IceTransportController
   void Destroy();
 
   void SetHevcAggregation(bool enabled) { hevc_aggregation_ = enabled; }
-  void SetFecEnabled(VideoFecCapabilities video, bool audio) {
+  void SetFecEnabled(VideoFecCapabilities video, bool audio,
+                     bool audio_red = false) {
     video_fec_ = video;
     media_config_.audio_fec_enabled = audio;
+    audio_red_negotiated_ = audio_red;
   }
   // SRTP is negotiated from the local setting and the remote SDP before
   // Create() starts the media pipelines. Keep the controller in sync when the
@@ -210,7 +213,8 @@ class IceTransportController
   void OnSentPacket(const webrtc::RtpPacketToSend& packet,
                     const PacketFeedbackRegistration& registration,
                     const webrtc::PacedPacketInfo& pacing_info);
-  void PostUpdates(webrtc::NetworkControlUpdate update);
+  void PostUpdates(webrtc::NetworkControlUpdate update,
+                   std::optional<webrtc::TimeDelta> route_burst = std::nullopt);
   void UpdateVideoBitrateAllocation();
   void UpdateFecProtection();
   void ResetFecAdaptation(bool reset_feedback = true);
@@ -305,6 +309,9 @@ class IceTransportController
     StreamType type;
     StreamDirection direction;
     MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentTypeSpeech;
+    std::unique_ptr<AudioJitterBuffer> audio_jitter_buffer;
+    std::atomic<int64_t> audio_red_until_ms{0};
+    std::atomic<int> audio_red_distance{1};
 
     std::optional<int> target_width;
     std::optional<int> target_height;
@@ -657,6 +664,7 @@ class IceTransportController
   std::shared_ptr<MediaCodec> CreateVideoCodec(
       const std::shared_ptr<StreamContext>& context,
       int encode_width = 0, int encode_height = 0);
+  void DrainAudio(const std::shared_ptr<StreamContext>& context);
   bool CheckStreamContext(const std::string& channel_name,
                           const std::shared_ptr<StreamContext>& context,
                           StreamType expected);
@@ -710,6 +718,7 @@ class IceTransportController
   bool video_rtx_enabled_ = false;
   bool hevc_aggregation_ = false;
   VideoFecCapabilities video_fec_;
+  bool audio_red_negotiated_ = false;
   std::atomic<FecMode> fec_mode_{FecMode::kAdaptive};
   uint64_t fec_config_version_ = 0;
   bool fec_update_queued_ = false;  // Guarded by stream_senders_mutex_.
@@ -752,6 +761,7 @@ class IceTransportController
   TaskQueue data_queue_{"data channels", TaskQueue::Precision::kHigh};
   std::shared_ptr<TaskQueue> task_queue_cc_;
   std::shared_ptr<TaskQueue> task_queue_pacer_;
+  std::unique_ptr<TaskQueue> task_queue_audio_;
   std::shared_ptr<TaskQueueLockFree> task_queue_encode_;
   std::shared_ptr<TaskQueueLockFree> task_queue_decode_;
   std::shared_ptr<TaskQueueLockFree> task_queue_trans_fb_;
@@ -787,6 +797,8 @@ class IceTransportController
   int applied_probe_limit_bps_ = -1;  // Congestion queue.
   int video_bitrate_limit_bps_ = 0;  // Accessed only on the congestion queue.
   int64_t target_bitrate_ = 0;
+  int64_t audio_reserve_bps_ = 0;  // CC queue, audio bypasses the pacer.
+  int64_t applied_audio_reserve_bps_ = 0;
   int64_t available_transport_bitrate_ = 0;
 };
 }  // namespace minirtc

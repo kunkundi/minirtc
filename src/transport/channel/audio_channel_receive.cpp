@@ -1,6 +1,7 @@
 #include "audio_channel_receive.h"
 
 #include "log.h"
+#include "opus_red.h"
 #include "rtp_packet.h"
 
 namespace minirtc {
@@ -24,7 +25,7 @@ AudioChannelReceive::~AudioChannelReceive() {}
 
 void AudioChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
   rtp_audio_receiver_ = std::make_unique<RtpAudioReceiver>(
-      ssrc_, clock_, ice_io_statistics_);
+      ssrc_, clock_, ice_io_statistics_, red_enabled_);
   rtp_audio_receiver_->SetOnReceiveData([this](const char* data, size_t size,
                                                uint16_t sequence,
                                                uint32_t timestamp) -> void {
@@ -47,8 +48,10 @@ void AudioChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
       return -2;
     }
 
-    ice_io_statistics_->UpdateAudioOutboundBytes((uint32_t)size);
-    return ice_agent_->Send(data, size);
+    const int result = ice_agent_->Send(data, size);
+    if (result >= 0 && ice_io_statistics_)
+      ice_io_statistics_->UpdateAudioOutboundBytes(static_cast<uint32_t>(size));
+    return result;
   });
 }
 
@@ -63,7 +66,8 @@ int AudioChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
     RtpPacket rtp_packet;
     if (!rtp_packet.Build((const uint8_t*)data, (uint32_t)size) ||
         rtp_packet.Ssrc() != ssrc_ ||
-        rtp_packet.PayloadType() != rtp::PAYLOAD_TYPE::OPUS)
+        (rtp_packet.PayloadType() != rtp::OPUS &&
+         !(red_enabled_ && rtp_packet.PayloadType() == opus_red::kPayloadType)))
       return -1;
     rtp_audio_receiver_->InsertRtpPacket(rtp_packet);
   }

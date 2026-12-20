@@ -40,6 +40,32 @@ int AudioDecoder::Decode(const uint8_t* data, size_t size,
   if (!data || !size) return -1;
   return DecodeFrame(data, size, sample_rate_ * 120 / 1000, false, on_frame);
 }
+void AudioDecoder::ResetPlayout() {
+  if (!opus_decoder_) return;
+  opus_decoder_ctl(opus_decoder_, OPUS_RESET_STATE);
+  have_sequence_ = false;
+  ++recovery_stats_.discontinuities;
+}
+
+int AudioDecoder::DecodeMissingPacket(
+    const uint8_t* next, size_t size, uint16_t sequence, uint32_t timestamp,
+    const std::function<void(uint8_t*, int)>& on_frame) {
+  if (!have_sequence_ || sequence != uint16_t(last_sequence_ + 1) ||
+      timestamp != last_timestamp_ + 480 || last_samples_ != sample_rate_ / 100 ||
+      size > 1275 || (size && !next))
+    return -1;
+  const bool fec = size > 0;
+  if (DecodeFrame(fec ? next : nullptr, size, last_samples_, fec, on_frame) != 0)
+    return -1;
+  if (fec)
+    ++recovery_stats_.fec_attempts;
+  else
+    ++recovery_stats_.plc_frames;
+  last_sequence_ = sequence;
+  last_timestamp_ = timestamp;
+  return 0;
+}
+
 int AudioDecoder::DecodePacket(const uint8_t* data, size_t size,
                                uint16_t sequence, uint32_t timestamp,
                                std::function<void(uint8_t*, int)> on_frame) {
@@ -74,13 +100,11 @@ int AudioDecoder::DecodePacket(const uint8_t* data, size_t size,
             ++recovery_stats_.plc_frames;
         }
       } else {
-        opus_decoder_ctl(opus_decoder_, OPUS_RESET_STATE);
-        ++recovery_stats_.discontinuities;
+        ResetPlayout();
       }
     } else if (distance > 1 || missing_ticks != 0) {
       // Long outages / sender restarts must not create an unbounded PCM burst.
-      opus_decoder_ctl(opus_decoder_, OPUS_RESET_STATE);
-      ++recovery_stats_.discontinuities;
+      ResetPlayout();
     }
   }
   if (DecodeFrame(data, size, sample_rate_ * 120 / 1000, false, on_frame) != 0)
