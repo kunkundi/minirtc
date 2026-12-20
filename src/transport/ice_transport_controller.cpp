@@ -888,7 +888,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   }
 
   if (video_send_paused_) return 0;
-  context->last_capture_time = clock_->CurrentTimeMs();
+  const int64_t capture_ms = clock_->CurrentTimeMs();
+  context->last_capture_time = capture_ms;
   // Encoder minimum rates must not defeat an exhausted transport allocation.
   if (context->desired_target_bitrate && *context->desired_target_bitrate <= 0)
     return 0;
@@ -948,10 +949,18 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
 
     // Bound copies to one waiting frame per stream. Simultaneous monitor
     // captures must each get a turn on the shared encoder queue.
-    if (context->encode_frame_queued) {
+    if (context->queued_frame) {
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
-      return 0;
+      // Avoid copying during ordinary backpressure. After a stall keep
+      // the most recent matching capture, never the picture in flight.
+      const auto& queued = *context->queued_frame;
+      if (!media_config_.UseDesktopRealtimeRateControl() ||
+          capture_ms - queued.queued_ms < 100 ||
+          queued.settings != context->video_settings_generation ||
+          queued.frame.Width() != video_frame->width ||
+          queued.frame.Height() != video_frame->height)
+        return 0;
     }
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
@@ -975,6 +984,11 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         video_frame->captured_timestamp != 0
             ? static_cast<int64_t>(video_frame->captured_timestamp)
             : clock_->CurrentTimeUs());
+
+    if (context->queued_frame) {
+      context->queued_frame->frame = std::move(raw_frame);
+      return 0;
+    }
 
     // Recovery and bandwidth probes must use a size this peer can encode.
     const auto [source_width, source_height] = FitVideoResolution(
@@ -1080,25 +1094,42 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     // display/viewport change. Scaling happens once, on the encode queue.
     const auto target_resolution =
         context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
-    context->encode_frame_queued = true;
+    context->queued_frame.emplace(StreamContext::QueuedFrame{
+        std::move(raw_frame), capture_ms, settings_generation});
     encode_queue->PostTask([weak_self, weak_context, encode_queue, channel_name,
                             force_i_frame, target_resolution, settings_generation,
-                            source_width = source_width, source_height = source_height,
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
                             sample_timings, timing_generation = context->encode_timing_generation,
 #endif
-                            frame = std::move(raw_frame)]() mutable {
+                            source_width = source_width, source_height = source_height]() mutable {
       auto self = weak_self.lock();
       auto context = weak_context.lock();
       if (!self || !context || !self->is_running_.load()) {
         return;
       }
 
+      int64_t queue_delay_ms = encode_queue->CurrentTaskQueueDelayMs();
+      RawFrame frame;
       {
         std::unique_lock lock(self->stream_senders_mutex_);
-        context->encode_frame_queued = false;
+        frame = std::move(context->queued_frame->frame);
+        context->queued_frame.reset();
         if (self->video_send_paused_ ||
             context->video_settings_generation != settings_generation) return;
+        // Don't carry a single driver pause into the next second's p95.
+        // Repeated stalls must still feed normal resolution adaptation.
+        if (queue_delay_ms >= 500 && self->media_config_.UseDesktopRealtimeRateControl()) {
+          const auto now = self->clock_->CurrentTimeMs();
+          if (!context->encode_backlog_since_ms && !context->high_encode_queue_drop_since_ms &&
+              (!context->last_encode_stall_ms || now - *context->last_encode_stall_ms > 5000)) {
+            LOG_WARN("Desktop encode queue recovered after {} ms, channel={}",
+                     queue_delay_ms, channel_name);
+            context->ResetEncodeQueueDelayTracking();
+            context->ResetEncodedFrameRateTracking();
+            queue_delay_ms = 0;
+          }
+          context->last_encode_stall_ms = now;
+        }
       }
       // The transport may have become unavailable after frame admission.
       // Restore the request consumed above so the next frame can resync.
@@ -1184,7 +1215,6 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         }
         frame = std::move(scaled_frame);
       }
-      int64_t queue_delay_ms = encode_queue->CurrentTaskQueueDelayMs();
       if (force_i_frame) {
         if (context->codec->ForceIdr() != 0) {
           // Keep the request pending so a transient encoder failure cannot

@@ -361,7 +361,15 @@ class IceTransportController
     std::atomic<uint64_t> pacer_rejected_expected_queue_only_total{0};
     std::atomic<uint64_t> pacer_rejected_oldest_wait_only_total{0};
     std::atomic<uint64_t> pacer_rejected_both_total{0};
-    bool encode_frame_queued = false;  // Protected by stream_senders_mutex_.
+    // Replacing a waiting picture keeps the task's position among displays
+    // and its keyframe request. Protected by stream_senders_mutex_.
+    struct QueuedFrame {
+      RawFrame frame;
+      int64_t queued_ms;
+      uint64_t settings;
+    };
+    std::optional<QueuedFrame> queued_frame;
+    std::optional<int64_t> last_encode_stall_ms;
     std::atomic<uint64_t> encode_queue_dropped_frame_total{0};
     int64_t frame_admission_window_started_ms = 0;
     uint64_t frame_admission_window_capture_start = 0;

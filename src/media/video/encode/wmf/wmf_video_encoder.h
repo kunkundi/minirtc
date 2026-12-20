@@ -37,6 +37,7 @@ class WmfVideoEncoder final : public MediaCodec {
   int GetResolution(int* width, int* height) const override;
   std::string GetEncoderName() const override;
   bool HasPersistentHevcTimeout() const override;
+  bool WorkerStalled() const override;
 
  private:
   int Init(const MediaCodecConfig& config, bool allow_cpu_amf);

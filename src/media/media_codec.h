@@ -240,6 +240,10 @@ class MediaCodec {
 
   virtual std::string GetDecoderName() const { return ""; }
 
+  // The Windows capture selector must retire a stalled worker, including
+  // a Media Foundation fallback behind another encoder.
+  virtual bool WorkerStalled() const { return false; }
+
   // May be queried by the statistics thread while encoding.
   virtual bool HasPersistentHevcTimeout() const { return false; }
 };

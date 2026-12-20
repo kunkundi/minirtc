@@ -32,6 +32,10 @@ class NvidiaVideoEncoder : public MediaCodec {
 
   int ForceIdr() override;
 #ifdef _WIN32
+  bool WorkerStalled() const override {
+    auto fallback = std::atomic_load(&fallback_);
+    return fallback && fallback->WorkerStalled();
+  }
   bool HasPersistentHevcTimeout() const override {
     auto fallback = std::atomic_load(&fallback_);
     return fallback && fallback->HasPersistentHevcTimeout();

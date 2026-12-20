@@ -17,6 +17,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <tuple>
 
 #include "amd_hevc_adapter.h"
 #ifdef MINIRTC_USE_AMF
@@ -48,6 +49,7 @@ class MftEventReader final
 
   HRESULT Next(std::chrono::steady_clock::time_point deadline,
                ComPtr<IMFMediaEvent>& event) {
+    if (!source_) return MF_E_SHUTDOWN;
     HRESULT hr = source_->BeginGetEvent(this, nullptr);
     if (FAILED(hr)) return hr;
     std::unique_lock lock(mutex_);
@@ -59,10 +61,16 @@ class MftEventReader final
     }
     event = std::move(event_);
     completed_ = false;
-    return status_;
+    return SUCCEEDED(status_) && !event ? E_UNEXPECTED : status_;
   }
 
-  STDMETHODIMP GetParameters(DWORD*, DWORD*) override { return E_NOTIMPL; }
+  STDMETHODIMP GetParameters(DWORD* flags, DWORD* queue) override {
+    // The default MF queue is serial. An unrelated work item can block both
+    // NeedInput and HaveOutput. Next keeps only one request outstanding per MFT.
+    *flags = 0;
+    *queue = MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+    return S_OK;
+  }
 
   STDMETHODIMP Invoke(IMFAsyncResult* result) override {
     ComPtr<IMFMediaEventGenerator> source;
@@ -205,6 +213,11 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     return true;
   }
 
+  bool IsDesktopH26x() const {
+    return config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
+           (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265);
+  }
+
   bool UsingCpuAmf() const { return cpu_amf_limits_.load().max_width > 0; }
 
   bool TryCpuAmf(int width, int height) {
@@ -214,6 +227,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       config_.init_height = height;
       fallback_ = CreateAmfVideoEncoder(clock_, codec_, nullptr, config_);
       if (fallback_) {
+        std::atomic_store(&fallback_name_,
+                          std::make_shared<const std::string>(fallback_->GetEncoderName()));
         fallback_->SetInputFrameRate(input_frame_rate_);
         const auto caps = fallback_->GetEncoderResolutionLimits();
         cpu_amf_limits_.store({std::min(caps.max_width, kWmfResolutionLimits.max_width),
@@ -229,6 +244,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   bool StartSoftwareFallback(int width, int height) {
     cpu_amf_limits_.store({0, 0});
     fallback_.reset();
+    std::atomic_store(&fallback_name_, std::shared_ptr<const std::string>{});
     config_.init_width = width;
     config_.init_height = height;
     config_.average_bitrate = config_.init_bitrate;
@@ -241,6 +257,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (codec_ == VideoCodecType::H264) software->SetTargetFrameRate(input_frame_rate_);
     using_svt_ = codec_ == VideoCodecType::AV1;
     fallback_ = std::move(software);
+    std::atomic_store(&fallback_name_,
+                      std::make_shared<const std::string>(fallback_->GetEncoderName()));
     LOG_INFO("Using {} for CPU input", fallback_->GetEncoderName());
     // Keep the new backend if this frame needs scaling. The next frame will
     // use its published resolution limits.
@@ -687,9 +705,9 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     auto* activation = candidate.activation.Get();
     ComPtr<ID3D11Device> encoder_device = capture_device_;
     if (capture_vendor_ == kIntelAdapterVendorId &&
-        codec_ == VideoCodecType::H265 &&
+        (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265) &&
         config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
-      // Starting or restarting a Quick Sync HEVC MFT on the capture device
+      // Starting or restarting a Quick Sync MFT on the capture device
       // can invalidate the capture pool's keyed mutexes. Each transform gets
       // its own device on the same adapter, including a prepared replacement.
       ComPtr<IDXGIDevice> dxgi_device;
@@ -792,6 +810,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
                                          candidate.pair) != failed_amd_pairs_.end())
         continue;
       hr = OpenCandidate(candidate);
+      if (abandoned_) return E_ABORT;
       if (SUCCEEDED(hr)) return hr;
       format_rejected |= hr == MF_E_INVALIDMEDIATYPE || hr == E_INVALIDARG ||
                          hr == E_OUTOFMEMORY;
@@ -1534,33 +1553,58 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (SUCCEEDED(hr) && restarted_stream)
       hr = input->SetUINT32(MFSampleExtension_Discontinuity, TRUE);
     if (FAILED(hr)) return hr;
-    const auto deadline = std::min(recovery_deadline,
-        std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    const auto start = std::chrono::steady_clock::now();
+    // A running desktop stream should already have input credit or get it
+    // quickly. Allow more time for the first IDR and format negotiation.
+    const bool realtime = event_reader_ && quick_sync_desktop_;
+    const bool running = realtime && sequence_ != 0;
+    const auto limit = std::min(recovery_deadline, start +
+        std::chrono::milliseconds(!realtime ? 2000 : running ? 750 : 1000));
+    auto deadline = running ? std::min(limit, start + std::chrono::milliseconds(250)) : limit;
     bool submitted = false;
     // Low-latency, no-B-frame mode must produce this frame before accepting the
     // next one. A bounded wait also handles driver/device loss without hanging
     // the media thread.
     while (std::chrono::steady_clock::now() < deadline) {
+      if (abandoned_ && !submitted) return E_ABORT;
       if (!submitted && (!event_reader_ || input_credit_)) {
         hr = encoder_->ProcessInput(input_id_, input.Get(), 0);
         if (SUCCEEDED(hr)) {
           submitted = true;
           if (event_reader_) --input_credit_;
+          if (abandoned_) {
+            // ProcessInput finished after the caller switched encoders.
+            // A queued NVIDIA MFT callback may still use the transform.
+            // Drain this one accepted picture on the retiring worker before
+            // shutdown, without ever delivering it to the caller.
+            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+          } else if (running) {
+            // Further NeedInput/format notifications must not extend this wait.
+            deadline = std::min(limit, std::chrono::steady_clock::now() +
+                                           std::chrono::milliseconds(500));
+          }
         } else if (hr != MF_E_NOTACCEPTING)
           return hr;
       }
       if (event_reader_) {
         ComPtr<IMFMediaEvent> event;
         hr = event_reader_->Next(deadline, event);
+        if (hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT)) break;
         if (FAILED(hr)) return hr;
         hr = event->GetType(&event_type);
         if (FAILED(hr)) return hr;
         HRESULT status = S_OK;
         hr = event->GetStatus(&status);
         if (FAILED(hr)) return hr;
-        if (FAILED(status)) return status;
-        // Intel HEVC can signal MEError with S_OK and produce no output.
-        if (event_type == MEError) return E_FAIL;
+        // A failed notification can carry a normal event type. Conversely,
+        // Intel can emit MEError with S_OK and never deliver a picture.
+        if (FAILED(status) || event_type == MEError) {
+          LOG_WARN("WMF {} async error: event={} status=0x{:08x} outputs={}",
+                   CodecName(), static_cast<unsigned>(event_type),
+                   static_cast<uint32_t>(status), sequence_);
+          event_type = MEError;
+          return FAILED(status) ? status : E_FAIL;
+        }
         if (event_type == METransformNeedInput) ++input_credit_;
         if (event_type != METransformHaveOutput) continue;
       }
@@ -1586,6 +1630,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       }
       if (FAILED(hr) && hr != MF_E_TRANSFORM_NEED_MORE_INPUT) return hr;
       if (SUCCEEDED(hr) && output) {
+        if (abandoned_) return E_ABORT;
         hr = ReadFrame(output.Get(), raw, frames);
         if (FAILED(hr)) return hr;
         if (hr == S_FALSE) continue;
@@ -1593,6 +1638,18 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         return S_OK;
       }
       if (!event_reader_) WaitForOutputPoll();
+    }
+    if (event_reader_) {
+      // Next may have abandoned an outstanding callback. Never issue a
+      // second BeginGetEvent on that reader, even if this encoder is reused.
+      reconfigure_ = true;
+      const auto elapsed = std::chrono::steady_clock::now() - start;
+      LOG_WARN("WMF {} async timeout: phase={} elapsed_ms={} size={}x{} "
+               "outputs={} last_event={} input_credit={}",
+               CodecName(), submitted ? "output" : "input",
+               std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),
+               raw.Width(), raw.Height(), sequence_, static_cast<unsigned>(event_type),
+               input_credit_);
     }
     return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
   }
@@ -1617,7 +1674,6 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     using SteadyClock = std::chrono::steady_clock;
     auto deadline = SteadyClock::time_point::max();
     MediaEventType event = MEUnknown;
-    if (codec_ != VideoCodecType::H265) return EncodeHardware(raw, frames, event, deadline);
 
     // Allow two normal 2 s waits (explicit buffer and driver default) and a
     // further 2 s for alternate pairs. All retries share the original frame.
@@ -1625,6 +1681,17 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     for (;;) {
       event = MEUnknown;
       const HRESULT hr = EncodeHardware(raw, frames, event, deadline);
+      if (abandoned_) return E_ABORT;
+      if (event == MEError && quick_sync_desktop_ && sequence_) {
+        // A running transform can accept a rate update and fail on the
+        // next picture. Reopen at the latest target before dropping any
+        // optional buffer settings. Initialize resets sequence_ on retry.
+        LOG_WARN("Quick Sync {} stream failed after {} frames, reopening at {} bps",
+                 CodecName(), sequence_, config_.init_bitrate);
+        reconfigure_ = true;
+        continue;
+      }
+      if (codec_ != VideoCodecType::H265) return hr;
       const bool timeout = hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT);
       if (timeout) {
         ++consecutive_hevc_timeouts_;
@@ -1641,16 +1708,6 @@ class WmfVideoEncoder::Impl : public WmfTransform {
 
       if ((event == MEError || (timeout && sequence_ == 0)) &&
           buffer_initialization_write_attempted_ && !use_driver_buffer_) {
-        // A working Quick Sync stream has already accepted the HRD. Reopen
-        // at the latest rate so one transient error cannot disable the
-        // low-rate IDR allowance for the rest of the call. Initialize resets
-        // sequence_ to zero, so a startup failure still falls through.
-        if (quick_sync_desktop_ && sequence_ > 0) {
-          LOG_WARN("Quick Sync HEVC stream failed after {} frames, reopening at {} bps",
-                   sequence_, config_.init_bitrate);
-          reconfigure_ = true;
-          continue;
-        }
         LOG_WARN("HEVC MFT failed with explicit buffer sizing; retrying the frame "
                  "with the driver default (0x{:08x})", static_cast<uint32_t>(hr));
         use_driver_buffer_ = true;
@@ -1672,6 +1729,22 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         return hr;
       }
     }
+  }
+
+  HRESULT EncodePicture(const RawFrame& raw, std::vector<EncodedFrame>& frames) {
+    const HRESULT hr = EncodeWithRecovery(raw, frames);
+    if (hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT) && !abandoned_ && quick_sync_desktop_ &&
+        event_reader_ && sequence_ && reconfigure_ &&
+        std::chrono::steady_clock::now() >= next_timeout_recovery_) {
+      // Abandon the expired picture. Reopen once on the next fresh input
+      // with a new reader and IDR. Startup or repeated failures fall through.
+      next_timeout_recovery_ =
+          std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      force_idr_ = true;
+      LOG_WARN("Quick Sync {} stalled; reopening on the next frame", CodecName());
+      return S_FALSE;
+    }
+    return hr;
   }
 
   wmf::CodecThread worker_;
@@ -1727,16 +1800,24 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   std::array<std::vector<uint8_t>, 3> parameter_sets_;
   H264BitstreamParser parser_;
   std::unique_ptr<MediaCodec> fallback_;
+  // Statistics must not wait for, or hold the last reference to, a blocked worker.
+  std::shared_ptr<const std::string> fallback_name_;
   // Publish the active AMF limits to resolution selection outside the codec worker.
   std::atomic<VideoResolutionLimits> cpu_amf_limits_{{0, 0}};
   std::chrono::steady_clock::time_point retry_after_{};
+  std::chrono::steady_clock::time_point next_timeout_recovery_{};
+  std::atomic<bool> abandoned_{false};
   std::atomic<bool> using_svt_{false};
 };
 
 WmfVideoEncoder::WmfVideoEncoder(std::shared_ptr<SystemClock> clock,
                                  VideoCodecType codec, ID3D11Device* capture_device)
     : impl_(std::make_unique<Impl>(std::move(clock), codec, capture_device)) {}
-WmfVideoEncoder::~WmfVideoEncoder() = default;
+WmfVideoEncoder::~WmfVideoEncoder() {
+  // A timed out capture job still owns its input and borrows Impl. Drain
+  // it on the retirement thread before starting Impl destruction.
+  if (impl_->abandoned_) impl_->worker_.Call([] {});
+}
 
 bool WmfVideoEncoder::SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const {
   return impl_->capture_device_ && type == MiniRtcNativeVideoFrameD3D11Nv12;
@@ -1767,6 +1848,7 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
 }
 
 int WmfVideoEncoder::Init(const MediaCodecConfig& config, bool allow_cpu_amf) {
+  if (WorkerStalled()) return -1;
   auto bounded = config;
   const auto limits = impl_->using_svt_ ? SvtAv1Encoder::ResolutionLimits() : kWmfResolutionLimits;
   const auto [width, height] = FitVideoResolution(
@@ -1778,8 +1860,10 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config, bool allow_cpu_amf) {
   impl_->worker_.Call([&] {
     impl_->Reset();
     impl_->fallback_.reset();
+    std::atomic_store(&impl_->fallback_name_, std::shared_ptr<const std::string>{});
     impl_->cpu_amf_limits_.store({0, 0});
     impl_->retry_after_ = {};
+    impl_->next_timeout_recovery_ = {};
     impl_->using_svt_ = false;
     impl_->initialized_ = false;
     impl_->failed_amd_pairs_.clear();
@@ -1812,24 +1896,36 @@ bool WmfVideoEncoder::SupportsInputFrameRateUpdates() const {
 }
 
 std::pair<int, int> WmfVideoEncoder::PrepareEncodeResolution(int width, int height) {
-  if (HasPersistentHevcTimeout()) return {};
+  if (WorkerStalled() || HasPersistentHevcTimeout()) return {};
   const auto limits = GetEncoderResolutionLimits();
   if (impl_->using_svt_ || impl_->UsingCpuAmf())
     return FitVideoResolution(width, height, 0, 0, limits);
+  // Initial construction is bounded by the Windows selector. A live
+  // resize may probe several sizes, all sharing a single deadline.
+  const bool bounded = impl_->initialized_ && impl_->IsDesktopH26x();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
   auto size = resolution_selector_.Select(width, height, limits, [&](int w, int h) {
-    return impl_->worker_.Call([&] {
-      if (!impl_->CanRetryEncoder(w, h)) return EncoderSizeSupport::Unavailable;
-      if (impl_->fallback_ || (impl_->encoder_ && impl_->config_.init_width == w &&
-                               impl_->config_.init_height == h && !impl_->reconfigure_))
+    if (WorkerStalled()) return EncoderSizeSupport::Unavailable;
+    auto pending = impl_->worker_.Submit([state = impl_.get(), w, h] {
+      if (!state->CanRetryEncoder(w, h)) return EncoderSizeSupport::Unavailable;
+      if (state->fallback_ || (state->encoder_ && state->config_.init_width == w &&
+                                state->config_.init_height == h && !state->reconfigure_))
         return EncoderSizeSupport::Supported;
-      impl_->config_.init_width = w;
-      impl_->config_.init_height = h;
-      const HRESULT hr = impl_->Initialize();
+      state->config_.init_width = w;
+      state->config_.init_height = h;
+      const HRESULT hr = state->Initialize();
       if (SUCCEEDED(hr)) return EncoderSizeSupport::Supported;
       return hr == MF_E_INVALIDMEDIATYPE || hr == E_INVALIDARG
                  ? EncoderSizeSupport::Unsupported : EncoderSizeSupport::Unavailable;
     });
+    if (bounded && pending.wait_until(deadline) != std::future_status::ready) {
+      impl_->abandoned_ = true;
+      LOG_WARN("WMF resize stalled at {}x{} for 1500 ms", w, h);
+      return EncoderSizeSupport::Unavailable;
+    }
+    return pending.get();
   });
+  if (WorkerStalled()) return {};
   // After device loss, let Encode switch to the negotiated software codec.
   if (!size.first && impl_->initialized_ && impl_->codec_ != VideoCodecType::H265 && !impl_->capture_device_)
     return FitVideoResolution(width, height, 0, 0, limits);
@@ -1843,35 +1939,47 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
       raw.Width() > 8192 || raw.Height() > 8192 ||
       !GetNv12FrameSize(raw.Width(), raw.Height(), &size) || raw.Size() < size)
     return -1;
-  std::vector<EncodedFrame> frames;
-  const int result = impl_->worker_.Call([&] {
-    if (!impl_->initialized_ || HasPersistentHevcTimeout()) return -1;
-    if (!impl_->fallback_) {
-      if (!impl_->CanRetryEncoder(raw.Width(), raw.Height())) return -1;
-      const HRESULT hr = impl_->EncodeWithRecovery(raw, frames);
+  if (WorkerStalled()) return -1;
+  // CPU input can still select a hardware MFT, including a different
+  // adapter from the one that produced the desktop texture.
+  const bool bounded = !impl_->fallback_ && impl_->IsDesktopH26x();
+  auto encode = [state = impl_.get(), bounded](const RawFrame& raw,
+                                               std::vector<EncodedFrame>& frames) {
+    if (!state->initialized_ || state->hevc_timed_out_) return -1;
+    if (!state->fallback_) {
+      if (!state->CanRetryEncoder(raw.Width(), raw.Height())) return -1;
+      const HRESULT hr = state->EncodePicture(raw, frames);
+      // The selector already moved on. A late completion must never
+      // initialize a second fallback, encode again or publish output.
+      if (state->abandoned_) return -1;
       if (SUCCEEDED(hr)) return 0;
-      if (impl_->capture_device_) {
+      if (bounded && hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT)) {
+        state->abandoned_ = true;
+        return -1;
+      }
+      if (state->capture_device_) {
         LOG_WARN("Capture-adapter surface encoding failed (0x{:08x})",
                  static_cast<uint32_t>(hr));
         return -1;  // The selector retries this frame on the previous path.
       }
-      if (impl_->codec_ == VideoCodecType::H265) {
+      if (state->codec_ == VideoCodecType::H265) {
         LOG_WARN("Media Foundation HEVC encoding failed (0x{:08x})",
                  static_cast<uint32_t>(hr));
-        impl_->Reset();
-        impl_->reconfigure_ = impl_->consecutive_hevc_timeouts_ < 2;
-        if (!impl_->reconfigure_) {
-          impl_->hevc_timed_out_ = true;
+        state->Reset();
+        state->reconfigure_ = state->consecutive_hevc_timeouts_ < 2;
+        if (!state->reconfigure_) {
+          state->hevc_timed_out_ = true;
           LOG_ERROR("HEVC hardware encoding stopped after repeated timeouts; switch to AV1 and reconnect");
         }
         return -1;
       }
-      impl_->Reset();
+      state->Reset();
+      if (state->abandoned_) return -1;
       LOG_WARN("Media Foundation hardware encoding failed (0x{:08x})", static_cast<uint32_t>(hr));
-      if (impl_->TryCpuAmf(raw.Width(), raw.Height())) {
-        const auto limits = GetEncoderResolutionLimits();
+      if (state->TryCpuAmf(raw.Width(), raw.Height())) {
+        const auto limits = state->cpu_amf_limits_.load();
         if (int(raw.Width()) > limits.max_width || int(raw.Height()) > limits.max_height) return -1;
-      } else if (!impl_->StartSoftwareFallback(raw.Width(), raw.Height())) {
+      } else if (!state->StartSoftwareFallback(raw.Width(), raw.Height())) {
         return -1;
       }
     }
@@ -1879,19 +1987,44 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
       frames.push_back(frame);
       return 0;
     };
-    const int result = impl_->fallback_->Encode(raw, collect);
-    if (result == 0 || !impl_->UsingCpuAmf()) return result;
-    LOG_WARN("AMD AMF encoding failed; retrying the current frame with software {}", impl_->CodecName());
+    const int result = state->fallback_->Encode(raw, collect);
+    if (result == 0 || !state->UsingCpuAmf()) return result;
+    LOG_WARN("AMD AMF encoding failed; retrying the current frame with software {}", state->CodecName());
     frames.clear();
-    if (!impl_->StartSoftwareFallback(raw.Width(), raw.Height())) return -1;
-    return impl_->fallback_->Encode(raw, collect);
-  });
+    if (!state->StartSoftwareFallback(raw.Width(), raw.Height())) return -1;
+    return state->fallback_->Encode(raw, collect);
+  };
+
+  std::vector<EncodedFrame> frames;
+  int result;
+  if (bounded) {
+    // ProcessInput/Output and D3D calls can block outside event waits.
+    // A late job owns its input and result, never the caller's callback.
+    // Keep the existing AMD HEVC first-frame search across adapter pairs.
+    const auto timeout = std::chrono::milliseconds(
+        impl_->active_amd_pair_ && !impl_->sequence_ ? 6500 : 1500);
+    auto pending = impl_->worker_.Submit([encode, input = raw] {
+      std::vector<EncodedFrame> output;
+      const int status = encode(input, output);
+      return std::make_pair(status, std::move(output));
+    });
+    if (pending.wait_for(timeout) != std::future_status::ready) {
+      impl_->abandoned_ = true;
+      LOG_WARN("WMF {} worker stalled for {} ms", impl_->CodecName(), timeout.count());
+      return -1;
+    }
+    std::tie(result, frames) = pending.get();
+    if (WorkerStalled()) return -1;
+  } else {
+    result = impl_->worker_.Call([&] { return encode(raw, frames); });
+  }
   for (const auto& frame : frames)
     if (callback) callback(frame);
   return result;
 }
 
 int WmfVideoEncoder::ForceIdr() {
+  if (WorkerStalled()) return -1;
   return impl_->worker_.Call([&] {
     impl_->force_idr_ = true;
     return impl_->fallback_ ? impl_->fallback_->ForceIdr() : 0;
@@ -1899,45 +2032,59 @@ int WmfVideoEncoder::ForceIdr() {
 }
 
 int WmfVideoEncoder::SetTargetBitrate(int bitrate) {
-  if (bitrate <= 0) return -1;
-  return impl_->worker_.Call([&] {
-    bitrate = ClampEncoderTargetBitrate(bitrate, impl_->config_.max_bitrate);
-    if (impl_->fallback_) {
-      const int result = impl_->fallback_->SetTargetBitrate(bitrate);
-      if (result == 0) impl_->config_.init_bitrate = bitrate;
+  if (bitrate <= 0 || WorkerStalled()) return -1;
+  const bool bounded = !impl_->fallback_ && impl_->IsDesktopH26x();
+  auto pending = impl_->worker_.Submit([state = impl_.get(), bitrate]() mutable {
+    bitrate = ClampEncoderTargetBitrate(bitrate, state->config_.max_bitrate);
+    if (state->fallback_) {
+      const int result = state->fallback_->SetTargetBitrate(bitrate);
+      if (result == 0) state->config_.init_bitrate = bitrate;
       return result;
     }
-    if (!impl_->api_) {
-      // An HEVC failure releases the MFT until the next frame. Do not
-      // strand the retry at a stale rate while bandwidth recovers.
-      if (!impl_->initialized_ || !impl_->reconfigure_ ||
-          impl_->codec_ != VideoCodecType::H265)
-        return -1;
-      impl_->config_.init_bitrate = bitrate;
+    if (!state->initialized_ || state->hevc_timed_out_) return -1;
+    if (state->reconfigure_) {
+      // A fresh transform will read this rate on the next input. Do not
+      // touch a failed transform or a reader with an outstanding callback.
+      state->config_.init_bitrate = bitrate;
       return 0;
     }
-    if (impl_->quick_sync_desktop_ && bitrate == impl_->config_.init_bitrate)
+    if (!state->api_) return -1;
+    if (state->quick_sync_desktop_ && bitrate == state->config_.init_bitrate)
       return 0;
-    if (!impl_->bitrate_read_only_) {
-      const HRESULT hr = SetUint(impl_->api_.Get(), CODECAPI_AVEncCommonMeanBitRate,
+    if (!state->bitrate_read_only_) {
+      const HRESULT hr = SetUint(state->api_.Get(), CODECAPI_AVEncCommonMeanBitRate,
                                  bitrate);
-      if (impl_->quick_sync_desktop_ && hr == S_FALSE) {
-        // The MFT keeps encoding at the previous bitrate on this response.
-        impl_->bitrate_read_only_ = true;
-      } else if (FAILED(hr)) {
-        impl_->reconfigure_ = true;
+      if (state->abandoned_) return -1;
+      if (state->quick_sync_desktop_ && hr == S_FALSE) {
+        // Coalesce read-only changes until the next rate restart.
+        state->bitrate_read_only_ = true;
+      } else if (hr != S_OK) {
+        // Preserve the requested rate for the reopen without reporting
+        // that the old transform applied it to the running stream.
+        LOG_WARN("WMF {} bitrate change to {} bps failed (0x{:08x}), reopening",
+                 state->CodecName(), bitrate, static_cast<uint32_t>(hr));
+        state->config_.init_bitrate = bitrate;
+        state->reconfigure_ = true;
+        return -1;
       } else {
-        impl_->streaming_bitrate_ = bitrate;
+        state->streaming_bitrate_ = bitrate;
       }
     }
-    impl_->last_rate_change_ms_ = impl_->clock_->CurrentTimeMs();
-    impl_->config_.init_bitrate = bitrate;
-    impl_->UpdateBufferSize(bitrate, impl_->force_idr_);
+    state->last_rate_change_ms_ = state->clock_->CurrentTimeMs();
+    state->config_.init_bitrate = bitrate;
+    state->UpdateBufferSize(bitrate, state->force_idr_);
     return 0;
   });
+  if (bounded && pending.wait_for(std::chrono::milliseconds(1500)) != std::future_status::ready) {
+    impl_->abandoned_ = true;
+    LOG_WARN("WMF {} bitrate update stalled for 1500 ms", impl_->CodecName());
+    return -1;
+  }
+  return pending.get();
 }
 
 int WmfVideoEncoder::SetTargetFrameRate(int frame_rate) {
+  if (WorkerStalled()) return -1;
   if (frame_rate <= 0 || frame_rate > 240) return -1;
   return impl_->worker_.Call([&] {
     if (impl_->fallback_) {
@@ -1957,6 +2104,7 @@ int WmfVideoEncoder::SetTargetFrameRate(int frame_rate) {
 }
 
 void WmfVideoEncoder::UpdateCaptureFrameRateLimit(int frame_rate) {
+  if (WorkerStalled()) return;
   impl_->worker_.Call([&] {
     impl_->config_.max_frame_rate = frame_rate;
     impl_->input_frame_rate_ = std::min(impl_->input_frame_rate_, frame_rate);
@@ -1971,6 +2119,7 @@ void WmfVideoEncoder::UpdateCaptureFrameRateLimit(int frame_rate) {
 }
 
 int WmfVideoEncoder::SetInputFrameRate(int frame_rate) {
+  if (WorkerStalled()) return -1;
   if (frame_rate <= 0 || frame_rate > 240) return -1;
   return impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
@@ -1988,6 +2137,7 @@ int WmfVideoEncoder::SetInputFrameRate(int frame_rate) {
 }
 
 int WmfVideoEncoder::GetResolution(int* width, int* height) const {
+  if (WorkerStalled()) return -1;
   if (!width || !height) return -1;
   return impl_->worker_.Call([&] {
     if (impl_->fallback_) return impl_->fallback_->GetResolution(width, height);
@@ -1999,16 +2149,19 @@ int WmfVideoEncoder::GetResolution(int* width, int* height) const {
 }
 
 std::string WmfVideoEncoder::GetEncoderName() const {
-  return impl_->worker_.Call([&]() -> std::string {
-    if (impl_->fallback_) return impl_->fallback_->GetEncoderName();
-    const char* codec = impl_->CodecName();
-    if (impl_->capture_vendor_ == kIntelAdapterVendorId)
-      return std::string("Quick Sync (") + codec + ")";
-    if (impl_->capture_vendor_ == kAmdAdapterVendorId)
-      return std::string("AMD Media Foundation (") + codec + ", D3D11)";
-    return std::string("Media Foundation (") + codec + ", HW)";
-  });
+  if (auto name = std::atomic_load(&impl_->fallback_name_)) return *name;
+  const char* codec = impl_->CodecName();
+  if (impl_->capture_vendor_ == kIntelAdapterVendorId)
+    return std::string("Quick Sync (") + codec + ")";
+  if (impl_->capture_vendor_ == kAmdAdapterVendorId)
+    return std::string("AMD Media Foundation (") + codec + ", D3D11)";
+  return std::string("Media Foundation (") + codec + ", HW)";
 }
+
+bool WmfVideoEncoder::WorkerStalled() const {
+  return impl_->abandoned_.load();
+}
+
 bool WmfVideoEncoder::HasPersistentHevcTimeout() const {
   return impl_->hevc_timed_out_;
 }
