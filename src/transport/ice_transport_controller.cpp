@@ -369,8 +369,13 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
             return false;
           }
 
-          self->paced_bytes_.fetch_add(send_size + self->network_overhead_bytes_.load(),
-                                       std::memory_order_relaxed);
+          // Keepalives still need transport feedback, but must not restart
+          // the bulk idle timer. Probe and loss-recovery padding still count.
+          if (!packet->is_keepalive()) {
+            self->paced_bytes_.fetch_add(
+                send_size + self->network_overhead_bytes_.load(),
+                std::memory_order_relaxed);
+          }
           self->OnSentPacket(*packet, feedback_registration, pacing_info);
 
           if (packet->packet_type().has_value()) {

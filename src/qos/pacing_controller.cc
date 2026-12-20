@@ -444,6 +444,7 @@ void PacingController::ProcessPackets() {
       std::vector<std::unique_ptr<RtpPacketToSend>> keepalive_packets =
           packet_sender_->GeneratePadding(DataSize::Bytes(1));
       for (auto& packet : keepalive_packets) {
+        packet->set_is_keepalive(true);
         const auto size =
             DataSize::Bytes(packet->payload_size() + packet->padding_size());
         if (packet_sender_->SendPacket(std::move(packet), PacedPacketInfo()) !=
