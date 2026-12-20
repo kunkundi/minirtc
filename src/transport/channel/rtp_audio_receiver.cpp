@@ -56,11 +56,12 @@ void RtpAudioReceiver::InsertRtpPacket(RtpPacket& rtp_packet) {
     data += opus_red::kHeaderBytes;
     on_receive_data_(reinterpret_cast<const char*>(data), previous.bytes,
                      uint16_t(sequence - previous.distance),
-                     timestamp - previous.distance * opus_red::kFrameTicks);
+                     timestamp - previous.distance * opus_red::kFrameTicks,
+                     previous.distance);
     data += previous.bytes;
     size -= opus_red::kHeaderBytes + previous.bytes;
   }
-  on_receive_data_(reinterpret_cast<const char*>(data), size, sequence, timestamp);
+  on_receive_data_(reinterpret_cast<const char*>(data), size, sequence, timestamp, 0);
 }
 
 void RtpAudioReceiver::OnSenderReport(const SenderReport& sender_report) {

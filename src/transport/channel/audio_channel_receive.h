@@ -21,7 +21,7 @@ class AudioChannelReceive : public MediaChannel {
       const std::string& channel_name, uint32_t ssrc,
       std::shared_ptr<SystemClock> clock, std::shared_ptr<IceAgent> ice_agent,
       std::shared_ptr<IOStatistics> ice_io_statistics,
-      std::function<void(const char*, size_t, uint16_t, uint32_t)>
+      std::function<void(const char*, size_t, uint16_t, uint32_t, int)>
           on_receive_audio);
   virtual ~AudioChannelReceive();
 
@@ -46,7 +46,7 @@ class AudioChannelReceive : public MediaChannel {
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;
   std::unique_ptr<RtpAudioReceiver> rtp_audio_receiver_ = nullptr;
   bool red_enabled_ = false;
-  std::function<void(const char*, size_t, uint16_t, uint32_t)>
+  std::function<void(const char*, size_t, uint16_t, uint32_t, int)>
       on_receive_audio_ = nullptr;
 };
 }  // namespace minirtc

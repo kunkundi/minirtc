@@ -33,9 +33,10 @@ class AudioJitterBuffer {
   };
 
   // True transfers responsibility for scheduling the next drain to the
-  // caller. Even a long burst needs only one outstanding wakeup.
+  // caller. A positive distance identifies a redundant copy. Its arrival
+  // can preempt a pending loss timer, but never the media playout clock.
   bool Insert(const uint8_t* data, size_t size, uint16_t sequence,
-              uint32_t timestamp, int64_t now_us) {
+              uint32_t timestamp, int64_t now_us, int red_distance = 0) {
     if (!data || size == 0 || size > 1275) return false;
     std::lock_guard lock(mutex_);
     // A restarted sender can choose a new sequence behind the last one.
@@ -46,14 +47,21 @@ class AudioJitterBuffer {
       next_timestamp_.reset();
       last_hole_.reset();
       reorder_history_ = {};
+      red_until_us_ = 0;
       reset_ = true;
+    }
+    // Learn even from duplicates of already played originals. Do not infer
+    // RED from negotiation alone: the sender may suspend it for lack of rate.
+    if (red_distance > 0 && red_distance <= 5) {
+      red_wait_us_ = red_distance * kFrameUs + kReorderWaitUs;
+      red_until_us_ = now_us + 200000;
     }
     if (!next_sequence_) next_sequence_ = sequence;
     const auto distance = Distance(sequence);
     if (distance >= 0x8000) {
       // A packet that lost the race with concealment is still evidence of
       // reordering. Do not learn from duplicates of decoded packets.
-      if (last_hole_ && last_hole_->sequence == sequence &&
+      if (!red_distance && last_hole_ && last_hole_->sequence == sequence &&
           last_hole_->timestamp == timestamp) {
         ObserveReorder(now_us, last_hole_->expected_us);
         last_hole_.reset();
@@ -64,7 +72,7 @@ class AudioJitterBuffer {
         packets_.begin(), packets_.end(), distance,
         [this](const Packet& p, uint16_t d) { return Distance(p.sequence) < d; });
     if (pos != packets_.end() && pos->sequence == sequence) return false;
-    if (pos != packets_.end() && next_timestamp_ &&
+    if (!red_distance && pos != packets_.end() && next_timestamp_ &&
         timestamp == *next_timestamp_ + distance * kFrameTicks) {
       ObserveReorder(now_us, expected_arrival_us_ + distance * kFrameUs);
     }
@@ -73,7 +81,8 @@ class AudioJitterBuffer {
     last_arrival_us_ = now_us;
     packets_.insert(pos, Packet{sequence, timestamp, now_us, {data, data + size}});
     if (packets_.size() > kMaxPackets) DiscardOldest();
-    if (scheduled_) return false;
+    if (scheduled_ && !(waiting_for_hole_ && distance == 0)) return false;
+    waiting_for_hole_ = false;
     scheduled_ = true;
     return true;
   }
@@ -83,6 +92,7 @@ class AudioJitterBuffer {
   std::optional<Packet> Pop(int64_t now_us, int64_t* delay_us) {
     std::lock_guard lock(mutex_);
     *delay_us = 0;
+    waiting_for_hole_ = false;
     while (!packets_.empty() && now_us - packets_.front().arrival_us > kMaxAgeUs)
       DiscardOldest();
     if (packets_.empty()) {
@@ -112,12 +122,17 @@ class AudioJitterBuffer {
         // a whole new reorder window on a genuine loss.
         due = std::max(first + (already_late ? 0 : kReorderWaitUs),
                        std::min(expected_us + target, next_due_us_ + 3000));
+        // Anchor RED to the missing slot. Waiting a full RED distance after
+        // seeing a successor would charge the duration of a burst twice.
+        if (now_us < red_until_us_)
+          due = std::max(due, expected_us + red_wait_us_);
       }
       // Retain the delay already incurred by a burst while jitter persists.
       // An on-time stream, including its first packet, needs no prebuffer.
       due = std::max(due, std::min(next_due_us_, head.arrival_us + kMaxHoldUs));
     }
     if (due > now_us) {
+      waiting_for_hole_ = continuous && missing && now_us < red_until_us_;
       *delay_us = due - now_us;
       return std::nullopt;
     }
@@ -235,6 +250,9 @@ class AudioJitterBuffer {
   int64_t next_due_us_ = 0;
   int64_t expected_arrival_us_ = 0;
   bool reset_ = false;
+  int64_t red_wait_us_ = 0;
+  int64_t red_until_us_ = 0;
+  bool waiting_for_hole_ = false;
   bool scheduled_ = false;
 };
 

@@ -778,11 +778,11 @@ uint32_t IceTransportController::AddAudioReceiveChannel(
     std::weak_ptr<IceTransportController> weak_self = weak_from_this();
     context->transceiver = std::make_shared<AudioChannelReceive>(
         channel_name, ssrc, clock_, ice_agent_, ice_io_statistics_,
-        [this, weak_self, channel_name](const char* data, size_t size,
-                                        uint16_t sequence, uint32_t timestamp) {
+        [weak_self, channel_name](const char* data, size_t size, uint16_t sequence,
+                                  uint32_t timestamp, int red_distance) {
           if (auto self = weak_self.lock()) {
-            OnReceiveCompleteAudio(data, size, channel_name, sequence,
-                                   timestamp);
+            self->OnReceiveCompleteAudio(data, size, channel_name, sequence,
+                                         timestamp, red_distance);
           }
         });
     if (!context->transceiver) {
@@ -3254,7 +3254,7 @@ void IceTransportController::OnReceiveCompleteFrame(
 
 void IceTransportController::OnReceiveCompleteAudio(
     const char* data, size_t size, const std::string& channel_name,
-    uint16_t sequence, uint32_t timestamp) {
+    uint16_t sequence, uint32_t timestamp, int red_distance) {
   std::shared_lock lock(stream_receivers_mutex_);
   if (!is_running_.load() || !task_queue_audio_) return;
   auto it = stream_receivers_.find(channel_name);
@@ -3267,13 +3267,16 @@ void IceTransportController::OnReceiveCompleteAudio(
       !context->audio_jitter_buffer) return;
   if (context->audio_jitter_buffer->Insert(
           reinterpret_cast<const uint8_t*>(data), size, sequence, timestamp,
-          clock_->CurrentTimeUs())) {
+          clock_->CurrentTimeUs(), red_distance)) {
     task_queue_audio_->PostTask([this, context] { DrainAudio(context); });
   }
 }
 
 void IceTransportController::DrainAudio(
     const std::shared_ptr<StreamContext>& context) {
+  // Filling a pending hole can wake us before its timer. Invalidate that
+  // timer on this same serial queue so it cannot start another drain chain.
+  const auto generation = ++context->audio_drain_generation;
   // Destroy stops and joins this queue before releasing codecs or callbacks.
   const auto decoder = std::static_pointer_cast<AudioDecoder>(context->codec);
   const auto deliver = [this, &context](uint8_t* pcm, int bytes) {
@@ -3289,7 +3292,9 @@ void IceTransportController::DrainAudio(
     if (!packet) {
       if (delay_us > 0)
         task_queue_audio_->PostDelayedHighPrecisionTask(
-            [this, context] { DrainAudio(context); },
+            [this, context, generation] {
+              if (generation == context->audio_drain_generation) DrainAudio(context);
+            },
             std::chrono::microseconds(delay_us));
       return;
     }

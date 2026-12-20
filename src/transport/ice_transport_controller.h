@@ -168,7 +168,7 @@ class IceTransportController
 
   void OnReceiveCompleteAudio(const char* data, size_t size,
                               const std::string& channel_name,
-                              uint16_t sequence, uint32_t timestamp);
+                              uint16_t sequence, uint32_t timestamp, int red_distance);
   void OnReceiveCompleteData(const char* data, size_t size,
                              const std::string& channel_name);
 
@@ -310,6 +310,7 @@ class IceTransportController
     StreamDirection direction;
     MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentTypeSpeech;
     std::unique_ptr<AudioJitterBuffer> audio_jitter_buffer;
+    uint64_t audio_drain_generation = 0;  // Audio queue only.
     std::atomic<int64_t> audio_red_until_ms{0};
     std::atomic<int> audio_red_distance{1};
 
