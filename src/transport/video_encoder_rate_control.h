@@ -60,7 +60,8 @@ class VideoEncoderRateControl {
     bitrate_adjuster_.OnEncoderInput(now_ms);
   }
 
-  bool DropFrame(int64_t now_us, int max_frame_rate, bool keyframe_pending) {
+  bool DropFrame(int64_t now_us, int max_frame_rate, bool keyframe_pending,
+                 bool allow_delta_recovery = false) {
     if (last_capture_us_ < 0 || now_us < last_capture_us_ ||
         now_us - last_capture_us_ > 1000000) {
       Reset();
@@ -81,7 +82,9 @@ class VideoEncoderRateControl {
     last_dropper_input_us_ = now_us;
     frame_dropper_.SetRates(target_bitrate_bps_ / 1000.0, input_fps);
     frame_dropper_.Leak(input_fps);
-    if (frame_dropper_.DropFrame() && !keyframe_pending) {
+    if (frame_dropper_.DropFrame() && !keyframe_pending &&
+        !(allow_delta_recovery && cwnd_drop_interval_ == 0 &&
+          bitrate_adjuster_.CanResumeAfterDelta(now_us / 1000, target_bitrate_bps_))) {
       ++rate_dropped_frames_;
       bitrate_adjuster_.OnFrameOpportunity(now_us / 1000, true);
       return true;

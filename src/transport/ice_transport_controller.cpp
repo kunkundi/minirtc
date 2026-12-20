@@ -940,8 +940,18 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         context->video_rate_control.SetRates(media_config_.init_bitrate,
                                             media_config_.min_bitrate, 0);
       }
+      // Only live captures may resume a stalled AV1 desktop. Detail repeats
+      // use the ordinary dropper in EncodeDesktopDetail.
+      const bool allow_delta_recovery =
+          video_codec_type_ == VideoCodecType::AV1 &&
+          media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
+          media_config_.video_degradation_preference ==
+              MiniRtcVideoDegradationPreferenceBalanced &&
+          resolution_adapter_ && !context->resolution_upgrade_network_blocked &&
+          paced_sender_ && !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01;
       if (context->video_rate_control.DropFrame(
-              clock_->CurrentTimeUs(), admission_fps, keyframe_pending)) {
+              clock_->CurrentTimeUs(), admission_fps, keyframe_pending,
+              allow_delta_recovery)) {
         return 0;
       }
     }
