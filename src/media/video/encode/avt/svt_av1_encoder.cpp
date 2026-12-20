@@ -155,10 +155,30 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   // A reconfigured SVT instance starts a new coded sequence. Make the
   // requirement explicit and restart the periodic key-frame interval.
   applied_bitrate_ = target_bitrate_;
+  raise_since_ms_ = -1;
   force_idr_ = true;
   seq_ = 0;
 
   return 0;
+}
+
+bool SvtAv1Encoder::NeedsRateKeyFrame(int64_t now_ms) const {
+  const int64_t elapsed = now_ms - last_key_frame_ms_;
+  if (video_content_type_ != MiniRtcVideoContentTypeScreenContent)
+    return elapsed >= kMinBitrateKeyFrameIntervalMs;
+
+  // Do not turn every small allocation change into a desktop refresh.
+  // Honor significant cuts promptly. Admission still follows the lower
+  // budget between synchronization points.
+  if (target_bitrate_ <= applied_bitrate_ / 2) return elapsed >= 1000;
+  if (target_bitrate_ <= applied_bitrate_ - applied_bitrate_ / 10)
+    return elapsed >= kMinBitrateKeyFrameIntervalMs;
+
+  // Wait for sustained headroom before spending it on a new reference.
+  if (raise_since_ms_ < 0) return false;
+  const bool large_raise = target_bitrate_ >= 2 * applied_bitrate_;
+  return elapsed >= (large_raise ? kMinBitrateKeyFrameIntervalMs : 4000) &&
+         now_ms - raise_since_ms_ >= (large_raise ? 750 : 2000);
 }
 
 int SvtAv1Encoder::Encode(
@@ -219,8 +239,7 @@ int SvtAv1Encoder::Encode(
   EbPrivDataNode rate_event{RATE_CHANGE_EVENT, &rate_info, sizeof(rate_info),
                             nullptr};
   if (target_bitrate_ != applied_bitrate_ &&
-      (key_frame || clock_->CurrentTimeMs() - last_key_frame_ms_ >=
-                        kMinBitrateKeyFrameIntervalMs)) {
+      (key_frame || NeedsRateKeyFrame(clock_->CurrentTimeMs()))) {
     rate_info.target_bit_rate = target_bitrate_;
     input.p_app_private = &rate_event;
     key_frame = true;
@@ -233,7 +252,11 @@ int SvtAv1Encoder::Encode(
   }
 
   if (key_frame) {
+    if (applied_bitrate_ != target_bitrate_)
+      LOG_DEBUG("SVT-AV1 rate change at keyframe: previous_bps={} target_bps={}",
+                applied_bitrate_, target_bitrate_);
     applied_bitrate_ = target_bitrate_;
+    raise_since_ms_ = -1;
     last_key_frame_ms_ = clock_->CurrentTimeMs();
   }
   ++seq_;
@@ -300,6 +323,11 @@ int SvtAv1Encoder::SetTargetBitrate(int bitrate) {
   // An invalid rate event makes SVT end the stream. Reject it at the setter.
   if (target_bitrate <= 0 || target_bitrate > kMaxSvtBitrateBps) return -1;
   target_bitrate_ = target_bitrate;
+  if (target_bitrate_ < applied_bitrate_ + applied_bitrate_ / 4) {
+    raise_since_ms_ = -1;
+  } else if (raise_since_ms_ < 0) {
+    raise_since_ms_ = clock_->CurrentTimeMs();
+  }
   return 0;
 }
 

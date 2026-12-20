@@ -40,6 +40,7 @@ class SvtAv1Encoder : public MediaCodec {
 
  private:
   int Reconfigure(uint32_t frame_width, uint32_t frame_height);
+  bool NeedsRateKeyFrame(int64_t now_ms) const;
   void Release();
 
  private:
@@ -51,6 +52,7 @@ class SvtAv1Encoder : public MediaCodec {
   int target_bitrate_ = MINIRTC_AVERAGE_BITRATE;
   int applied_bitrate_ = 0;
   int64_t last_key_frame_ms_ = 0;
+  int64_t raise_since_ms_ = -1;
   int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   int max_payload_size_ = 1150;
   int max_fps_ = 60;
