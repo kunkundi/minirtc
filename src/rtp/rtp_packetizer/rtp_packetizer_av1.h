@@ -30,12 +30,13 @@ class RtpPacketizerAv1 : public RtpPacketizer {
   }
 
  private:
-  void SetAv1AggrHeader(int z, int y, int w, int n) {
+  void SetAv1AggrHeader(int z, int y, int w) {
     av1_aggr_header_ = 0;
     if (z) av1_aggr_header_ |= (1 << 7);
     if (y) av1_aggr_header_ |= (1 << 6);
     if (w) av1_aggr_header_ |= w << 4;
-    if (n) av1_aggr_header_ |= (1 << 3);
+    if (current_frame_is_key_frame_)
+      av1_aggr_header_ |= z ? rtp::kAv1KeyFrameContinuation : (1 << 3);
   }
 
  private:

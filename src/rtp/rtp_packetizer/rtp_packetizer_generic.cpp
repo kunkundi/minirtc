@@ -1,5 +1,7 @@
 #include "rtp_packetizer_generic.h"
 
+#include <algorithm>
+
 namespace minirtc {
 
 RtpPacketizerGeneric::RtpPacketizerGeneric(uint32_t ssrc, uint32_t payload_type)
@@ -22,18 +24,15 @@ RtpPacketizerGeneric::~RtpPacketizerGeneric() {}
 std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerGeneric::Build(
     uint8_t* payload, uint32_t payload_size, uint32_t rtp_timestamp,
     bool use_rtp_packet_to_send) {
-  uint32_t last_packet_size = payload_size % MAX_NALU_LEN;
-  uint32_t packet_num =
-      payload_size / MAX_NALU_LEN + (last_packet_size ? 1 : 0);
-
   std::vector<std::unique_ptr<RtpPacket>> rtp_packets;
 
-  for (uint32_t index = 0; index < packet_num; index++) {
+  for (uint32_t offset = 0; offset < payload_size;) {
+    const uint32_t bytes = std::min(max_payload_size_, payload_size - offset);
     version_ = kRtpVersion;
     has_padding_ = false;
     has_extension_ = HasAbsoluteSendTimeExtension();
     csrc_count_ = 0;
-    marker_ = index == packet_num - 1 ? 1 : 0;
+    marker_ = offset + bytes == payload_size;
     payload_type_ = rtp::PAYLOAD_TYPE(payload_type_);
     sequence_number_++;
     timestamp_ = rtp_timestamp;
@@ -68,13 +67,9 @@ std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerGeneric::Build(
       AppendAbsoluteSendTimeExtension(rtp_packet_frame_);
     }
 
-    if (index == packet_num - 1 && last_packet_size > 0) {
-      rtp_packet_frame_.insert(rtp_packet_frame_.end(), payload,
-                               payload + last_packet_size);
-    } else {
-      rtp_packet_frame_.insert(rtp_packet_frame_.end(), payload,
-                               payload + MAX_NALU_LEN);
-    }
+    rtp_packet_frame_.insert(rtp_packet_frame_.end(), payload + offset,
+                             payload + offset + bytes);
+    offset += bytes;
 
     if (use_rtp_packet_to_send) {
       std::unique_ptr<webrtc::RtpPacketToSend> rtp_packet =

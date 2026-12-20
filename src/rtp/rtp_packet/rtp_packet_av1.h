@@ -40,7 +40,9 @@ class RtpPacketAv1 : public RtpPacket {
     }
   }
 
-  bool IsKeyFrame() const { return n_ == 1; }
+  bool IsKeyFrame() const {
+    return n_ || (z_ && (av1_aggr_header_ & rtp::kAv1KeyFrameContinuation));
+  }
 
  private:
   uint8_t av1_aggr_header_ = 0;

@@ -139,14 +139,16 @@ std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerH264::BuildFua(
 
     rtp::FU_INDICATOR fu_indicator;
     fu_indicator.forbidden_bit = 0;
-    fu_indicator.nal_reference_idc = 0;
+    fu_indicator.nal_reference_idc = current_frame_is_key_frame_ ? 3 : 0;
     fu_indicator.nal_unit_type = rtp::NAL_UNIT_TYPE::FU_A;
 
     rtp::FU_HEADER fu_header;
     fu_header.start = index == 0 ? 1 : 0;
     fu_header.end = index == packet_num - 1 ? 1 : 0;
     fu_header.remain_bit = 0;
-    fu_header.nal_unit_type = rtp::NAL_UNIT_TYPE::FU_A;
+    // Native fragments carry a whole Annex B access unit. Repeat the IDR
+    // hint so recovery can recognize the frame before its first packet.
+    fu_header.nal_unit_type = current_frame_is_key_frame_ ? rtp::IDR : rtp::FU_A;
 
     rtp_packet_frame_.clear();
     rtp_packet_frame_.push_back((version_ << 6) | (has_padding_ << 5) |

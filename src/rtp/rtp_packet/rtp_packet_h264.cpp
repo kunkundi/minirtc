@@ -30,9 +30,10 @@ bool RtpPacketH264::GetFrameHeaderInfo() {
   fu_indicator_.nal_unit_type = frame_buffer[0 + offset] & 0x1F;
 
   if (rtp::NAL_UNIT_TYPE::NALU == fu_indicator_.nal_unit_type) {
+    if (PayloadSize() <= offset + 1) return false;
     add_offset_to_payload(1 + offset);
   } else if (rtp::NAL_UNIT_TYPE::FU_A == fu_indicator_.nal_unit_type) {
-    if (PayloadSize() <= offset + 1) {
+    if (PayloadSize() <= offset + 2) {
       return false;
     }
     fu_header_.start = (frame_buffer[1 + offset] >> 7) & 0x01;

@@ -48,7 +48,11 @@ typedef struct {
   uint8_t nal_unit_type : 5;
 } FU_HEADER;
 
-typedef enum { UNKNOWN = 0, NALU = 1, FU_A = 28, FU_B = 29 } NAL_UNIT_TYPE;
+typedef enum { UNKNOWN = 0, NALU = 1, IDR = 5, FU_A = 28, FU_B = 29 } NAL_UNIT_TYPE;
+
+// MiniRTC's native AV1 framing uses the low bit on continuation packets
+// as a recovery hint. The N bit still only marks the first packet.
+constexpr uint8_t kAv1KeyFrameContinuation = 0x01;
 
 // Native video frames must fit the receiver's sequence-number window.
 constexpr uint32_t kMaxVideoPacketsPerFrame = 4096;
