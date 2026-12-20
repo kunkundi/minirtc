@@ -2126,6 +2126,15 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     const int required_fps = VideoAdaptationPolicy::RequiredUpgradeFrameRate(
         minimum_upgrade_frame_rate, balanced_screen_content, probe_capture_samples,
         probe_duration_ms);
+    // Starting a new AV1 sequence can delay one queued input. Exclude that
+    // sample from the fast trial's p95 veto but keep all sustained checks.
+    const bool isolated_av1_setup_delay =
+        balanced_screen_content && video_codec_type_ == VideoCodecType::AV1 &&
+        measurement_started && late_frames == 1 &&
+        first_late_ms >= context->resolution_upgrade_probe_measurement_started_ms &&
+        first_late_ms - context->resolution_upgrade_probe_measurement_started_ms <=
+            kCriticalQueueBacklogSustainMs &&
+        !frame_health.encode_queue_drop_high;
     const bool probe_backlogged =
         (h264_screen && (sustained_high_pacer_rejection || sustained_high_encode_queue_drop)) ||
         (required_fps < minimum_upgrade_frame_rate && sustained_encode_backlog) ||
@@ -2134,7 +2143,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         // timer; inspect its full queue window before accepting the new size.
         (context->resolution_upgrade_probe_fast &&
          probe_duration_ms >= kUpgradeProbeMinDurationMs &&
-         severe_queue_pressure) ||
+         severe_queue_pressure && !isolated_av1_setup_delay) ||
         (startup_critical_encode_backlog &&
          probe_duration_ms >= downgrade_cooldown_ms);
     const bool insufficient_capture =
