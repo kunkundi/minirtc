@@ -364,6 +364,7 @@ void PacedSender::FlushDeferredRtx() {
     const size_t bytes = packet.size() + 64;
     std::optional<RtxDropReason> reason;
     if (!transport_ready_) reason = RtxDropReason::kNotReady;
+    else if (packet.rtx_cancelled()) reason = RtxDropReason::kSuperseded;
     else if (rtx_congested_) reason = RtxDropReason::kCongested;
     else if (rtx_budget_bps_ == 0) reason = RtxDropReason::kBudget;
     else if (ShouldDropVideoPacket(packet)) reason = VideoRtxDropReason(packet);
@@ -614,6 +615,7 @@ void PacedSender::EnqueuePacketOnQueue(
   if (packet->packet_type() == webrtc::RtpPacketMediaType::kRetransmission) {
     std::optional<RtxDropReason> reason;
     if (!transport_ready_) reason = RtxDropReason::kNotReady;
+    else if (packet->rtx_cancelled()) reason = RtxDropReason::kSuperseded;
     else if (rtx_congested_) reason = RtxDropReason::kCongested;
     else if (RtxExpired(*packet)) reason = RtxDropReason::kExpired;
     else if (rtx_budget_bps_ == 0) reason = RtxDropReason::kBudget;

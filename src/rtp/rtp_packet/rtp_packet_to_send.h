@@ -19,6 +19,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -37,6 +39,11 @@ namespace minirtc {
 class RtpPacket;
 
 namespace webrtc {
+struct VideoPacketAck {
+  uint16_t rtp_sequence;
+  int64_t transport_sequence;
+};
+
 // Class to hold rtp packet with metadata for sender side.
 // The metadata is not send over the wire, but packet sender may use it to
 // create rtp header extensions or other data that is sent over the wire.
@@ -170,6 +177,15 @@ class RtpPacketToSend : public minirtc::RtpPacket {
   bool send_as_ect1() const { return send_as_ect1_; }
   void set_send_as_ect1() { send_as_ect1_ = true; }
 
+  // Allocated only for pending retransmissions. The original can be
+  // acknowledged while this copy waits in a deferred or pacing queue.
+  void set_rtx_cancellation(std::shared_ptr<std::atomic<bool>> cancelled) {
+    rtx_cancelled_ = std::move(cancelled);
+  }
+  bool rtx_cancelled() const {
+    return rtx_cancelled_ && rtx_cancelled_->load(std::memory_order_relaxed);
+  }
+
   void set_stream_name(const std::string& stream_name) {
     stream_name_ = stream_name;
   }
@@ -181,6 +197,7 @@ class RtpPacketToSend : public minirtc::RtpPacket {
   std::optional<OriginalType> original_packet_type_;
   std::optional<uint32_t> original_ssrc_;
   std::optional<int64_t> transport_sequence_number_;
+  std::shared_ptr<std::atomic<bool>> rtx_cancelled_;
   bool allow_retransmission_ = false;
   std::optional<uint16_t> retransmitted_sequence_number_;
   rtc::scoped_refptr<rtc::RefCountedBase> additional_data_;

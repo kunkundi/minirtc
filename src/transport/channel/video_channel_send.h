@@ -47,6 +47,7 @@ class VideoChannelSend : public MediaChannel {
   void OnReceiveNack(
       const std::vector<uint16_t>& nack_sequence_numbers) override;
 
+  void OnPacketsAcknowledged(std::vector<webrtc::VideoPacketAck> acks);
   void OnRttUpdate(int64_t rtt_ms) override;
 
   std::vector<std::unique_ptr<RtpPacket>> GeneratePadding(

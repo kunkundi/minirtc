@@ -9,7 +9,6 @@ RtpPacketHistory::StoredPacket::StoredPacket(
     std::unique_ptr<webrtc::RtpPacketToSend> packet,
     webrtc::Timestamp send_time)
     : packet_(std::move(packet)),
-      pending_transmission_(false),
       send_time_(send_time),
       times_retransmitted_(0) {}
 
@@ -139,10 +138,22 @@ RtpPacketHistory::GetPacketAndMarkAsPending(
   std::unique_ptr<webrtc::RtpPacketToSend> encapsulated_packet =
       encapsulate(*packet->packet_);
   if (encapsulated_packet) {
-    packet->pending_transmission_ = true;
+    packet->pending_transmission_ = std::make_shared<std::atomic<bool>>(false);
+    encapsulated_packet->set_rtx_cancellation(packet->pending_transmission_);
   }
 
   return encapsulated_packet;
+}
+
+void RtpPacketHistory::CullAcknowledgedPacket(const webrtc::VideoPacketAck& ack) {
+  auto* packet = GetStoredPacket(ack.rtp_sequence);
+  // The 16-bit RTP sequence can be reused before an ACK task runs.
+  if (!packet ||
+      packet->packet_->transport_sequence_number() != ack.transport_sequence)
+    return;
+  if (packet->pending_transmission_)
+    packet->pending_transmission_->store(true, std::memory_order_relaxed);
+  RemovePacket(GetPacketIndex(ack.rtp_sequence));
 }
 
 void RtpPacketHistory::MarkPacketAsSent(uint16_t sequence_number) {
@@ -154,7 +165,7 @@ void RtpPacketHistory::MarkPacketAsSent(uint16_t sequence_number) {
   // Update send-time, mark as no longer in pacer queue, and increment
   // transmission count.
   packet->set_send_time(clock_->CurrentTime());
-  packet->pending_transmission_ = false;
+  packet->pending_transmission_.reset();
   packet->IncrementTimesRetransmitted();
 }
 
@@ -167,7 +178,7 @@ void RtpPacketHistory::MarkPacketAsAborted(uint16_t sequence_number) {
   // The retransmission never reached the transport. Allow a later NACK to
   // create a fresh RTX packet without counting this attempt or delaying it by
   // an RTT.
-  packet->pending_transmission_ = false;
+  packet->pending_transmission_.reset();
 }
 
 bool RtpPacketHistory::VerifyRtt(

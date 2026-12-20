@@ -47,6 +47,7 @@ struct PacketFeedback {
 
   bool in_flight = false;
   bool reported_lost = false;
+  std::optional<int64_t> video_transport_sequence;
   uint32_t ssrc = 0;
   uint16_t rtp_sequence_number = 0;
 };
@@ -85,9 +86,10 @@ class TransportFeedbackAdapter {
   std::optional<SentPacket> ProcessSentPacket(
       const rtc::SentPacket& sent_packet);
 
+  using VideoAcks = std::map<uint32_t, std::vector<VideoPacketAck>>;
   std::optional<TransportPacketsFeedback> ProcessCongestionControlFeedback(
       const rtcp::CongestionControlFeedback& feedback,
-      Timestamp feedback_receive_time);
+      Timestamp feedback_receive_time, VideoAcks* video_acks = nullptr);
 
   // Each call denotes a newly selected ICE pair, including direct -> direct.
   uint64_t SetNetworkRoute(const rtc::NetworkRoute& network_route);
