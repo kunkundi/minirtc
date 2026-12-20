@@ -30,15 +30,16 @@ DataChannelSend::~DataChannelSend() { Destroy(); }
 DataChannelSend::DataChannelSend(
     TaskQueue& data_queue, const std::string& channel_name,
     std::shared_ptr<IceAgent> ice_agent,
-    std::shared_ptr<IOStatistics> ice_io_statistics, bool use_reliable)
+    std::shared_ptr<IOStatistics> ice_io_statistics, bool use_reliable,
+    std::shared_ptr<BulkPacer> bulk_pacer)
     : data_queue_(data_queue),
       channel_name_(channel_name),
       use_reliable_(use_reliable),
       bulk_(use_reliable && IsBulkDataChannel(channel_name)),
       ice_agent_(ice_agent),
       ice_io_statistics_(ice_io_statistics),
-      rtp_data_sender_(
-          std::make_shared<RtpDataSender>(data_queue, ice_io_statistics, bulk_)) {}
+      rtp_data_sender_(std::make_shared<RtpDataSender>(
+          data_queue, ice_io_statistics, bulk_, std::move(bulk_pacer))) {}
 
 void DataChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                  std::shared_ptr<PacedSender> packet_sender) {
@@ -247,7 +248,7 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
     // Leave room for interactive traffic and use smaller probes after a cut.
     bulk_startup_ = false;
     bulk_rate_ = std::clamp<uint64_t>(rate * 85 / 100, 64 * 1024, bulk_rate_);
-  } else if (kcp_->nsnd_que) {
+  } else if (!bulk_paused_ && kcp_->nsnd_que) {
     // Grow only on demonstrated delivery. A short RTT alone says nothing
     // about capacity, particularly on a bandwidth-limited local link.
     const unsigned gain = bulk_startup_ ? (rtt < 10 ? 150 : 130) : 106;
@@ -259,13 +260,16 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
 void DataChannelSend::FlushBulkLocked(uint32_t now) {
   const auto allowance = rtp_data_sender_->BulkAllowance(bulk_rate_, kcp_->mtu);
   if (!allowance) return;
+  bulk_paused_ = *allowance == 0;
+  // A zero allowance still services KCP timers for outstanding segments.
+  if (bulk_paused_ && !kcp_->nsnd_buf) return;
   // Start KCP's retransmission clock close to the actual socket send. Leave
   // excess new segments in snd_queue, where their RTO has not started yet.
   const uint32_t flight = kcp_->snd_nxt - kcp_->snd_una;
-  kcp_->snd_wnd = std::min<size_t>(kBulkWindowSegments, flight + allowance);
+  kcp_->snd_wnd = std::min<size_t>(kBulkWindowSegments, flight + *allowance);
   if (!kcp_->updated || static_cast<int32_t>(now - kcp_->ts_flush) >= 0) {
     ikcp_update(kcp_, now);
-  } else if (kcp_->nsnd_que) {
+  } else if (!bulk_paused_ && kcp_->nsnd_que) {
     kcp_->current = now;
     ikcp_flush(kcp_);
   }
@@ -278,7 +282,7 @@ void DataChannelSend::ScheduleUpdateLocked(uint32_t now) {
   if (bulk_) {
     const uint32_t window = std::min<uint32_t>(kBulkWindowSegments, kcp_->rmt_wnd);
     const uint32_t flight = kcp_->snd_nxt - kcp_->snd_una;
-    delay = kcp_->nsnd_que && flight < window ? 1 : 10;
+    delay = !bulk_paused_ && kcp_->nsnd_que && flight < window ? 1 : 10;
   } else {
     delay = static_cast<int32_t>(ikcp_check(kcp_, now) - now);
   }
