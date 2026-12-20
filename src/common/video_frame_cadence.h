@@ -7,7 +7,6 @@
 #ifndef _VIDEO_FRAME_CADENCE_H_
 #define _VIDEO_FRAME_CADENCE_H_
 
-#include <algorithm>
 #include <cstdint>
 
 namespace minirtc {
@@ -18,18 +17,18 @@ class VideoFrameCadence {
  public:
   bool Accept(int64_t now_us, int frame_rate) {
     const int64_t interval_us = 1000000 / frame_rate;
-    // On recovery from 5 fps the old deadline can still be 200 ms away.
-    // Rebase on the last admitted frame so switching rates cannot cause a burst.
-    const int64_t due_us = interval_us < last_interval_us_
+    // Rebase a rate change on the last admitted frame in both directions.
+    const int64_t due_us = last_interval_us_ && interval_us != last_interval_us_
                                ? last_frame_us_ + interval_us
                                : next_frame_us_;
-    if (now_us + 1000 < due_us) return false;
+    if (now_us + 1000 < due_us || (last_interval_us_ && now_us <= last_frame_us_))
+      return false;
     last_frame_us_ = now_us;
     last_interval_us_ = interval_us;
-    next_frame_us_ =
-        due_us == 0
-            ? now_us + interval_us
-            : std::max(due_us + interval_us, now_us + interval_us / 2);
+    // A 30 fps source feeding a 24 fps sink can arrive 3/4 of a period
+    // late. Preserve the phase unless a whole output slot was missed.
+    next_frame_us_ = (due_us == 0 || now_us - due_us >= interval_us
+                          ? now_us : due_us) + interval_us;
     return true;
   }
 

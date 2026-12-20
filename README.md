@@ -46,9 +46,11 @@ Native output varies by backend: CPU NV12, CUDA NV12, Apple `CVPixelBuffer`, or 
 
 ### Windows Media Foundation encoder buffering
 
-Intel Quick Sync uses the driver's buffer size for H.264 and H.265 screen sharing. If the driver rejects a live bitrate change with `S_FALSE`, MiniRTC coalesces requests and applies the new bitrate between frames, then resumes with a keyframe.
+When sharing a desktop through Intel Quick Sync HEVC, each encoder uses its own D3D11 device on the capture adapter. It opens the shared NV12 texture only for the copy into its input surface. This keeps encoder restarts from invalidating the capture pool's keyed mutexes. MiniRTC clears the sample QP before Quick Sync reuses the sample. HEVC adaptation uses only whole-frame average QP.
 
-In quality-priority mode, Quick Sync keeps more detail per picture by reducing the encoding frame rate when bandwidth is tight for the selected resolution. For HEVC, a threefold bitrate increase or decrease refreshes the keyframe budget. While the driver prepares the new HEVC stream, the current stream keeps sending frames and spaces them farther apart if bandwidth falls. It raises the frame rate again as bandwidth and input cadence permit, up to the requested capture rate. In balanced mode, Quick Sync HEVC keeps a higher frame rate under pressure. Native HEVC connections at High quality budget more pixels for desktop text and can send a larger recovery keyframe when the pacing queue has room.
+Quick Sync uses the driver's H.264 buffer size. For HEVC, MiniRTC can request a larger buffer at very low bitrates or limit the initial keyframe burst at high bitrates. If startup fails, it retries with the driver default. When the driver rejects live bitrate changes with `S_FALSE`, MiniRTC coalesces requests and accounts for the cost of a new keyframe before restarting.
+
+Quality-priority mode lowers the encoding frame rate to preserve detail when bandwidth is tight. Balanced mode favors a higher frame rate and waits 500 ms before acting on a transient change in the bitrate-based frame rate limit. In either mode, a target bitrate at least three times the opening rate or at most half that rate can trigger background preparation of a new HEVC stream. While the new stream starts, MiniRTC can space out frames or briefly defer a costly keyframe. Native HEVC connections at High quality budget more pixels for desktop text and can send a larger recovery keyframe when the pacing queue has room.
 
 For other screen encoders, set the following variables before starting the process to tune `CODECAPI_AVEncCommonBufferSize` independently of the average bitrate and packet admission.
 

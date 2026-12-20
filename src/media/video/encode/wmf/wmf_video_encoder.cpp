@@ -141,6 +141,7 @@ bool ValidConfig(const MediaCodecConfig& config) {
 
 // Resources that must move together when adopting a prepared HEVC stream.
 struct WmfTransform {
+  ComPtr<ID3D11Device> encoder_device_;
   ComPtr<IMFDXGIDeviceManager> device_manager_;
   ComPtr<IMFVideoSampleAllocatorEx> surface_allocator_;
   ComPtr<IMFTransform> encoder_;
@@ -150,6 +151,8 @@ struct WmfTransform {
   ComPtr<ICodecAPI> api_;
   DWORD input_id_ = 0, output_id_ = 0;
   unsigned input_credit_ = 0;
+  bool buffer_initialization_write_attempted_ = false;
+  bool sample_qp_disabled_ = false;
 };
 }  // namespace
 
@@ -174,6 +177,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     wmf::ShutdownTransform(encoder_);
     surface_allocator_.Reset();
     device_manager_.Reset();
+    encoder_device_.Reset();
     input_credit_ = 0;
     for (auto& header : parameter_sets_) header.clear();
     parser_.Reset();
@@ -186,6 +190,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     last_buffer_request_bitrate_ = 0;
     opening_bitrate_ = config_.init_bitrate;
     buffer_initialization_write_attempted_ = false;
+    sample_qp_disabled_ = false;
     buffer_control_requested_ = false;
     force_idr_ = true;
     sample_clock_.Reset();
@@ -441,8 +446,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
     quick_sync_desktop_ = is_quick_sync && screen_content &&
         (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265);
-    // Intel AVC can truncate large frames and HEVC can reject them with a
-    // fixed startup HRD buffer. Let the driver size it as the bitrate changes.
+    // Avoid dynamic HRD limits on Intel. They can truncate AVC or reject
+    // an entire HEVC picture. HEVC uses a static allowance below.
     buffer_control_requested_ = configure_buffer && buffer_duration_ms_ > 0 &&
         screen_content && !quick_sync_desktop_;
     if (!buffer_control_requested_) burst_control_.Reset(0);
@@ -477,6 +482,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       if (SUCCEEDED(hr)) hr = encoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
           reinterpret_cast<ULONG_PTR>(device_manager_.Get()));
       if (FAILED(hr)) return hr;
+      encoder_device_ = encoder_device;
     }
     DWORD inputs = 0, outputs = 0;
     hr = encoder_->GetStreamCount(&inputs, &outputs);
@@ -509,10 +515,10 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (applied_tuning && quick_sync_desktop_) {
       switch (config_.video_degradation_preference) {
         case MiniRtcVideoDegradationPreferenceMaintainResolution:
-          quality_vs_speed = 100;
+          quality_vs_speed = 70;
           break;
         case MiniRtcVideoDegradationPreferenceBalanced:
-          quality_vs_speed = codec_ == VideoCodecType::H265 ? 75 : 50;
+          quality_vs_speed = 50;
           break;
         case MiniRtcVideoDegradationPreferenceMaintainFrameRate:
           break;
@@ -596,6 +602,27 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     hr = SetUint(api_.Get(), CODECAPI_AVEncCommonMeanBitRate,
                  config_.init_bitrate);
     if (FAILED(hr)) return hr;
+    // At very low rates the Intel HEVC default HRD can reject even a
+    // maximum-QP desktop IDR (MEError on every open). Reserve half a bit
+    // per pixel for that picture without raising the media target.
+    // At high rates a new stream can spend most of a second's budget on
+    // the IDR and its first delta. Limit that burst at negotiation time,
+    // keeping the same per-pixel minimum and the driver-default retry.
+    const int pixels = config_.init_width * config_.init_height;
+    const bool limit_refresh =
+        (IsFixedSizeDesktop() || preference == MiniRtcVideoDegradationPreferenceBalanced) &&
+        config_.init_bitrate >= pixels;
+    if (configure_buffer && quick_sync_desktop_ && codec_ == VideoCodecType::H265 &&
+        (4LL * config_.init_bitrate < pixels || limit_refresh)) {
+      constexpr int64_t kRefreshBufferMs = 480;
+      const int bytes = std::max(pixels / 16, static_cast<int>(
+          kRefreshBufferMs * config_.init_bitrate / 8000));
+      const auto status = SetUint(api_.Get(), CODECAPI_AVEncCommonBufferSize,
+                                  bytes);
+      buffer_initialization_write_attempted_ = status == S_OK;
+      LOG_DEBUG("Quick Sync HEVC IDR allowance: bytes={} bitrate={} status=0x{:08x}",
+                bytes, config_.init_bitrate, static_cast<uint32_t>(status));
+    }
     ConfigureBufferControl("types_ready", true);
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     if (FAILED(hr)) return hr;
@@ -641,6 +668,11 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   void StartCadence(int bitrate, int fps) {
     streaming_bitrate_ = bitrate;
     streaming_fps_ = candidate_fps_ = fps;
+    rate_change_since_ms_ = -1;
+    last_keyframe_ms_ = -1;
+    last_keyframe_bytes_ = 0;
+    delta_bytes_since_keyframe_ = 0;
+    recent_delta_sizes_ = {};
     quality_cadence_ = {};
     last_fps_hint_ms_ = -1;
     recovery_frames_ = 0;
@@ -654,7 +686,23 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   HRESULT OpenCandidate(const wmf::EncoderCandidate& candidate) {
     auto* activation = candidate.activation.Get();
     ComPtr<ID3D11Device> encoder_device = capture_device_;
-    if (candidate.adapter) {
+    if (capture_vendor_ == kIntelAdapterVendorId &&
+        codec_ == VideoCodecType::H265 &&
+        config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
+      // Starting or restarting a Quick Sync HEVC MFT on the capture device
+      // can invalidate the capture pool's keyed mutexes. Each transform gets
+      // its own device on the same adapter, including a prepared replacement.
+      ComPtr<IDXGIDevice> dxgi_device;
+      ComPtr<IDXGIAdapter> adapter;
+      HRESULT hr = capture_device_.As(&dxgi_device);
+      if (SUCCEEDED(hr)) hr = dxgi_device->GetAdapter(&adapter);
+      if (FAILED(hr)) return hr;
+      hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                             D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                             D3D11_SDK_VERSION, encoder_device.ReleaseAndGetAddressOf(),
+                             nullptr, nullptr);
+      if (FAILED(hr)) return hr;
+    } else if (candidate.adapter) {
       const HRESULT hr = D3D11CreateDevice(candidate.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
           nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
           &encoder_device, nullptr, nullptr);
@@ -858,6 +906,15 @@ class WmfVideoEncoder::Impl : public WmfTransform {
                               [](const auto& nalu) { return nalu.type <= 31; }))
       return S_FALSE;  // Parameter sets can precede the coded picture.
     if (force_idr_ && !key) return MF_E_INVALID_STREAM_DATA;
+    if (quick_sync_desktop_ && hevc && nalus.back().type <= 31) {
+      // Intel CBR can fill the rest of a small desktop access unit with
+      // Annex B trailing_zero_8bits. Sending those as slice fragments costs
+      // both airtime and repairs. Keep the payload and short suffix intact.
+      const size_t slice = nalus.back().offset;
+      size_t end = bytes.size();
+      while (end > slice + 3 && bytes[end - 1] == 0) --end;
+      if (bytes.size() - end >= 16) bytes.resize(end + 2);
+    }
     const int count = hevc ? 3 : 2;
     if (key && present != (1u << count) - 1) {
       ComPtr<IMFMediaType> type;
@@ -883,8 +940,26 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     return S_OK;
   }
 
+  std::optional<int> ReadSampleQp(IMFSample* sample) {
+    if (sample_qp_disabled_) return std::nullopt;
+    UINT64 value = 0;
+    const HRESULT hr = sample->GetUINT64(MFSampleExtension_VideoEncodeQP, &value);
+    // Quick Sync reuses output samples and can leave an existing QP
+    // untouched. Consume only this attribute before returning the sample
+    // to the pool. If cleanup fails, later values on this MFT may be stale.
+    if (quick_sync_desktop_ && hr != MF_E_ATTRIBUTENOTFOUND &&
+        sample->DeleteItem(MFSampleExtension_VideoEncodeQP) != S_OK) {
+      sample_qp_disabled_ = true;
+      return std::nullopt;
+    }
+    if (hr != S_OK || value > 51) return std::nullopt;
+    return static_cast<int>(value);
+  }
+
   HRESULT ReadFrame(IMFSample* sample, const RawFrame& raw,
                     std::vector<EncodedFrame>& frames) {
+    // Clear the attribute even when only parameter sets are returned.
+    auto qp = quick_sync_desktop_ ? ReadSampleQp(sample) : std::nullopt;
     std::vector<uint8_t> bytes;
     HRESULT hr = wmf::ReadBytes(sample, bytes);
     if (FAILED(hr)) return hr;
@@ -899,18 +974,33 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     frame.SetEncodedTimestamp(clock_->CurrentTime());
     if (codec_ == VideoCodecType::H264) {
       parser_.ParseBitstream(bytes.data(), bytes.size());
-      if (const auto qp = parser_.GetLastSliceQp())
-        frame.SetQp(*qp, 0, 51, false);
+      if (const auto slice_qp = parser_.GetLastSliceQp())
+        qp = slice_qp;
+      else if (!quick_sync_desktop_)
+        qp = ReadSampleQp(sample);
     }
+    if (qp) frame.SetQp(*qp, 0, 51, false);
     frames.push_back(std::move(frame));
+    if (key) {
+      last_keyframe_ms_ = clock_->CurrentTimeMs();
+      last_keyframe_bytes_ = bytes.size();
+      delta_bytes_since_keyframe_ = 0;
+      recent_delta_sizes_ = {};
+    } else {
+      delta_bytes_since_keyframe_ += bytes.size();
+      if (quick_sync_desktop_ && codec_ == VideoCodecType::H265)
+        last_delta_ms_ = clock_->CurrentTimeMs();
+      recent_delta_sizes_ = {bytes.size(), recent_delta_sizes_[0],
+                             recent_delta_sizes_[1]};
+    }
     if (buffer_control_requested_)
       ObserveBufferSize(config_.init_bitrate, key);
     force_idr_ = false;
     return S_OK;
   }
 
-  // Give the asynchronous MFT its own pooled surface so the capture slot can
-  // immediately be reused or read by another viewer. Both devices are identical.
+  // Give the asynchronous MFT a private surface so the capture slot can be
+  // reused or read by another viewer immediately after the copy.
   HRESULT CreateSurfaceSample(const RawFrame& raw, LONGLONG time, LONGLONG duration,
                               ComPtr<IMFSample>& sample) {
     HRESULT hr = surface_allocator_->AllocateSample(&sample);
@@ -927,11 +1017,11 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     target->GetDesc(&target_desc);
     ComPtr<ID3D11Device> target_device;
     target->GetDevice(&target_device);
-    if (target_device.Get() != capture_device_.Get() ||
+    if (target_device.Get() != encoder_device_.Get() ||
         target_desc.Format != DXGI_FORMAT_NV12 || target_desc.Width < raw.Width() ||
         target_desc.Height < raw.Height()) return E_INVALIDARG;
     ComPtr<ID3D11DeviceContext> context;
-    capture_device_->GetImmediateContext(&context);
+    target_device->GetImmediateContext(&context);
     if (const auto* native = raw.NativeFrame()) {
       if (native->type != MiniRtcNativeVideoFrameD3D11Nv12) return E_INVALIDARG;
       auto* texture = static_cast<ID3D11Texture2D*>(native->payload.d3d11_nv12.texture);
@@ -941,6 +1031,15 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       texture->GetDesc(&desc);
       if (device.Get() != capture_device_.Get() || desc.Format != DXGI_FORMAT_NV12 ||
           desc.Width != raw.Width() || desc.Height != raw.Height()) return E_INVALIDARG;
+      // Import only while the source frame owns the slot. No capture texture
+      // stays open on this device while the MFT is restarted or shut down.
+      ComPtr<ID3D11Texture2D> imported;
+      if (target_device.Get() != device.Get()) {
+        hr = target_device->OpenSharedResource(native->payload.d3d11_nv12.shared_handle,
+                                                IID_PPV_ARGS(&imported));
+        if (FAILED(hr)) return hr;
+        texture = imported.Get();
+      }
       ComPtr<IDXGIKeyedMutex> mutex;
       hr = texture->QueryInterface(IID_PPV_ARGS(&mutex));
       if (FAILED(hr)) return hr;
@@ -956,24 +1055,118 @@ class WmfVideoEncoder::Impl : public WmfTransform {
                                  time, duration, sample);
       context->UpdateSubresource(target.Get(), index, nullptr, raw.Buffer(), raw.Width(), 0);
     }
-    hr = capture_device_->GetDeviceRemovedReason();
+    hr = target_device->GetDeviceRemovedReason();
     if (SUCCEEDED(hr)) hr = buffer->SetCurrentLength(static_cast<DWORD>(raw.Width() * raw.Height() * 3 / 2));
     if (SUCCEEDED(hr)) hr = sample->SetSampleTime(time);
     return SUCCEEDED(hr) ? sample->SetSampleDuration(duration) : hr;
   }
 
-  bool ShouldRestartForBitrate() const {
-    if (!bitrate_read_only_ || config_.init_bitrate == streaming_bitrate_)
-      return false;
-    const int64_t now = clock_->CurrentTimeMs();
+  bool IsFixedSizeDesktop() const {
+    return quick_sync_desktop_ && codec_ == VideoCodecType::H265 &&
+           config_.video_degradation_preference ==
+               MiniRtcVideoDegradationPreferenceMaintainResolution;
+  }
+
+  bool HasDesktopDeltas() const {
+    return quick_sync_desktop_ && codec_ == VideoCodecType::H265 &&
+           recent_delta_sizes_.back() != 0;
+  }
+
+  bool RecentDeltasFit(int bitrate, int fps) const {
+    if (!HasDesktopDeltas() || bitrate <= 0 || fps <= 0) return false;
+    const size_t peak = *std::max_element(recent_delta_sizes_.begin(),
+                                          recent_delta_sizes_.end());
+    return peak <= static_cast<size_t>(bitrate / (10 * fps));
+  }
+
+  bool CanKeepDesktopReference() const {
     const int64_t target = config_.init_bitrate;
-    // Each restart costs an IDR. Coalesce estimates between frames and react
-    // sooner to a bandwidth collapse than to an increase or minor drift.
-    const int interval_ms = target * 2 <= streaming_bitrate_ ? 500 : 2000;
-    if (last_rate_restart_ms_ >= 0 && now - last_rate_restart_ms_ < interval_ms)
+    if (!bitrate_read_only_ || !IsFixedSizeDesktop() || !HasDesktopDeltas() ||
+        target <= 0 || target >= streaming_bitrate_ || force_idr_ ||
+        sequence_ % config_.key_frame_interval == 0)
       return false;
-    return std::abs(target - streaming_bitrate_) * 4 >= streaming_bitrate_ ||
-           force_idr_ || now - last_rate_change_ms_ >= 5000;
+    // Even a small IDR can be followed by a large first delta. For a
+    // moderate cut, keep the stream if it still fits at its current fps.
+    if (last_keyframe_bytes_ * 40 < target)
+      return 2 * target > streaming_bitrate_ &&
+             RecentDeltasFit(config_.init_bitrate, streaming_fps_);
+    // A rate or cadence change on this MFT costs an IDR. If that costs at
+    // least one 5 fps interval, let admission react to the new budget first.
+    // Charge a single region refresh once. Normally leave 25% headroom at
+    // the admission floor. Never use this to raise fps.
+    const int64_t bytes = recent_delta_sizes_[0] + recent_delta_sizes_[1] +
+                          recent_delta_sizes_[2];
+    if (bytes * 8000 <= 450 * target) return true;
+    // One region update can dominate the last three pictures. It must
+    // fit the delta assembly window, the other two must fit in half a
+    // second and an IDR must cost at least twice as much as all three.
+    const int64_t peak =
+        *std::max_element(recent_delta_sizes_.begin(), recent_delta_sizes_.end());
+    return peak * 8000 <= 1500 * target && (bytes - peak) * 8000 <= 500 * target &&
+           bytes * 2 <= last_keyframe_bytes_;
+  }
+
+  bool ShouldRestartForBitrate(bool keep_reference) {
+    if (!bitrate_read_only_) return false;
+    const int64_t target = config_.init_bitrate;
+    const int64_t now = clock_->CurrentTimeMs();
+    const bool increasing = target > streaming_bitrate_;
+    const bool material = increasing ? target * 2 >= 3LL * streaming_bitrate_
+                                     : target * 4 <= 3LL * streaming_bitrate_;
+    // A large drop during an upshift can still leave the estimate well
+    // above the running rate. Reconfirm the new budget before opening
+    // another desktop stream. Small feedback fluctuations are expected.
+    const bool fixed_desktop = IsFixedSizeDesktop();
+    const bool changed_budget = increasing && fixed_desktop &&
+        (target * 4 < 3 * rate_change_bps_ || target * 3 > 4 * rate_change_bps_);
+    if (!material || changed_budget || increasing != rate_increasing_ ||
+        now < rate_change_since_ms_)
+      rate_change_since_ms_ = -1;
+    if (material && rate_change_since_ms_ < 0) {
+      rate_change_bps_ = target;
+      rate_increasing_ = increasing;
+      rate_change_since_ms_ = now;
+    }
+    if (target == streaming_bitrate_ || keep_reference) return false;
+    const bool collapse = target * 2 <= streaming_bitrate_;
+    const bool refresh = force_idr_ || sequence_ % config_.key_frame_interval == 0;
+    if (!(refresh && target * 3 <= streaming_bitrate_) &&
+        last_rate_restart_ms_ >= 0 &&
+        now - last_rate_restart_ms_ < (collapse || refresh ? 500 : 2000))
+      return false;
+    if (refresh) return true;
+    const int64_t cost_ms = last_keyframe_bytes_ * 8000 / target;
+    const int64_t age_ms = now - last_keyframe_ms_;
+    // Wait for enough deltas to assess the new stream before paying
+    // for another full-size refresh. A requested IDR bypasses this hold.
+    const bool costly_refresh = fixed_desktop && cost_ms >= 300;
+    if (costly_refresh && (!HasDesktopDeltas() || !material))
+      return false;
+    // Once the IDR has drained, keep a sparse reference only if its
+    // deltas still fit the new rate and cost a fraction of the refresh.
+    if (!increasing && last_keyframe_ms_ >= 0 && age_ms >= 0 &&
+        (age_ms < std::min<int64_t>(3000, 2 * cost_ms) ||
+         (costly_refresh && 4 * delta_bytes_since_keyframe_ <= last_keyframe_bytes_)) &&
+        delta_bytes_since_keyframe_ * 8000 <= target * age_ms)
+      return false;
+    if (collapse) return true;
+    // Space out discretionary increases when each refresh would block
+    // several frame intervals. A large recovery uses the normal hold.
+    const bool costly_increase = increasing && fixed_desktop &&
+        target < 3LL * streaming_bitrate_ && cost_ms >= 400;
+    if (costly_increase && age_ms < 8000) return false;
+    if (!material) return now - last_rate_change_ms_ >= 5000;
+    // A brief dip can be handled by frame admission while preserving the
+    // existing reference. For a moderate reduction, wait up to the cost of
+    // an IDR and its first delta before deciding to pay that cost.
+    const int64_t hold_ms = increasing
+        ? (costly_increase ? std::min<int64_t>(4000, 4 * cost_ms) : 1500)
+        : std::clamp<int64_t>(2 * cost_ms, 250, 1500);
+    if (now - rate_change_since_ms_ < hold_ms) return false;
+    // A read-only MFT must emit another IDR. Space discretionary increases
+    // by the measured cost of that refresh at the current media allocation.
+    return !increasing || last_keyframe_ms_ < 0 ||
+           age_ms >= std::min<int64_t>(4000, 4 * cost_ms);
   }
 
   int FrameRateForBitrate(int bitrate) const {
@@ -1034,6 +1227,21 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       // which reject live MeanBitRate updates. Use the applied rate otherwise.
       const int limit = FrameRateForBitrate(
           bitrate_restart ? config_.init_bitrate : streaming_bitrate_);
+      // A media-type change forces an IDR. Do not restart twice for a
+      // short bitrate dip after the first picture. A user ceiling cut or
+      // an already scheduled refresh can take effect immediately.
+      if (config_.video_degradation_preference ==
+              MiniRtcVideoDegradationPreferenceBalanced &&
+          !bitrate_restart && !force_idr_ && sequence_ % config_.key_frame_interval != 0 &&
+          streaming_fps_ <= config_.max_frame_rate) {
+        const int64_t now = clock_->CurrentTimeMs();
+        if (candidate_fps_ != limit || now < candidate_since_ms_) {
+          candidate_fps_ = limit;
+          candidate_since_ms_ = now;
+        }
+        if (limit != quality_fps_limit_ && now - candidate_since_ms_ < 500)
+          return false;
+      }
       if (limit != quality_fps_limit_) {
         quality_fps_limit_ = limit;
         quality_cadence_ = {};
@@ -1076,6 +1284,12 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     // A rising input rate can overshoot the network budget on a low-fps
     // media type. On the way down, prefer a restart or IDR already due.
     const bool keyframe = force_idr_ || sequence_ % config_.key_frame_interval == 0;
+    // Do not restart solely to step below the admitted input (e.g. 30 ->
+    // 15 for a 20 fps input). That stream immediately needs to step up
+    // again, paying for another IDR and its first large delta.
+    if (bitrate_read_only_ && !bitrate_restart && !keyframe &&
+        candidate_fps_ < streaming_fps_ && input_frame_rate_ > candidate_fps_)
+      return false;
     const int hold_ms = candidate_fps_ > streaming_fps_ ? 1000
                         : (bitrate_restart || keyframe) ? 2000 : 4000;
     return last_fps_hint_ms_ - candidate_since_ms_ >= hold_ms;
@@ -1131,6 +1345,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
               streaming_bitrate_, config_.init_bitrate);
     streaming_bitrate_ = config_.init_bitrate;
     last_rate_restart_ms_ = clock_->CurrentTimeMs();
+    rate_change_since_ms_ = -1;
     return S_OK;
   }
 
@@ -1144,9 +1359,11 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         return needs_reopen;
       const HRESULT hr = standby_status_.get();
       auto& ready = *standby_;
+      const bool downshift = streaming_bitrate_ >= 2LL * config_.init_bitrate &&
+                             ready.opening_bitrate_ <= streaming_bitrate_ / 2;
       const bool current = standby_generation_ == transform_generation_ &&
           needs_reopen && config_.max_frame_rate == ready.config_.max_frame_rate &&
-          4LL * config_.init_bitrate >= 3LL * ready.opening_bitrate_ &&
+          4LL * config_.init_bitrate >= (downshift ? 2LL : 3LL) * ready.opening_bitrate_ &&
           2LL * ready.opening_bitrate_ >= config_.init_bitrate;
       const bool usable = SUCCEEDED(hr) && ready.quick_sync_desktop_;
       if (current && usable) {
@@ -1168,16 +1385,24 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       if (current && !usable)
         LOG_WARN("Concurrent Quick Sync H.265 initialization unavailable (0x{:08x})",
                  static_cast<uint32_t>(hr));
-      return !current || usable;
+      // If a falling estimate has already overtaken the prepared MFT,
+      // queue its replacement immediately. Do not submit an old-rate IDR
+      // in the gap between disposing one candidate and starting the next.
+      // Retiring an obsolete candidate is not a rate change. In particular,
+      // a pending FIR may still need a restart on the active transform.
+      if (current || !needs_reopen) return current && usable;
     }
     if (!needs_reopen) return false;
+    standby_started_ms_ = clock_->CurrentTimeMs();
     if (!standby_) standby_ = std::make_unique<Impl>(clock_, codec_, capture_device_.Get());
     auto& ready = *standby_;
     standby_generation_ = transform_generation_;
     standby_status_ = ready.worker_.Submit(
-        [state = &ready, config = config_, fps = input_frame_rate_] {
+        [state = &ready, config = config_, fps = input_frame_rate_,
+         driver_buffer = use_driver_buffer_] {
           state->config_ = config;
           state->input_frame_rate_ = fps;
+          state->use_driver_buffer_ = driver_buffer;
           return state->Initialize();
         });
     return true;
@@ -1188,8 +1413,15 @@ class WmfVideoEncoder::Impl : public WmfTransform {
                          MediaEventType& event_type,
                          std::chrono::steady_clock::time_point recovery_deadline) {
     bool restarted_stream = false;
-    const bool bitrate_restart = ShouldRestartForBitrate();
-    bool change_fps = ShouldChangeFrameRate(bitrate_restart);
+    const bool keep_reference = CanKeepDesktopReference();
+    const bool bitrate_restart = ShouldRestartForBitrate(keep_reference);
+    bool change_fps = !keep_reference && ShouldChangeFrameRate(bitrate_restart);
+    // A nominal cadence change also restarts a read-only encoder. Do not
+    // bypass the restart cooldown while recovering from a transient dip.
+    if (change_fps && !bitrate_restart && bitrate_read_only_ && !force_idr_ &&
+        last_rate_restart_ms_ >= 0 &&
+        clock_->CurrentTimeMs() - last_rate_restart_ms_ < 2000)
+      change_fps = false;
     if (change_fps && quality_fps_limit_ > 0) {
       // A cadence restart also commits the latest bitrate, even when a
       // bitrate-only restart is still in cooldown.
@@ -1201,15 +1433,41 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     // Intel HEVC can keep the original keyframe budget after accepting a
     // MeanBitRate update between streams. Reopen for a large budget change
     // so that the next IDR reflects the link's new capacity.
+    // Below the low-rate threshold both streams use the same per-pixel
+    // IDR allowance. Restart in place for a further decrease instead of
+    // waiting for a concurrent open at a rate we can no longer afford.
+    const bool same_idr_allowance = quick_sync_desktop_ &&
+        buffer_initialization_write_attempted_ && !buffer_control_requested_ &&
+        4LL * opening_bitrate_ < int64_t(config_.init_width) * config_.init_height;
+    const bool refresh = force_idr_ || sequence_ % config_.key_frame_interval == 0;
+    const bool costly_refresh = refresh && quick_sync_desktop_ &&
+        !same_idr_allowance && opening_bitrate_ >= 2LL * config_.init_bitrate &&
+        last_keyframe_bytes_ * 8 > config_.init_bitrate;
     const bool reopen_for_bitrate =
-        (bitrate_restart || change_fps) && quality_fps_limit_ > 0 &&
+        (bitrate_restart || change_fps || costly_refresh) && quality_fps_limit_ > 0 &&
         codec_ == VideoCodecType::H265 &&
         (config_.init_bitrate >= 3LL * opening_bitrate_ ||
-         opening_bitrate_ >= 3LL * config_.init_bitrate);
+         (!same_idr_allowance && opening_bitrate_ >= 2LL * config_.init_bitrate));
     const bool geometry_changed = raw.Width() != static_cast<uint32_t>(config_.init_width) ||
                                   raw.Height() != static_cast<uint32_t>(config_.init_height);
     const bool preparing = !geometry_changed && !reconfigure_ &&
         PrepareHevcRateChange(reopen_for_bitrate);
+    if (preparing && standby_status_.valid()) {
+      // A concurrent HEVC open can outlast the normal 500 ms grace period.
+      // For an expensive refresh, wait up to the last IDR's transmission
+      // time at the new rate, bounded even if the driver stops responding.
+      const auto elapsed = clock_->CurrentTimeMs() - standby_started_ms_;
+      if (costly_refresh && elapsed < std::min<int64_t>(
+              1500, last_keyframe_bytes_ * 8000 / std::max(1, config_.init_bitrate)))
+        return S_FALSE;
+      // On a large desktop downshift, sending the requested IDR on
+      // the old MFT and another on adoption can cost more than the
+      // remaining open. Keep the shorter grace for ordinary deltas.
+      const int grace_ms = refresh && IsFixedSizeDesktop() ? 1000 : 500;
+      if (elapsed < grace_ms && streaming_bitrate_ >= 2LL * config_.init_bitrate &&
+          (refresh || streaming_bitrate_ >= 4LL * config_.init_bitrate))
+        return S_FALSE;
+    }
     if (geometry_changed || reconfigure_ || (reopen_for_bitrate && !preparing)) {
       config_.init_width = static_cast<int>(raw.Width());
       config_.init_height = static_cast<int>(raw.Height());
@@ -1232,10 +1490,22 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       }
     }
     if (!encoder_) return MF_E_NOT_INITIALIZED;
+    int submission_fps = quality_fps_limit_;
+    // Follow admission without reopening Quick Sync HEVC if the last three
+    // deltas all fit with 20% headroom. Do not extrapolate across an idle
+    // gap. Fixed-resolution sharing retains its conservative 30 fps limit.
+    const bool fixed = IsFixedSizeDesktop();
+    const int update_fps = std::min(fixed ? 30 : 60, input_frame_rate_);
+    if (!fixed && submission_fps > 0 && clock_->CurrentTimeMs() - last_delta_ms_ > 500)
+      recent_delta_sizes_ = {};
+    if (!preparing && !refresh && submission_fps > 0 && submission_fps < update_fps &&
+        RecentDeltasFit(std::min(config_.init_bitrate, streaming_bitrate_),
+                        update_fps))
+      submission_fps = update_fps;
     const auto timing = sample_clock_.Next(
         raw.CapturedTimestamp(), clock_->CurrentTimeUs(),
-        std::min(input_frame_rate_, FrameRateCeiling()));
-    int submission_fps = quality_fps_limit_;
+        std::min(input_frame_rate_, submission_fps > 0 ? submission_fps
+                                                        : config_.max_frame_rate));
     if (preparing && standby_status_.valid() && config_.init_bitrate < streaming_bitrate_) {
       // During a downshift the old MFT still spends its old per-picture budget.
       // Space its frames out until the lower-rate stream is ready.
@@ -1244,8 +1514,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       submission_fps = std::min(submission_fps, std::max(1, affordable_fps));
     }
     if (submission_fps > 0 && submission_fps < config_.max_frame_rate) {
-      // A lower nominal MFT rate only increases bits per picture if we also
-      // limit submissions. Always deliver the first frame and requested IDRs.
+      // Always deliver the first frame and requested IDRs.
       if (force_idr_) quality_cadence_ = {};
       if (!quality_cadence_.Accept(timing.time_100ns / 10, submission_fps))
         return S_FALSE;
@@ -1372,6 +1641,16 @@ class WmfVideoEncoder::Impl : public WmfTransform {
 
       if ((event == MEError || (timeout && sequence_ == 0)) &&
           buffer_initialization_write_attempted_ && !use_driver_buffer_) {
+        // A working Quick Sync stream has already accepted the HRD. Reopen
+        // at the latest rate so one transient error cannot disable the
+        // low-rate IDR allowance for the rest of the call. Initialize resets
+        // sequence_ to zero, so a startup failure still falls through.
+        if (quick_sync_desktop_ && sequence_ > 0) {
+          LOG_WARN("Quick Sync HEVC stream failed after {} frames, reopening at {} bps",
+                   sequence_, config_.init_bitrate);
+          reconfigure_ = true;
+          continue;
+        }
         LOG_WARN("HEVC MFT failed with explicit buffer sizing; retrying the frame "
                  "with the driver default (0x{:08x})", static_cast<uint32_t>(hr));
         use_driver_buffer_ = true;
@@ -1421,6 +1700,13 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   int recovery_frames_ = 0;
   bool cadence_changes_supported_ = true;
   int64_t last_rate_change_ms_ = 0, last_rate_restart_ms_ = -1;
+  int64_t rate_change_bps_ = 0;
+  int64_t rate_change_since_ms_ = -1, last_keyframe_ms_ = -1;
+  int64_t last_delta_ms_ = -1;
+  int64_t standby_started_ms_ = -1;
+  int64_t last_keyframe_bytes_ = 0, delta_bytes_since_keyframe_ = 0;
+  std::array<size_t, 3> recent_delta_sizes_{};
+  bool rate_increasing_ = false;
   std::optional<wmf::AmdHevcPair> active_amd_pair_;
   std::vector<wmf::AmdHevcPair> failed_amd_pairs_;
   std::pair<int, int> failed_amd_size_{};
@@ -1428,7 +1714,6 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   // Counts encode attempts across transform resets, until output or a new Init.
   int consecutive_hevc_timeouts_ = 0;
   std::atomic<bool> hevc_timed_out_{false};
-  bool buffer_initialization_write_attempted_ = false;
   bool buffer_control_requested_ = false;
   int64_t last_buffer_log_ms_ = -1;
   int last_buffer_observation_bitrate_ = 0;
@@ -1622,7 +1907,15 @@ int WmfVideoEncoder::SetTargetBitrate(int bitrate) {
       if (result == 0) impl_->config_.init_bitrate = bitrate;
       return result;
     }
-    if (!impl_->api_) return -1;
+    if (!impl_->api_) {
+      // An HEVC failure releases the MFT until the next frame. Do not
+      // strand the retry at a stale rate while bandwidth recovers.
+      if (!impl_->initialized_ || !impl_->reconfigure_ ||
+          impl_->codec_ != VideoCodecType::H265)
+        return -1;
+      impl_->config_.init_bitrate = bitrate;
+      return 0;
+    }
     if (impl_->quick_sync_desktop_ && bitrate == impl_->config_.init_bitrate)
       return 0;
     if (!impl_->bitrate_read_only_) {

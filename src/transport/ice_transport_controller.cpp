@@ -1499,7 +1499,13 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   const int upgrade_cooldown_ms =
       fast_recovery ? 200 : (balanced_screen_content ? 1000 : 3000);
   context->last_encoder_quality_stats = encoded_frame.QualityStats();
-  if (context->last_encoder_quality_stats.HasQp()) {
+  // HEVC thresholds use whole-picture averages. Quick Sync's sample QP
+  // tracks coded residuals and can stay high on an otherwise cheap desktop.
+  // Keep it in frame diagnostics without throttling admission or resizes.
+  const bool hevc = video_codec_type_ == VideoCodecType::H265;
+  const bool usable_qp = context->last_encoder_quality_stats.HasQp() &&
+                         (!hevc || context->last_encoder_quality_stats.is_average_qp);
+  if (usable_qp) {
     const float normalized_qp = std::clamp(
         context->last_encoder_quality_stats.NormalizedQp(), 0.0f, 1.0f);
     context->normalized_qp_ewma =
@@ -1507,6 +1513,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
             ? normalized_qp
             : context->normalized_qp_ewma * (1.0f - kQpEwmaAlpha) +
                   normalized_qp * kQpEwmaAlpha;
+  } else if (hevc) {
+    // A capture-adapter switch can replace an encoder between two frames.
+    context->normalized_qp_ewma = -1.0f;
   }
 
   const uint64_t capture_input_total =
