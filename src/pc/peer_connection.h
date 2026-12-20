@@ -81,6 +81,7 @@ class PeerConnection {
  public:
   PeerConnection();
   ~PeerConnection();
+  void SetIceFailureCallback(MiniRtcOnIceFailure callback) { on_ice_failure_ = callback; }
 
  public:
   int Init(PeerConnectionParams params, std::function<int(const std::string&)> send = {},
@@ -184,7 +185,8 @@ class PeerConnection {
   void RetirePeerConnection(
       const std::string& remote_user_id,
       const std::shared_ptr<ConnectionInterface>& connection,
-      MiniRtcConnectionStatus status, bool notify = true);
+      MiniRtcConnectionStatus status, bool notify = true,
+      MiniRtcIceFailure failure = MiniRtcIceFailureUnknown);
   bool IsCurrentPeerConnection(
       const std::string& remote_user_id,
       const std::shared_ptr<ConnectionInterface>& connection);
@@ -319,7 +321,16 @@ class PeerConnection {
   std::atomic<std::chrono::steady_clock::time_point> next_missing_video_warning_{};
   std::atomic<std::chrono::steady_clock::time_point> next_missing_audio_warning_{};
   // Ordered with map updates, delivered without holding the map lock.
-  std::deque<std::pair<MiniRtcConnectionStatus, std::string>> pending_statuses_;
+  struct PendingStatus {
+    PendingStatus(MiniRtcConnectionStatus status, const std::string& id,
+                  MiniRtcIceFailure failure = MiniRtcIceFailureUnknown)
+        : status(status), id(id), failure(failure) {}
+    MiniRtcConnectionStatus status;
+    std::string id;
+    MiniRtcIceFailure failure;
+  };
+  MiniRtcOnIceFailure on_ice_failure_ = nullptr;
+  std::deque<PendingStatus> pending_statuses_;
   bool dispatching_statuses_ = false;
   bool destroying_ = false;
   const std::unordered_set<std::string> internal_signal_types_{

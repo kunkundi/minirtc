@@ -11,6 +11,12 @@ namespace {
 constexpr size_t kMaxSignalBytes = 1024 * 1024;
 }
 
+int MiniRtcSetIceFailureCallback(MiniRtcPeerPtr* peer, MiniRtcOnIceFailure callback) {
+  if (!peer || !peer->peer_connection) return -1;
+  peer->peer_connection->SetIceFailureCallback(callback);
+  return 0;
+}
+
 int MiniRtcInitRegistration(MiniRtcPeerPtr* peer, MiniRtcOnSessionSignal route) {
   if (!peer || !peer->peer_connection || !route) return -1;
   try {

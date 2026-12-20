@@ -57,6 +57,12 @@ MINIRTC_API int MiniRtcSendSignalMessage(
  */
 MINIRTC_API int MiniRtcReconnectSignal(MiniRtcPeerPtr* peer_ptr);
 
+/// Optional. Set before initialization. For a classified ICE failure this
+/// callback replaces the single MiniRtcConnectionFailed notification and
+/// receives the same user_data. Other status notifications are unchanged.
+MINIRTC_API int MiniRtcSetIceFailureCallback(
+    MiniRtcPeerPtr* peer, MiniRtcOnIceFailure callback);
+
 /** Check an authenticated socket after a wake or network change. Existing
  * login attempts and reconnect backoff continue on their original schedule. */
 MINIRTC_API int MiniRtcVerifySignal(MiniRtcPeerPtr* peer_ptr);

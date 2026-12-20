@@ -308,7 +308,7 @@ IceTransport::IceTransport(
     std::string& transmission_id, std::string& user_id,
     std::string& remote_user_id,
     std::shared_ptr<SignalSender> ice_ws_transmission,
-    std::function<void(std::string, const std::string&)> on_ice_status_change,
+    StatusCallback on_ice_status_change,
     void* user_data)
     : clock_(clock),
       offer_peer_(offer_peer),
@@ -372,6 +372,7 @@ int IceTransport::InitIceTransmission(
   ice_io_statistics_ = std::make_unique<IOStatistics>(
       [this](const IOStatistics::NetTrafficStats& net_traffic_stats) {
         const auto rtt_ms = ice_io_statistics_->TakeRttMs();
+        if (rtt_ms) last_rtt_ms_ = *rtt_ms;
         // A receive-only peer cannot derive RTT from its own media SRs.
         // Probe once per reporting interval, independent of audio/video sends.
         if (!is_closed_ && ice_agent_) {
@@ -403,9 +404,9 @@ int IceTransport::InitIceTransmission(
   ice_agent_->SetDirectErrorCallback(direct_error_);
   const int init_result = ice_agent_->CreateIceAgent(
       [](NiceAgent* agent, guint stream_id, guint component_id,
-         NiceComponentState state, gpointer user_ptr) {
+         NiceComponentState state, MiniRtcIceFailure failure, gpointer user_ptr) {
         static_cast<IceTransport*>(user_ptr)->OnIceStateChange(
-            agent, stream_id, component_id, state, user_ptr);
+            agent, stream_id, component_id, state, failure);
       },
       [](NiceAgent* agent, NiceCandidate* candidate, gpointer user_ptr) {
         static_cast<IceTransport*>(user_ptr)->OnNewLocalCandidate(
@@ -446,7 +447,7 @@ int IceTransport::InitIceTransmission(
 void IceTransport::OnIceStateChange(NiceAgent* agent, guint stream_id,
                                     guint component_id,
                                     NiceComponentState state,
-                                    gpointer user_ptr) {
+                                    MiniRtcIceFailure failure) {
   if (!is_closed_) {
     LOG_INFO("ICE state change: {}", nice_component_state_to_string(state));
     LOG_DEBUG("[{}->{}] ICE state change: {}", user_id_, remote_user_id_,
@@ -483,8 +484,14 @@ void IceTransport::OnIceStateChange(NiceAgent* agent, guint stream_id,
       // to Gathering/Connecting in the application.
       return;
     }
+    if (state == NICE_COMPONENT_STATE_FAILED) {
+      const auto last = last_media_us_.load();
+      LOG_WARN("ICE terminal reason={} media_age_ms={} last_rtt_ms={}",
+               static_cast<int>(failure), last ? (clock_->CurrentTimeUs() - last) / 1000 : -1,
+               last_rtt_ms_.load());
+    }
     on_ice_status_change_(nice_component_state_to_string(state),
-                          remote_user_id_);
+                          remote_user_id_, failure);
   }
 }
 
@@ -570,7 +577,7 @@ void IceTransport::OnGatheringDone(NiceAgent* agent, guint stream_id,
 
   if (using_network_proxy_ && relay_count == 0) {
     LOG_WARN("Proxy TURN gathering completed without a relay candidate");
-    on_ice_status_change_("proxy_relay_unavailable", remote_user_id_);
+    on_ice_status_change_("proxy_relay_unavailable", remote_user_id_, MiniRtcIceFailureUnknown);
     return;
   }
 
@@ -699,7 +706,7 @@ void IceTransport::MaybeReportSecureReady() {
   if (!is_closed_ && component_state_tracker_.IsUsable() &&
       ice_transport_controller_ && ice_transport_controller_->IsSrtpActive() &&
       !secure_ready_reported_.exchange(true)) {
-    on_ice_status_change_("secure_ready", remote_user_id_);
+    on_ice_status_change_("secure_ready", remote_user_id_, MiniRtcIceFailureUnknown);
   }
 }
 
@@ -719,6 +726,7 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
     return;
   }
 
+  const int64_t arrival_us = clock_->CurrentTimeUs();
   int len = static_cast<int>(size);
   uint32_t ssrc = 0;
   const uint8_t* data = reinterpret_cast<const uint8_t*>(buffer);
@@ -764,8 +772,10 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
   }
 
   if (CheckIsVideoPacket(buffer, size)) {
+    last_media_us_ = arrival_us;
     ice_transport_controller_->OnReceiveVideoRtpPacket(buffer, size, ssrc);
   } else if (CheckIsAudioPacket(buffer, size)) {
+    last_media_us_ = arrival_us;
     ice_transport_controller_->OnReceiveAudioRtpPacket(buffer, size, ssrc);
   } else if (CheckIsDataPacket(buffer, size)) {
     for (const auto& kv : data_senders_ssrc_) {
@@ -999,7 +1009,7 @@ int IceTransport::DestroyIceTransmission() {
   }
 
   if (on_ice_status_change_) {
-    on_ice_status_change_("closed", remote_user_id_);
+    on_ice_status_change_("closed", remote_user_id_, MiniRtcIceFailureUnknown);
   }
 
   if (ice_io_statistics_) {

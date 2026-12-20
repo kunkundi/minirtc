@@ -56,6 +56,9 @@ package("libnice")
     end
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "multi_exit_0.1.24.patch"),
         "2f72f0df29463b613df0df8f802c9855fedf975cdc4852ed98b02e16db1ffc03")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "ice_failure_0.1.24.patch"),
+        "28dd85afa65d95f5f4b32b91760176645c6ae2850e86e3d4d6d1633d95c13853")
+    add_configs("ice_failure_revision", {description = "ICE failure diagnostics", default = "28dd85afa65d", type = "string", readonly = true})
     add_configs("multi_exit_revision", {description = "Interleave ICE checks across observed exits", default = "2f72f0df2946", type = "string", readonly = true})
     if is_plat("macosx", "iphoneos") then
         add_patches("0.1.24", path.join(os.scriptdir(), "patches", "apple_sockaddr_length_0.1.24.patch"),

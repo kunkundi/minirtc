@@ -44,7 +44,7 @@ MiniRtcConnection::~MiniRtcConnection() {}
 
 int MiniRtcConnection::Init() {
   on_ice_status_change_ = [this](std::string ice_status,
-                                 const std::string& user_id) {
+                                 const std::string& user_id, MiniRtcIceFailure failure) {
     if (info_.direct_policy.enabled() && ice_status == "ready") return;
     if ("connecting" == ice_status) {
       callbacks_.on_connection_status(MiniRtcConnectionConnecting,
@@ -84,34 +84,12 @@ int MiniRtcConnection::Init() {
                                       user_id.size(), callbacks_.user_data);
     } else if ("failed" == ice_status) {
       is_ice_transport_ready_ = false;
-      // if (offer_peer_ && try_rejoin_with_turn_) {
-      //   if (reconnect_count_ > 3) {
-      //     LOG_INFO("Recreate with turn exceed max count, give up");
-      //     callbacks_.on_connection_status(MiniRtcConnectionStatus::Failed,
-      //                                     user_id.data(), user_id.size(),
-      //                                     callbacks_.user_data);
-      //   } else {
-      //     LOG_INFO(
-      //         "Ice failed, destroy ice agent and rereate it with TURN
-      //         enabled");
-
-      //     info_.turn_mode = MiniRtcTurnAutoUdpTcp;
-      //     info_.reliable_ice = false;
-
-      //     if (offer_peer_) {
-      //       reconnect_count_++;
-      //       IceWorkMsg msg;
-      //       msg.type = IceWorkMsg::Type::RetryWithTurn;
-      //       msg.transmission_id = remote_transmission_id_;
-      //       msg.user_id_list = user_id_list_;
-      //       PushIceWorkMsg(msg);
-      //     }
-      //   }
-      // } else {
-      LOG_INFO("Ice failed");
-      callbacks_.on_connection_status(MiniRtcConnectionFailed, user_id.data(),
-                                      user_id.size(), callbacks_.user_data);
-      // }
+      if (callbacks_.on_ice_failure) {
+        callbacks_.on_ice_failure(failure);
+      } else {
+        callbacks_.on_connection_status(MiniRtcConnectionFailed, user_id.data(),
+                                        user_id.size(), callbacks_.user_data);
+      }
     } else {
       is_ice_transport_ready_ = false;
       LOG_INFO("Unknown ice state [{}]", ice_status);
@@ -244,7 +222,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
     LOG_WARN(
         "ICE credentials expired before connection creation; reconnect to "
         "obtain new credentials");
-    on_ice_status_change_("failed", info_.remote_user_id);
+    on_ice_status_change_("failed", info_.remote_user_id, MiniRtcIceFailureUnknown);
     return;
   }
   switch (msg.type) {
@@ -295,7 +273,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         is_ice_transport_ready_ = false;
         ice_transport_.reset();
         pending_ice_candidates_.clear();
-        on_ice_status_change_("failed", remote_user_id);
+        on_ice_status_change_("failed", remote_user_id, MiniRtcIceFailureUnknown);
         break;
       }
 
@@ -364,7 +342,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         is_ice_transport_ready_ = false;
         ice_transport_.reset();
         pending_ice_candidates_.clear();
-        on_ice_status_change_("failed", remote_user_id);
+        on_ice_status_change_("failed", remote_user_id, MiniRtcIceFailureUnknown);
         break;
       }
       ice_transport_->SetTransmissionId(transmission_id);
@@ -383,7 +361,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       int ret = ice_transport_->SetRemoteSdp(remote_sdp);
       if (0 != ret) {
         LOG_ERROR("Set remote sdp failed");
-        on_ice_status_change_("failed", remote_user_id);
+        on_ice_status_change_("failed", remote_user_id, MiniRtcIceFailureUnknown);
         break;
       }
       FlushRemoteIceCandidates();
@@ -404,7 +382,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         if (0 != ret) {
           LOG_ERROR("Set remote sdp failed");
           if (info_.direct_policy.enabled())
-            on_ice_status_change_("failed", remote_user_id);
+            on_ice_status_change_("failed", remote_user_id, MiniRtcIceFailureUnknown);
           break;
         }
 

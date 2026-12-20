@@ -477,6 +477,10 @@ PeerConnection::CreateManagedPeerConnection(const std::string& remote_user_id,
         connection->observe_session(relay ? MiniRtcSessionRelay : MiniRtcSessionDirect);
     };
   }
+  callbacks.on_ice_failure = [this, remote_user_id, weak_connection](MiniRtcIceFailure failure) {
+    if (auto connection = weak_connection->lock())
+      RetirePeerConnection(remote_user_id, connection, MiniRtcConnectionFailed, true, failure);
+  };
   callbacks.on_connection_status = [this, remote_user_id, weak_connection](
                                        MiniRtcConnectionStatus status,
                                        const char*, size_t, void*) {
@@ -522,11 +526,13 @@ void PeerConnection::DrainConnectionStatuses(std::unique_lock<std::shared_mutex>
   if (dispatching_statuses_) return;
   dispatching_statuses_ = true;
   while (!pending_statuses_.empty()) {
-    auto [status, id] = std::move(pending_statuses_.front());
+    auto [status, id, failure] = std::move(pending_statuses_.front());
     pending_statuses_.pop_front();
     lock.unlock();
     try {
-      if (on_connection_status_)
+      if (on_ice_failure_ && failure != MiniRtcIceFailureUnknown)
+        on_ice_failure_(failure, id.data(), id.size(), user_data_);
+      else if (on_connection_status_)
         on_connection_status_(status, id.data(), id.size(), user_data_);
     } catch (...) {
       LOG_ERROR("Connection status callback failed");
@@ -548,7 +554,7 @@ void PeerConnection::QueueTransportCleanup(
 void PeerConnection::RetirePeerConnection(
     const std::string& remote_user_id,
     const std::shared_ptr<ConnectionInterface>& connection,
-    MiniRtcConnectionStatus status, bool notify) {
+    MiniRtcConnectionStatus status, bool notify, MiniRtcIceFailure failure) {
   std::unique_lock lock(peer_connection_map_mutex_);
   const auto it = peer_connection_map_.find(remote_user_id);
   if (it == peer_connection_map_.end() || it->second != connection) return;
@@ -557,7 +563,7 @@ void PeerConnection::RetirePeerConnection(
   if (connection->observe_session) connection->observe_session(MiniRtcSessionClosed);
   LOG_INFO("Retire peer connection after status [{}]", ConnectionStatusToString(status));
   if (notify && (!direct_ || !direct_terminal_reported_.exchange(true))) {
-    pending_statuses_.emplace_back(status, remote_user_id);
+    pending_statuses_.emplace_back(status, remote_user_id, failure);
     DrainConnectionStatuses(lock);
   }
 }

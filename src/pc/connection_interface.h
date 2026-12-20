@@ -70,6 +70,7 @@ struct ConnectionCallbacks {
   MiniRtcOnReceiveEncodedVideo on_receive_encoded_video = nullptr;
   std::function<void(bool relay)> on_selected_route;
   std::function<void()> on_first_video_frame;
+  std::function<void(MiniRtcIceFailure)> on_ice_failure;
 };
 
 struct IceWorkMsg {

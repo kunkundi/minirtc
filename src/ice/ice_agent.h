@@ -53,7 +53,7 @@ typedef enum {
 using nice_cb_state_changed_t = void (*)(NiceAgent* agent, guint stream_id,
                                          guint component_id,
                                          NiceComponentState state,
-                                         gpointer data);
+                                         MiniRtcIceFailure failure, gpointer data);
 using nice_cb_new_candidate_t = void (*)(NiceAgent* agent,
                                          NiceCandidate* candidate, gpointer data);
 using nice_cb_new_selected_pair_t = void (*)(NiceAgent* agent, guint stream_id,
@@ -275,6 +275,10 @@ class IceAgent {
   static void OnNiceRecvStatic(NiceAgent* agent, guint stream_id,
                                guint component_id, guint size, gchar* buffer,
                                gpointer data);
+  static void OnNiceStateDetailed(NiceAgent*, guint stream_id, guint component_id,
+      NiceComponentState state, const gchar* reason, guint64 response_age_ms,
+      guint64 request_age_ms, guint unanswered, guint64 overdue_ms,
+      gboolean relay, gpointer data);
   static void OnNiceStateChangedStatic(NiceAgent* agent, guint stream_id,
                                        guint component_id,
                                        NiceComponentState state, gpointer data);
@@ -282,7 +286,7 @@ class IceAgent {
   static void OnNiceAgentClosedStatic(GObject* source, GAsyncResult* result,
                                       gpointer data);
   void OnNiceStateChanged(guint stream_id, guint component_id,
-                          NiceComponentState state);
+                          NiceComponentState state, MiniRtcIceFailure failure);
   void OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
                   guint size, gchar* buffer);
 

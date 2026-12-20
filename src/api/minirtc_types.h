@@ -95,6 +95,20 @@ typedef enum MiniRtcConnectionStatus {
   MiniRtcConnectionProxyRelayUnavailable
 } MiniRtcConnectionStatus;
 
+/// Cause captured at the ICE component transition, before transport cleanup.
+typedef enum MiniRtcIceFailure {
+  MiniRtcIceFailureUnknown = 0,
+  MiniRtcIceFailureDirectConsentExpired,
+  MiniRtcIceFailureRelayConsentExpired,
+  MiniRtcIceFailureConsentRevoked,
+  MiniRtcIceFailureCandidatesExhausted,
+  MiniRtcIceFailureSocketClosed,
+  MiniRtcIceFailureDtls
+} MiniRtcIceFailure;
+
+typedef void (*MiniRtcOnIceFailure)(MiniRtcIceFailure reason,
+    const char* remote_peer_id, size_t remote_peer_id_size, void* user_data);
+
 /// Observed transport path in a network report, not a requested TURN policy.
 typedef enum MiniRtcTraversalMode {
   MiniRtcTraversalP2P = 0,

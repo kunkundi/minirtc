@@ -1,0 +1,159 @@
+diff --git a/agent/agent-priv.h b/agent/agent-priv.h
+index f91f110..174ee69 100644
+--- a/agent/agent-priv.h
++++ b/agent/agent-priv.h
+@@ -238,4 +238,7 @@ void agent_signal_new_selected_pair (
+   NiceCandidate *rcandidate);
+ 
++void agent_signal_component_state_detailed (NiceAgent *agent, guint stream_id,
++    guint component_id, NiceComponentState state, const gchar *reason);
++
+ void agent_signal_component_state_change (
+   NiceAgent *agent,
+diff --git a/agent/agent.c b/agent/agent.c
+index d498bec..64dd0f7 100644
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -144,4 +144,5 @@ enum
+ {
+   SIGNAL_COMPONENT_STATE_CHANGED,
++  SIGNAL_COMPONENT_STATE_DETAILED,
+   SIGNAL_CANDIDATE_GATHERING_DONE,
+   SIGNAL_NEW_SELECTED_PAIR,
+@@ -1047,4 +1048,10 @@ nice_agent_class_init (NiceAgentClass *klass)
+    * ![State transition diagram](states.png)
+    */
++  signals[SIGNAL_COMPONENT_STATE_DETAILED] =
++      g_signal_new ("component-state-detailed", G_OBJECT_CLASS_TYPE (klass),
++          G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 9,
++          G_TYPE_UINT, G_TYPE_UINT, G_TYPE_UINT, G_TYPE_STRING, G_TYPE_UINT64,
++          G_TYPE_UINT64, G_TYPE_UINT, G_TYPE_UINT64, G_TYPE_BOOLEAN);
++
+   signals[SIGNAL_COMPONENT_STATE_CHANGED] =
+       g_signal_new (
+@@ -2823,4 +2830,12 @@ nice_component_state_to_string (NiceComponentState state)
+ 
+ void agent_signal_component_state_change (NiceAgent *agent, guint stream_id, guint component_id, NiceComponentState new_state)
++{
++  agent_signal_component_state_detailed (agent, stream_id, component_id,
++      new_state, NULL);
++}
++
++void
++agent_signal_component_state_detailed (NiceAgent *agent, guint stream_id,
++    guint component_id, NiceComponentState new_state, const gchar *reason)
+ {
+   NiceComponentState old_state;
+@@ -2883,4 +2898,19 @@ void agent_signal_component_state_change (NiceAgent *agent, guint stream_id, gui
+     process_queued_tcp_packets (agent, stream, component);
+ 
++  /* Snapshot the selected pair under the same lock as the transition. */
++  {
++    CandidatePair *pair = &component->selected_pair;
++    CandidatePairConsentCheck *check = &pair->remote_consent;
++    guint64 now = g_get_monotonic_time ();
++    gboolean relay = (pair->local && pair->local->c.type == NICE_CANDIDATE_TYPE_RELAYED) ||
++        (pair->remote && pair->remote->c.type == NICE_CANDIDATE_TYPE_RELAYED);
++
++    agent_queue_signal (agent, signals[SIGNAL_COMPONENT_STATE_DETAILED],
++        stream_id, component_id, new_state, reason,
++        check->last_received ? (now - check->last_received) / 1000 : (guint64) 0,
++        check->last_request ? (now - check->last_request) / 1000 : (guint64) 0,
++        check->unanswered, pair->keepalive.next_tick && now > pair->keepalive.next_tick ?
++        (now - pair->keepalive.next_tick) / 1000 : (guint64) 0, relay);
++  }
+   agent_queue_signal (agent, signals[SIGNAL_COMPONENT_STATE_CHANGED],
+       stream_id, component_id, new_state);
+diff --git a/agent/component.h b/agent/component.h
+index d9a5118..1ac5745 100644
+--- a/agent/component.h
++++ b/agent/component.h
+@@ -82,4 +82,6 @@ struct _CandidatePairConsentCheck
+   GSource *tick_source;
+   gboolean have;
++  guint64 last_request;
++  guint unanswered;
+   guint64 last_received;        /* g_get_monotonic_time() of last remote
+                                    consent received */
+diff --git a/agent/conncheck.c b/agent/conncheck.c
+index 4e170ba..e3e4bba 100644
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -1901,6 +1901,7 @@ static gboolean priv_conn_remote_consent_tick_agent_locked (
+         agent, pair, pair->keepalive.stream_id, pair->keepalive.component_id,
+         time_since / G_USEC_PER_SEC, time_since % G_USEC_PER_SEC);
+-    agent_signal_component_state_change (agent, pair->keepalive.stream_id,
+-        pair->keepalive.component_id, NICE_COMPONENT_STATE_FAILED);
++    agent_signal_component_state_detailed (agent, pair->keepalive.stream_id,
++        pair->keepalive.component_id, NICE_COMPONENT_STATE_FAILED,
++        agent->consent_freshness ? "consent-expired" : "keepalive-timeout");
+   } else {
+     guint64 delay = (consent_timeout - (now - pair->remote_consent.last_received)) / 1000;
+@@ -2096,6 +2097,4 @@ static gboolean priv_conn_keepalive_tick_unlocked (NiceAgent *agent)
+               p->keepalive.stream_id = stream->id;
+               p->keepalive.component_id = component->id;
+-              p->keepalive.next_tick = now + delay;
+-
+               if (p->remote_consent.have) {
+                 if (p->remote_consent.last_received == 0) {
+@@ -2104,5 +2103,10 @@ static gboolean priv_conn_keepalive_tick_unlocked (NiceAgent *agent)
+ 
+                 priv_conn_remote_consent_tick_agent_locked (agent, p);
++                if (p->remote_consent.have) {
++                  p->remote_consent.last_request = now;
++                  p->remote_consent.unanswered++;
++                }
+               }
++              p->keepalive.next_tick = now + delay;
+ 
+               agent->media_after_tick = FALSE;
+@@ -2809,8 +2813,6 @@ static void priv_update_check_list_failed_components (NiceAgent *agent, NiceStre
+     if (completed && nominated == 0 &&
+         component != NULL && component->remote_candidates != NULL)
+-      agent_signal_component_state_change (agent,
+-					   stream->id,
+-					   (c + 1), /* component-id */
+-					   NICE_COMPONENT_STATE_FAILED);
++      agent_signal_component_state_detailed (agent, stream->id, c + 1,
++          NICE_COMPONENT_STATE_FAILED, "candidates-exhausted");
+   }
+ }
+@@ -5264,4 +5266,5 @@ static gboolean priv_map_reply_to_keepalive_conncheck (NiceAgent *agent,
+   /* timeout is checked even if consent_freshness is disabled */
+   component->selected_pair.remote_consent.last_received = now;
++  component->selected_pair.remote_consent.unanswered = 0;
+   return TRUE;
+ }
+@@ -5612,6 +5615,6 @@ gboolean conn_check_handle_inbound_stun (NiceAgent *agent, NiceStream *stream,
+       }
+ 
+-      agent_signal_component_state_change (agent, stream->id, component->id,
+-          NICE_COMPONENT_STATE_FAILED);
++      agent_signal_component_state_detailed (agent, stream->id, component->id,
++          NICE_COMPONENT_STATE_FAILED, "consent-revoked");
+     }
+ 
+@@ -5894,6 +5897,6 @@ conn_check_prune_socket (NiceAgent *agent, NiceStream *stream, NiceComponent *co
+     selected_pair_failed = TRUE;
+     if (component->state == NICE_COMPONENT_STATE_READY)
+-      agent_signal_component_state_change (agent,
+-          stream->id, component->id, NICE_COMPONENT_STATE_FAILED);
++      agent_signal_component_state_detailed (agent, stream->id, component->id,
++          NICE_COMPONENT_STATE_FAILED, "socket-closed");
+     else if (component->state == NICE_COMPONENT_STATE_CONNECTED)
+       agent_signal_component_state_change (agent,
+@@ -5938,10 +5941,10 @@ conn_check_prune_socket (NiceAgent *agent, NiceStream *stream, NiceComponent *co
+       !selected_pair_failed && component->state == NICE_COMPONENT_STATE_READY)) {
+     if (p_count == 0)
+-      agent_signal_component_state_change (agent,
+-        stream->id, component->id, NICE_COMPONENT_STATE_FAILED);
++      agent_signal_component_state_detailed (agent, stream->id, component->id,
++        NICE_COMPONENT_STATE_FAILED, "socket-closed");
+     else if (p_nominated == 0) {
+       if (component->state == NICE_COMPONENT_STATE_READY)
+-          agent_signal_component_state_change (agent,
+-            stream->id, component->id, NICE_COMPONENT_STATE_FAILED);
++          agent_signal_component_state_detailed (agent, stream->id, component->id,
++            NICE_COMPONENT_STATE_FAILED, "socket-closed");
+       else if (component->state == NICE_COMPONENT_STATE_CONNECTED)
+           agent_signal_component_state_change (agent,

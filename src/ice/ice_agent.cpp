@@ -438,8 +438,13 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
                      G_CALLBACK(OnNiceSelectedPairStatic), this);
     g_signal_connect(agent, "new-candidate-full", G_CALLBACK(on_new_candidate_),
                      user_ptr_);
-    g_signal_connect(agent, "component-state-changed",
-                     G_CALLBACK(&IceAgent::OnNiceStateChangedStatic), this);
+    if (g_signal_lookup("component-state-detailed", G_OBJECT_TYPE(agent))) {
+      g_signal_connect(agent, "component-state-detailed",
+                       G_CALLBACK(&IceAgent::OnNiceStateDetailed), this);
+    } else {
+      g_signal_connect(agent, "component-state-changed",
+                       G_CALLBACK(&IceAgent::OnNiceStateChangedStatic), this);
+    }
     if (g_signal_lookup("ice-check-status", G_OBJECT_TYPE(agent))) {
       g_signal_connect(agent, "ice-check-status",
                        G_CALLBACK(OnIceCheckStatusStatic), this);
@@ -1654,7 +1659,7 @@ void IceAgent::FailDtlsHandshake(MiniRtcDirectError error) {
   if (direct_policy_.enabled() && direct_error_) direct_error_(error);
   if (on_state_changed_) {
     on_state_changed_(agent_, stream_id_, 1, NICE_COMPONENT_STATE_FAILED,
-                      user_ptr_);
+                      MiniRtcIceFailureDtls, user_ptr_);
   }
 }
 
@@ -1917,12 +1922,35 @@ void IceAgent::OnNiceStateChangedStatic(NiceAgent* agent, guint stream_id,
                                         guint component_id,
                                         NiceComponentState state,
                                         gpointer data) {
-  auto* self = reinterpret_cast<IceAgent*>(data);
-  if (self) {
-    self->DispatchIceCallback([self, stream_id, component_id, state] {
-      self->OnNiceStateChanged(stream_id, component_id, state);
-    });
+  OnNiceStateDetailed(agent, stream_id, component_id, state, nullptr,
+                      0, 0, 0, 0, FALSE, data);
+}
+
+void IceAgent::OnNiceStateDetailed(NiceAgent*, guint stream_id, guint component_id,
+    NiceComponentState state, const gchar* reason, guint64 response_age_ms,
+    guint64 request_age_ms, guint unanswered, guint64 overdue_ms,
+    gboolean relay, gpointer data) {
+  auto* self = static_cast<IceAgent*>(data);
+  if (!self) return;
+  MiniRtcIceFailure failure = MiniRtcIceFailureUnknown;
+  if (state == NICE_COMPONENT_STATE_FAILED) {
+    if (g_strcmp0(reason, "consent-expired") == 0)
+      failure = relay ? MiniRtcIceFailureRelayConsentExpired
+                      : MiniRtcIceFailureDirectConsentExpired;
+    else if (g_strcmp0(reason, "consent-revoked") == 0)
+      failure = MiniRtcIceFailureConsentRevoked;
+    else if (g_strcmp0(reason, "candidates-exhausted") == 0)
+      failure = MiniRtcIceFailureCandidatesExhausted;
+    else if (g_strcmp0(reason, "socket-closed") == 0)
+      failure = MiniRtcIceFailureSocketClosed;
+    LOG_WARN("ICE failure stream={} component={} reason={} relay={} "
+             "response_age_ms={} request_age_ms={} unanswered={} probe_overdue_ms={}",
+             stream_id, component_id, reason ? reason : "unknown", !!relay,
+             response_age_ms, request_age_ms, unanswered, overdue_ms);
   }
+  self->DispatchIceCallback([self, stream_id, component_id, state, failure] {
+    self->OnNiceStateChanged(stream_id, component_id, state, failure);
+  });
 }
 
 void IceAgent::MaybeStartDtls() {
@@ -1944,7 +1972,7 @@ void IceAgent::MaybeStartDtls() {
 }
 
 void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
-                                  NiceComponentState state) {
+                                  NiceComponentState state, MiniRtcIceFailure failure) {
   if (stream_id != stream_id_ || component_id != NICE_COMPONENT_TYPE_RTP) {
     return;
   }
@@ -1974,7 +2002,7 @@ void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
     MaybeStartPunch();
   }
   if (on_state_changed_) {
-    on_state_changed_(agent_, stream_id, component_id, state, user_ptr_);
+    on_state_changed_(agent_, stream_id, component_id, state, failure, user_ptr_);
   }
 }
 
