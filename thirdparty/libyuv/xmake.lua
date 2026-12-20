@@ -8,6 +8,18 @@ package("libyuv")
 
     add_deps("cmake~host", {host = true})
 
+    if is_plat("macosx") then
+        -- Include the deployment target in the package cache key.
+        local minver = get_config("target_minver")
+        if not minver or minver == "" then minver = os.getenv("MACOSX_DEPLOYMENT_TARGET") end
+        if not minver or minver == "" then minver = "13.0" end
+        add_configs("macos_deployment_target", {description = "Minimum macOS version",
+            default = minver, type = "string", readonly = true})
+        -- Older cross builds could be cached with a different Clang deployment target.
+        add_configs("macos_target_revision", {description = "Match Clang and CMake deployment targets",
+            default = "1", type = "string", readonly = true})
+    end
+
     on_install("windows", "linux", "macosx", "iphoneos", "android", "harmony", "cross", "bsd", "mingw", function (package)
         local configs = {"-DUNIT_TEST=OFF"}
         if package:is_plat("harmony") then
@@ -17,8 +29,21 @@ package("libyuv")
         table.insert(configs, "-DCMAKE_BUILD_TYPE=" .. (package:debug() and "Debug" or "Release"))
 
         if package:is_plat("macosx") then
-            -- Match CrossDesk's minimum supported macOS version for all objects.
-            table.insert(configs, "-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0")
+            local minver = package:config("macos_deployment_target")
+            table.insert(configs, "-DCMAKE_OSX_DEPLOYMENT_TARGET=" .. minver)
+
+            -- When cross-compiling, Xmake's Clang -target can override CMake's minimum version.
+            if package:is_cross() then
+                for _, name in ipairs({"cxflags", "asflags", "ldflags", "shflags"}) do
+                    local flags = table.wrap(package:build_getenv(name))
+                    for i, flag in ipairs(flags) do
+                        if flags[i - 1] == "-target" then
+                            flags[i] = flag:gsub("%-apple%-macos[%d.]+", "-apple-macos" .. minver)
+                        end
+                    end
+                    package:build_setenv(name, flags)
+                end
+            end
         end
 
         if package:is_plat("iphoneos") then
