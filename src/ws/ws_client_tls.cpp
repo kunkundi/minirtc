@@ -414,8 +414,13 @@ bool LoadMacSystemAnchorCertificates(SSL_CTX* ssl_ctx) {
 #endif
 #endif
 
-bool IsTrustError(int error) {
+bool IsIdentityMismatch(int error) {
   return error == X509_V_ERR_HOSTNAME_MISMATCH ||
+         error == X509_V_ERR_IP_ADDRESS_MISMATCH;
+}
+
+bool IsTrustError(int error) {
+  return IsIdentityMismatch(error) ||
          error == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN ||
          error == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT ||
          error == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
@@ -526,6 +531,9 @@ bool WsClient::VerifyTlsWithSystemTrust(X509_STORE_CTX* store_ctx,
                                        const std::string& uri) {
 #ifdef __APPLE__
 #if TARGET_OS_IPHONE
+  // System trust may supply a missing issuer, never override a SAN mismatch.
+  if (!store_ctx || IsIdentityMismatch(X509_STORE_CTX_get_error(store_ctx)))
+    return false;
   return VerifyWithAppleSystemTrust(store_ctx, AppleTlsHostname(uri));
 #else
   (void)store_ctx;

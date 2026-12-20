@@ -12,7 +12,7 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
-#include <asio/ssl/host_name_verification.hpp>
+#include <openssl/x509v3.h>
 #include <utility>
 
 #include "log.h"
@@ -888,6 +888,31 @@ void WsClient::PingLoop(websocketpp::connection_hdl hdl, asio::ip::tcp::endpoint
 }
 
 namespace {
+bool ConfigureServerIdentity(X509_VERIFY_PARAM* params,
+                             const std::string& uri) {
+  // Use the original WSS target even when DNS or a proxy selects another peer.
+  // WebSocket++ removes the port and the brackets around IPv6 literals.
+  const websocketpp::uri target(uri);
+  if (!params || !target.get_valid() || !target.get_secure()) return false;
+  const auto& host = target.get_host();
+  // OpenSSL interprets an empty name as disabling checks and a leading dot
+  // as a request to match any subdomain.
+  if (host.empty() || host.front() == '.' || host.find('*') != std::string::npos ||
+      host.find('\0') != std::string::npos) {
+    return false;
+  }
+
+  // An invalid IP literal must not fall back to matching a DNS SAN.
+  if (host.find(':') != std::string::npos ||
+      host.find_first_not_of("0123456789.") == std::string::npos) {
+    return X509_VERIFY_PARAM_set1_ip_asc(params, host.c_str()) == 1;
+  }
+  X509_VERIFY_PARAM_set_hostflags(params,
+                                  X509_CHECK_FLAG_NEVER_CHECK_SUBJECT |
+                                      X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+  return X509_VERIFY_PARAM_set1_host(params, host.data(), host.size()) == 1;
+}
+
 bool CheckCertificateTime(X509_STORE_CTX* store, MiniRtcVerificationClock clock) {
   VerificationTime time;
   X509* cert = X509_STORE_CTX_get_current_cert(store);
@@ -906,22 +931,26 @@ bool CheckCertificateTime(X509_STORE_CTX* store, MiniRtcVerificationClock clock)
 
 ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
   namespace asio = websocketpp::lib::asio;
-  auto ctx = std::make_shared<asio::ssl::context>(asio::ssl::context::sslv23);
   try {
+    auto ctx = std::make_shared<asio::ssl::context>(asio::ssl::context::sslv23);
     ctx->set_options(
         asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
         asio::ssl::context::no_sslv3 | asio::ssl::context::single_dh_use);
     ctx->set_verify_mode(asio::ssl::verify_peer |
                          asio::ssl::verify_fail_if_no_peer_cert);
 
+    auto* params = SSL_CTX_get0_param(ctx->native_handle());
+    if (!ConfigureServerIdentity(params, uri_)) {
+      LOG_ERROR("Failed to configure signaling TLS server identity");
+      return {};
+    }
     LoadTlsSystemRootCertificates(ctx->native_handle());
 
     const auto clock = proxy_uri_.empty() ? verification_clock.load() : nullptr;
     VerificationTime time;
     const bool available = time.Read(clock);
     if (available) {
-      X509_VERIFY_PARAM_set_time(SSL_CTX_get0_param(ctx->native_handle()),
-                                 static_cast<time_t>(time.earliest));
+      X509_VERIFY_PARAM_set_time(params, static_cast<time_t>(time.earliest));
     }
     std::weak_ptr<WsClient> weak_self = shared_from_this();
     ctx->set_verify_callback(
@@ -937,10 +966,11 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
           }
           return false;
         });
-  } catch (std::exception& e) {
+    return ctx;
+  } catch (const std::exception& e) {
     LOG_ERROR("TLS init error: {}", e.what());
+    return {};
   }
-  return ctx;
 }
 
 bool WsClient::OnTlsVerify(bool preverified,
@@ -952,18 +982,6 @@ bool WsClient::OnTlsVerify(bool preverified,
     return true;
   }
 
-  // A tunnel must authenticate the ID server named in the original URI.
-#if defined(__ANDROID__)
-  constexpr bool verify_hostname = true;
-#else
-  const bool verify_hostname = network_time || !proxy_uri_.empty();
-#endif
-  if (verify_hostname && preverified &&
-      !websocketpp::lib::asio::ssl::host_name_verification(
-          websocketpp::uri(uri_).get_host())(preverified, ctx)) {
-    X509_STORE_CTX_set_error(ctx.native_handle(), X509_V_ERR_HOSTNAME_MISMATCH);
-    preverified = false;
-  }
   if (!preverified) {
 #if defined(__ANDROID__)
     LogTlsVerificationError(ctx.native_handle());
