@@ -419,10 +419,10 @@ Timestamp PacingController::NextSendTime() const {
 }
 
 void PacingController::ProcessPackets() {
-  auto cleanup = std::unique_ptr<void, std::function<void(void*)>>(
-      nullptr, [packet_sender = packet_sender_](void*) {
-        packet_sender->OnBatchComplete();
-      });
+  struct BatchCompletion {
+    PacketSender* sender;
+    ~BatchCompletion() { sender->OnBatchComplete(); }
+  } batch{packet_sender_};
   const Timestamp now = CurrentTime();
   if (prober_.RemoveExpiredClusters(now)) {
     probing_send_failure_ = false;
