@@ -426,7 +426,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& media_packet,
     return;
   }
   rtp_packet_received.set_arrival_time(arrival);
-  rtp_packet_received.set_ecn(EcnMarking::kEct0);
+  // ICE does not expose IP ECN marks. Keep the Not-ECT default as for RTX/FEC.
   rtp_packet_received.set_recovered(is_recovered);
   rtp_packet_received.set_payload_type_frequency(kVideoPayloadTypeFrequency);
   rtp_packet_received.SetAbsoluteSendTimeExtensionId(
