@@ -50,6 +50,9 @@ typedef struct {
 
 typedef enum { UNKNOWN = 0, NALU = 1, FU_A = 28, FU_B = 29 } NAL_UNIT_TYPE;
 
+// Native video frames must fit the receiver's sequence-number window.
+constexpr uint32_t kMaxVideoPacketsPerFrame = 4096;
+
 const int kVideoPayloadTypeFrequency = 90000;
 const int kAudioPayloadTypeFrequency = 48000;
 

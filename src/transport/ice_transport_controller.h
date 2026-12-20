@@ -281,30 +281,12 @@ class IceTransportController
     FecProtectionConfig fec_protection;
     int64_t fec_last_active_ms = -1;
     DesktopStartup startup;
-    size_t regular_keyframe_size_budget_bytes = 0;
-    size_t keyframe_size_budget_bytes = 0;
-    int64_t next_keyframe_retry_log_ms = 0;
-    int64_t keyframe_retry_after_ms = 0;
-    size_t recovery_keyframe_budget_bytes = 0;
-    bool awaiting_budget_keyframe = false;
-    int keyframe_budget_retry_count = 0;
-    int64_t discarded_keyframe_capture_us = 0;
-    int64_t last_keyframe_capture_us = 0;
+    // Late encoder output may still reference a rejected frame.
+    bool awaiting_keyframe = false;
+    int64_t oversized_frame_retry_after_ms = 0;
     int64_t last_keyframe_allocation_bps = 0;
     std::optional<int64_t> last_keyframe_enqueue_us;
-    bool keyframe_limited_upgrade = false;
-    int64_t keyframe_failed_pixels = 0;
-    size_t keyframe_failed_bytes = 0;
-    int64_t keyframe_failure_ms = 0;
-    bool keyframe_same_resolution_retry = false;
-    struct KeyframeResolutionRecovery {
-      int width;
-      int height;
-      int64_t expires_ms;
-      double projected_bytes = 0;
-    };
-    std::optional<KeyframeResolutionRecovery> last_sent_keyframe;
-    std::optional<KeyframeResolutionRecovery> keyframe_resolution_recovery;
+    std::optional<std::pair<int, int>> last_keyframe_resolution;
     uint64_t video_settings_generation = 0;
     bool initial_resolution_recovery = true;
     bool native_resolution_probe_attempted = false;
@@ -458,8 +440,8 @@ class IceTransportController
     }
 
     std::pair<int, int> FittedTarget(int max_pixels) const {
-      if (startup.limit.pixels)
-        max_pixels = std::min(max_pixels, startup.limit.pixels);
+      if (startup.pixel_limit)
+        max_pixels = std::min(max_pixels, startup.pixel_limit);
       auto size = FitVideoResolution(source_width, source_height,
                                      target_width.value_or(source_width),
                                      target_height.value_or(source_height), {}, max_pixels);
@@ -469,20 +451,21 @@ class IceTransportController
 
     bool StartupExpired(int64_t now_ms) const {
       return startup.pending &&
-             ((!startup.limit.pixels && resolution_upgrade_network_blocked) ||
+             ((!startup.pixel_limit && resolution_upgrade_network_blocked) ||
               now_ms - startup.started_ms >= DesktopStartup::kEncodeTimeoutMs);
     }
 
     void ResetStartup() {
-      if (startup.pending) FinishStartupKeyframe();
       const bool attempted = startup.attempted;
       startup = {};
       startup.attempted = attempted;
     }
 
-    void FinishStartupKeyframe() {
-      startup.pending = false;
-      keyframe_size_budget_bytes = regular_keyframe_size_budget_bytes;
+    void InvalidateVideoReference() {
+      // Queued inputs and late encoder callbacks may still depend on
+      // the discarded reference frame.
+      ++video_settings_generation;
+      awaiting_keyframe = true;
     }
 
     void ResetPendingBandwidthMapping() {
@@ -618,7 +601,7 @@ class IceTransportController
   void HoldStartupProbes(int64_t duration_ms);
   bool PrepareStartupKeyframe(const std::shared_ptr<StreamContext>& context,
                               int64_t frame_bitrate, bool* force_keyframe);
-  void NoteKeyframeBudgetFailure(const std::shared_ptr<StreamContext>& context,
+  void ReduceKeyframeResolution(const std::shared_ptr<StreamContext>& context,
                                  int retry_width, int retry_height);
   int OnVideoEncoded(const std::string& channel_name,
                      const std::shared_ptr<StreamContext>& context,

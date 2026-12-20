@@ -75,6 +75,7 @@ class VideoChannelSend : public MediaChannel {
 
   uint32_t GetRtxSsrc() override { return rtx_ssrc_; }
 
+  static constexpr int kFrameTooLarge = -2;
   int SendVideo(const EncodedFrame& encoded_frame,
                 uint32_t* timestamp = nullptr) override;
 

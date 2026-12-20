@@ -45,15 +45,8 @@ constexpr int64_t kQueueDelayWindowMs = 1000;
 // while still absorbing normal arrival jitter.
 constexpr int kMaxQueuedDecodes = 2;
 constexpr int64_t kVideoCodecRetryIntervalMs = 1000;
-// Limit regular keyframe bytes independently of the pacer's queue draining.
-constexpr int64_t kDesktopKeyFrameBudgetMs = 180;
-// Startup and minimum-resolution recovery may borrow queue time. Admission pauses
-// following frames while the pacer drains it.
-constexpr int64_t kStartupKeyFrameBudgetMs = 600;
-constexpr size_t kStartupKeyFrameMaxBytes = 128 * 1024;
-// Native 1440p/4K text can require a larger synchronization frame even on a
-// fast link. The per-stream time budget remains binding on slower links.
-constexpr size_t kHighDetailKeyFrameMaxBytes = 512 * 1024;
+// Avoid an encode loop if even the minimum size exceeds receiver capacity.
+constexpr int64_t kOversizedFrameRetryMs = 500;
 // A decoder that never receives a synchronization point parses every delta
 // access unit, emits no frame, and reports success. Thirty inputs give a
 // half-second window at 60 fps, far longer than any healthy decode.
@@ -68,7 +61,7 @@ webrtc::TimeDelta PacerBurstInterval(bool relay_path, bool host_direct_lan) {
   return webrtc::PacingController::kDefaultBurstInterval;
 }
 
-bool UsesKeyframeSizeBudget(const MediaCodecConfig& config) {
+bool AdaptsDesktopResolution(const MediaCodecConfig& config) {
   return config.video_content_type == MiniRtcVideoContentTypeScreenContent &&
          config.video_degradation_preference !=
              MiniRtcVideoDegradationPreferenceMaintainResolution;
@@ -906,22 +899,21 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     const int64_t now_ms = clock_->CurrentTimeMs();
     if (now_ms < startup.guard_until_ms) return 0;
     int admission_fps = context->admission_frame_rate.value_or(media_config_.max_frame_rate);
-    if (startup.retry || (startup.pending && startup.oversizes)) {
-      // A discarded IDR used no wire time. Don't wait a full low-bandwidth
-      // capture interval to try its smaller replacement.
+    if (startup.retry) {
+      // Do not delay a receiver-requested startup retry at low cadence.
       admission_fps = std::min(media_config_.max_frame_rate, 30);
     } else if (now_ms < startup.settle_until_ms) {
       admission_fps = std::min(admission_fps, 8);
     }
     if (!video_frame_cadences_[channel_name].Accept(clock_->CurrentTimeUs(), admission_fps))
       return 0;
-    if (context->awaiting_budget_keyframe &&
-        clock_->CurrentTimeMs() < context->keyframe_retry_after_ms)
+    if (context->awaiting_keyframe &&
+        now_ms < context->oversized_frame_retry_after_ms)
       return 0;
     context->capture_input_frame_total.fetch_add(1,
                                                  std::memory_order_relaxed);
+    bool keyframe_pending = b_force_i_frame_.load() || context->awaiting_keyframe;
     {
-      bool keyframe_pending = b_force_i_frame_.load();
       if (!keyframe_pending) {
         std::lock_guard<std::mutex> keyframe_lock(force_i_frame_streams_mutex_);
         keyframe_pending = force_i_frame_streams_.count(channel_name) != 0;
@@ -938,9 +930,9 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     if (media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
         paced_sender_) {
       const auto backlog = paced_sender_->GetVideoBacklog();
-      if (startup.limit.pixels && backlog.keyframe_ssrc &&
-          backlog.keyframe_ssrc == context->ssrc.value_or(0) &&
-          now_ms < startup.recovery_until_ms) return 0;
+      // Coalesce refreshes until the preceding IDR has left the pacer.
+      if (backlog.keyframe_ssrc && backlog.keyframe_ssrc == context->ssrc.value_or(0) &&
+          (keyframe_pending || now_ms < startup.recovery_until_ms)) return 0;
       const bool expected_queue_full =
           backlog.remaining >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
       const bool oldest_packet_expired =
@@ -1017,13 +1009,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       context->last_static_detail_refresh_ms = -1;
       context->initial_resolution_recovery = true;
       context->native_resolution_probe_attempted = false;
-      context->keyframe_limited_upgrade = false;
-      context->keyframe_failed_pixels = 0;
-      context->keyframe_failed_bytes = 0;
-      context->keyframe_failure_ms = 0;
-      context->keyframe_same_resolution_retry = false;
-      context->keyframe_resolution_recovery.reset();
-      context->last_sent_keyframe.reset();
+      context->last_keyframe_resolution.reset();
       context->ResetPendingBandwidthMapping();
       context->ResetResolutionUpgradeProbe();
       context->ResetEncodedFrameRateTracking();
@@ -1049,16 +1035,14 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     }
 
     if (media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
-        (UsesKeyframeSizeBudget(media_config_) || !context->startup.attempted ||
-         context->startup.limit.pixels || context->startup.retry)) {
-      // A resize IDR competes for the stream's allocated wire time. Its old
-      // resolution's encoder target can be much smaller on a recovered path.
+        (!startup.attempted || startup.pending || startup.pixel_limit ||
+         startup.retry || force_i_frame)) {
+      // Use the stream allocation even if the old picture caps the encoder.
       int64_t frame_bitrate = context->fec_protection.media_bitrate_bps;
       if (frame_bitrate <= 0)
         frame_bitrate = context->desired_target_bitrate.value_or(0);
       if (frame_bitrate <= 0) {
         // Before this stream's first allocation only the aggregate is known.
-        const int64_t now_ms = clock_->CurrentTimeMs();
         int active_video = 0;
         for (const auto& [_, sender] : stream_senders_) {
           if (sender && sender->type == StreamType::kVideo &&
@@ -1069,13 +1053,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       const bool startup_keyframe =
           PrepareStartupKeyframe(context, frame_bitrate, &force_i_frame);
 
-      // For high-detail HEVC, try the working size. The encoded IDR's actual
-      // bytes decide its retry size below; a transient estimate alone should
-      // not downscale all subsequent desktop frames.
-      if (!startup_keyframe && UsesKeyframeSizeBudget(media_config_) &&
-          !context->keyframe_same_resolution_retry &&
-          force_i_frame && resolution_adapter_ &&
-          !resolution_adapter_->IsHighDetailBalancedHevc()) {
+      // Adapt a requested refresh before encoding. Dropping it afterwards
+      // would invalidate every dependent delta.
+      if (!startup_keyframe && force_i_frame && !context->awaiting_keyframe &&
+          !context->resolution_upgrade_probe_active && AdaptsDesktopResolution(media_config_)) {
         int width = 0;
         int height = 0;
         const bool mapped = resolution_adapter_->GetResolution(
@@ -1084,13 +1065,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         context->ApplyEncoderFloor(width, height);
         if (mapped && width < context->target_width.value_or(source_width) &&
             height < context->target_height.value_or(source_height)) {
-          NoteKeyframeBudgetFailure(context, width, height);
-          // This limits the next keyframe, not the confirmed network ceiling.
-          context->last_resolution_change_ms = clock_->CurrentTimeMs();
-          context->ResetEncodedFrameRateTracking();
-          context->ResetEncoderQualityTracking();
-          context->ResetEncodeQueueDelayTracking();
-          context->post_upgrade_protection_until_ms = 0;
+          ReduceKeyframeResolution(context, width, height);
         }
       }
     }
@@ -1136,7 +1111,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         // was waiting. Its enqueue also satisfies a FIR already consumed by
         // this input. New requests in force_i_frame_streams_ stay pending.
         if (context->last_keyframe_enqueue_us != last_keyframe) {
-          if (!source_changed && context->startup.limit.pixels) return;
+          if (!source_changed && context->startup.pixel_limit) return;
           // Admission ran before the previous encode published its IDR.
           // The pacer posts packets asynchronously, so its queue snapshot
           // may still be empty. Check the actual refresh cost before
@@ -1194,18 +1169,17 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           if (context->video_settings_generation == settings_generation &&
               context->source_width == source_width &&
               context->source_height == source_height &&
-              (UsesKeyframeSizeBudget(self->media_config_) || context->startup.pending) &&
+              (AdaptsDesktopResolution(self->media_config_) || context->startup.pending) &&
               context->FittedTarget(self->resolution_adapter_->GetMaxPixelsForQuality()) ==
                   target_resolution) {
-            const auto& last = context->last_sent_keyframe;
-            const auto previous = last ? std::make_pair(last->width, last->height)
-                                       : std::make_pair(source_width, source_height);
+            const auto previous = context->last_keyframe_resolution.value_or(
+                std::make_pair(source_width, source_height));
             const auto retry = HevcDownscaleRetry(target_resolution, previous, encoder_limits);
             if (retry.first && retry.first <= source_width && retry.second <= source_height) {
               context->encoder_floor = retry;
-              if (UsesKeyframeSizeBudget(self->media_config_))
+              if (AdaptsDesktopResolution(self->media_config_))
                 std::tie(context->target_width, context->target_height) = retry;
-              context->awaiting_budget_keyframe = true;
+              context->awaiting_keyframe = true;
               context->ClearResolutionUpgradeProbe();
               context->applied_target_bitrate.reset();
               force_i_frame = true;
@@ -1365,41 +1339,28 @@ bool IceTransportController::PrepareStartupKeyframe(
   // start even when the source or the user's quality preference changes.
   auto& startup = context->startup;
   const int64_t now_ms = clock_->CurrentTimeMs();
-  const bool adaptive = UsesKeyframeSizeBudget(media_config_);
+  const bool adaptive = AdaptsDesktopResolution(media_config_);
   const bool first = !startup.attempted;
   const bool retry = startup.retry;
   if (first || retry) {
-    const auto limit = DesktopStartup::InitialLimit(
+    const auto limit = DesktopStartup::InitialPixelLimit(
         relay_path_state_.load() == 1, frame_bitrate, startup_rtt_ms_.load());
     startup.attempted = true;
     if (retry)
       startup.StepDown(limit);
     else
-      startup.limit = limit;
-  } else if (!startup.pending && startup.limit.pixels &&
+      startup.pixel_limit = limit;
+  } else if (!startup.pending && startup.pixel_limit &&
              now_ms >= startup.settle_until_ms) {
     // Fixed resolution uses only a temporary cap. Reconfigure the encoder
     // on the next accepted capture, after the bootstrap IDR has drained.
     const int quality = resolution_adapter_->GetMaxPixelsForQuality();
     const auto previous = context->FittedTarget(quality);
-    startup.limit.pixels = 0;
+    startup.pixel_limit = 0;
     if (previous != context->FittedTarget(quality)) *force_keyframe = true;
   }
 
-  frame_bitrate = std::max<int64_t>(1, frame_bitrate);
-  context->regular_keyframe_size_budget_bytes = adaptive
-      ? std::max<int64_t>(MINIRTC_MAX_PAYLOAD_SIZE,
-                          frame_bitrate * kDesktopKeyFrameBudgetMs / 8000)
-      : 0;
-  context->keyframe_size_budget_bytes =
-      context->regular_keyframe_size_budget_bytes;
-  const bool high_detail = resolution_adapter_->IsHighDetailBalancedHevc();
-  const int64_t recovery_ms = high_detail ? 800 : kStartupKeyFrameBudgetMs;
-  context->recovery_keyframe_budget_bytes = adaptive ? std::min<int64_t>(
-      high_detail ? kHighDetailKeyFrameMaxBytes : kStartupKeyFrameMaxBytes,
-      frame_bitrate * recovery_ms / 8000) : 0;
-
-  if ((first || retry) && startup.limit.pixels) {
+  if ((first || retry) && startup.pixel_limit) {
     if (adaptive) {
       std::tie(context->target_width, context->target_height) =
           context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
@@ -1415,7 +1376,8 @@ bool IceTransportController::PrepareStartupKeyframe(
                                                   context->source_height,
                                                   &width, &height) == 0) {
       // Preserve a working HEVC encoder on a live switch.
-      if (!high_detail || !context->video_settings_generation ||
+      if (!resolution_adapter_->IsHighDetailBalancedHevc() ||
+          !context->video_settings_generation ||
           !IsStreamActive(*context, now_ms, /*include_capture=*/false) ||
           !context->target_width || !context->target_height) {
         context->target_width = width;
@@ -1427,8 +1389,7 @@ bool IceTransportController::PrepareStartupKeyframe(
   if (!startup.pending) return false;
   if (first || retry) {
     startup.started_ms = now_ms;
-    startup.oversizes = 0;
-    context->awaiting_budget_keyframe = true;
+    context->awaiting_keyframe = true;
     *force_keyframe = true;
   }
   if (context->StartupExpired(now_ms)) {
@@ -1436,57 +1397,39 @@ bool IceTransportController::PrepareStartupKeyframe(
     *force_keyframe = true;
     return false;
   }
-  if (startup.limit.pixels) {
-    // Even a very low allocation must leave room for a minimal IDR.
-    context->keyframe_size_budget_bytes = std::min<size_t>(
-        startup.limit.bytes, std::max<int64_t>(8 * 1024,
-            frame_bitrate * kStartupKeyFrameBudgetMs / 8000));
-  } else {
-    context->keyframe_size_budget_bytes = std::max(
-        context->regular_keyframe_size_budget_bytes,
-        context->recovery_keyframe_budget_bytes);
-  }
   return true;
 }
 
-void IceTransportController::NoteKeyframeBudgetFailure(
+void IceTransportController::ReduceKeyframeResolution(
     const std::shared_ptr<StreamContext>& context, int retry_width,
     int retry_height) {
-  // The caller holds stream_senders_mutex_. A budget retry may resize several
-  // times, but it is one failed trial and must retain the original backoff.
+  // The caller holds stream_senders_mutex_. Keep the original backoff
+  // when several reductions are needed to recover the same stream.
+  const int64_t now_ms = clock_->CurrentTimeMs();
   const bool probing = context->resolution_upgrade_probe_active;
   const int failed_width =
       context->target_width.value_or(context->source_width);
   const int failed_height =
       context->target_height.value_or(context->source_height);
-  // Retain the last deliverable synchronization point across successive
-  // reductions. Its measured size is a better recovery target than native.
-  const auto& last = context->last_sent_keyframe;
-  if (!probing && !context->awaiting_budget_keyframe && last &&
-      last->expires_ms > clock_->CurrentTimeMs() &&
-      last->width > retry_width && last->height > retry_height &&
-      !context->keyframe_resolution_recovery) {
-    context->keyframe_resolution_recovery = last;
-  }
   context->target_width = std::min(retry_width, failed_width);
   context->target_height = std::min(retry_height, failed_height);
   if (probing) {
-    if (context->resolution_upgrade_probe_fast) context->keyframe_resolution_recovery.reset();
     context->target_width = std::min(
         *context->target_width, context->resolution_upgrade_probe_base_width);
     context->target_height = std::min(
         *context->target_height, context->resolution_upgrade_probe_base_height);
   }
-  if ((!context->awaiting_budget_keyframe ||
-       context->keyframe_same_resolution_retry) &&
-      (probing || context->mapped_target_width.has_value())) {
-    context->BackoffResolutionUpgrade(clock_->CurrentTimeMs());
+  if (probing || (!context->awaiting_keyframe && context->mapped_target_width)) {
+    context->BackoffResolutionUpgrade(now_ms);
   } else {
     context->ClearResolutionUpgradeProbe();
   }
-  context->keyframe_limited_upgrade = true;
-  context->keyframe_same_resolution_retry = false;
-  context->awaiting_budget_keyframe = true;
+  context->last_resolution_change_ms = now_ms;
+  context->ResetEncodedFrameRateTracking();
+  context->ResetEncoderQualityTracking();
+  context->ResetEncodeQueueDelayTracking();
+  context->post_upgrade_protection_until_ms = 0;
+  context->awaiting_keyframe = true;
 }
 
 void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
@@ -1536,39 +1479,12 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       maintain_frame_rate ? 750 : (balanced ? 1500 : 3000);
 
   const int64_t now_ms = clock_->CurrentTimeMs();
-  if (context->keyframe_resolution_recovery &&
-      now_ms >= context->keyframe_resolution_recovery->expires_ms) {
-    context->keyframe_resolution_recovery.reset();
-  }
-  bool keyframe_recovery = false;
-  if (balanced_screen_content && context->keyframe_resolution_recovery &&
-      resolution_adapter_) {
-    const auto& recovery = *context->keyframe_resolution_recovery;
-    int budget_width = 0, budget_height = 0;
-    const int bitrate = static_cast<int>(std::min<int64_t>(
-        std::numeric_limits<int>::max(),
-        static_cast<int64_t>(context->keyframe_size_budget_bytes) * 8000 /
-            kDesktopKeyFrameBudgetMs));
-    keyframe_recovery =
-        recovery.projected_bytes > 0 &&
-        recovery.projected_bytes <= context->keyframe_size_budget_bytes &&
-        context->mapped_target_width.value_or(0) >= recovery.width &&
-        context->mapped_target_height.value_or(0) >= recovery.height &&
-        static_cast<int64_t>(context->target_width.value_or(0)) *
-                context->target_height.value_or(0) <
-            static_cast<int64_t>(recovery.width) * recovery.height &&
-        resolution_adapter_->GetResolution(
-            bitrate, context->source_width, context->source_height,
-            &budget_width, &budget_height) == 0 &&
-        budget_width >= recovery.width && budget_height >= recovery.height;
-  }
   const bool initial_fast_recovery =
       balanced_screen_content && context->initial_resolution_recovery &&
       now_ms - context->source_resolution_initialized_ms <= 30000;
   // Native output skips scaling. Give it one direct trial even if bandwidth
   // confirmation arrives after the initial fast window or a smaller trial
-  // failed. A prior native attempt, failure backoff, quality and send budget
-  // still constrain this opportunity.
+  // failed. Check the current media allocation before starting the trial.
   bool late_native_recovery = false;
   if (balanced_screen_content && !initial_fast_recovery &&
       !context->native_resolution_probe_attempted && resolution_adapter_ &&
@@ -1577,14 +1493,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       context->mapped_target_height.value_or(0) >= context->source_height &&
       (context->target_width != context->source_width ||
        context->target_height != context->source_height)) {
-    int admission_bitrate = std::numeric_limits<int>::max();
-    if (context->keyframe_limited_upgrade &&
-        context->keyframe_size_budget_bytes > 0) {
-      admission_bitrate = static_cast<int>(std::min<int64_t>(
-          admission_bitrate,
-          static_cast<int64_t>(context->keyframe_size_budget_bytes) * 8000 /
-              kDesktopKeyFrameBudgetMs));
-    }
+    const int admission_bitrate = static_cast<int>(context->fec_protection.media_bitrate_bps);
     int width = 0, height = 0;
     late_native_recovery = resolution_adapter_->GetResolution(
                                admission_bitrate, context->source_width,
@@ -1593,7 +1502,6 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
                            height == context->source_height;
   }
   const bool fast_recovery = initial_fast_recovery || late_native_recovery ||
-                             keyframe_recovery ||
                              context->resolution_upgrade_probe_fast;
   const int kFrameRateWindowMs = fast_recovery ? 500 : 1000;
   const int kFrameRateHealthyDurationMs = fast_recovery ? 500 : 2000;
@@ -1917,7 +1825,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
 
   // Resolution priority adapts temporal load through the frame dropper before
   // encoding. Keep its spatial detail while the network budget recovers.
-  if (maintain_resolution || context->startup.limit.pixels) {
+  if (maintain_resolution || context->startup.pixel_limit) {
     return;
   }
 
@@ -2082,9 +1990,6 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     float rollback_qp = kMaxNormalizedQpForUpgrade;
     if (h264_screen) {
       rollback_qp = 37.0f / 51;
-    } else if (balanced_screen_content && context->keyframe_limited_upgrade &&
-               !sustained_high_pacer_rejection) {
-      rollback_qp = 0.68f;
     }
     const bool probe_qp_too_high =
         probe_duration_ms >= kUpgradeProbeMinDurationMs &&
@@ -2101,7 +2006,6 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           context->resolution_upgrade_probe_target_width;
       const int failed_height =
           context->resolution_upgrade_probe_target_height;
-      if (context->resolution_upgrade_probe_fast) context->keyframe_resolution_recovery.reset();
       const int backoff_ms = context->BackoffResolutionUpgrade(now_ms);
 
       LOG_INFO(
@@ -2253,10 +2157,6 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         nh = std::min(*context->mapped_target_height, quality_height);
       }
     }
-    if (keyframe_recovery) {
-      nw = context->keyframe_resolution_recovery->width;
-      nh = context->keyframe_resolution_recovery->height;
-    }
     if (context->mapped_target_width && context->mapped_target_height &&
         nw * nh > *context->mapped_target_width *
                       *context->mapped_target_height) {
@@ -2266,58 +2166,25 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     if (nw * nh <= bw * bh) {
       return;
     }
-    // Once a keyframe has demonstrated a budget limit, a preserved static
-    // ceiling must not repeatedly launch trials the current send budget cannot
-    // carry. Probing the network can raise this temporary admission ceiling.
-    if (context->keyframe_limited_upgrade &&
-        context->keyframe_size_budget_bytes > 0) {
-      int budget_width = 0, budget_height = 0;
-      const int bitrate = static_cast<int>(std::min<int64_t>(
-          std::numeric_limits<int>::max(),
-          static_cast<int64_t>(context->keyframe_size_budget_bytes) * 8000 /
-              kDesktopKeyFrameBudgetMs));
-      if (resolution_adapter_->GetResolution(
-              bitrate, context->source_width, context->source_height,
-              &budget_width, &budget_height) == 0 &&
-          static_cast<int64_t>(budget_width) * budget_height <
-              static_cast<int64_t>(nw) * nh) {
-        nw = budget_width;
-        nh = budget_height;
-      }
-      if (static_cast<int64_t>(nw) * nh <= static_cast<int64_t>(bw) * bh ||
-          (!keyframe_recovery &&
-           static_cast<int64_t>(nw) * nh >= context->keyframe_failed_pixels &&
-           context->keyframe_size_budget_bytes <
-               context->keyframe_failed_bytes &&
-           now_ms - context->keyframe_failure_ms < 30000)) {
+    if (balanced_screen_content && paced_sender_) {
+      const auto backlog = paced_sender_->GetVideoBacklog();
+      if (backlog.keyframe_ssrc ||
+          std::max(backlog.remaining, backlog.oldest) >=
+              TimeDelta::Millis(kDesktopFrameAdmissionQueueMs))
         return;
-      }
-    }
-    if (fast_recovery && context->keyframe_limited_upgrade) {
-      // A usable bitrate and a previous keyframe do not guarantee that the
-      // encoder can immediately sustain the entire jump. Validate intermediate
-      // sizes so a failed larger trial rolls back to a recently proven size.
-      std::tie(nw, nh) = FitVideoResolution(nw, nh, bw * 2, bh * 2);
-    }
-    if (nw * nh <= bw * bh) {
-      return;
     }
     if (!context->encoded_frame_rate_ready ||
         context->upgrade_frame_rate_healthy_since_ms == 0 ||
         now_ms - context->upgrade_frame_rate_healthy_since_ms <
             kFrameRateHealthyDurationMs ||
         context->normalized_qp_ewma > admission_qp ||
-        (!keyframe_recovery && now_ms < context->next_resolution_upgrade_probe_ms) ||
+        now_ms < context->next_resolution_upgrade_probe_ms ||
         now_ms - context->last_resolution_change_ms < upgrade_cooldown_ms) {
       return;
     }
 
     LOG_INFO("Resolution upgrade probe started: channel={} {}x{} -> {}x{}",
              channel_name, bw, bh, nw, nh);
-    if (keyframe_recovery && nw == context->keyframe_resolution_recovery->width &&
-        nh == context->keyframe_resolution_recovery->height) {
-      context->keyframe_resolution_recovery.reset();
-    }
     if (nw == context->source_width && nh == context->source_height) {
       context->native_resolution_probe_attempted = true;
     }
@@ -2456,8 +2323,8 @@ void IceTransportController::FullIntraRequest(uint32_t media_ssrc) {
   for (const auto& [name, context] : stream_senders_) {
     if (!context || context->type != StreamType::kVideo ||
         context->ssrc.value_or(0) != media_ssrc || name.empty()) continue;
-    // FIRs can cross the start of a new IDR. Give queued startup packets
-    // their assembly window, but let a subsequent FIR recover a lost IDR.
+    // FIRs can cross the start of a new IDR. Coalesce early requests
+    // while the startup picture drains, then allow recovery after loss.
     const int64_t now_ms = clock_->CurrentTimeMs();
     auto& startup = context->startup;
     if (now_ms < startup.guard_until_ms) return;
@@ -2502,10 +2369,9 @@ int IceTransportController::OnVideoEncoded(
     const int result = context->transceiver->SendVideo(encoded_frame, rtp_timestamp);
     if (result < 0) {
       context->video_send_diagnostics.OnPacketDiscarded(encoded_frame.CapturedTimestamp());
-      LOG_WARN("Video enqueue failed: channel={} ssrc={} capture_us={} bytes={}",
+      LOG_WARN("Video enqueue failed: channel={} ssrc={} capture_us={} bytes={} result={}",
                channel_name, context->ssrc.value_or(0), encoded_frame.CapturedTimestamp(),
-               encoded_frame.Size());
-      FullIntraRequest(channel_name);
+               encoded_frame.Size(), result);
     }
     return result;
   };
@@ -2519,171 +2385,13 @@ int IceTransportController::OnVideoEncoded(
         context->video_settings_generation != settings_generation) {
       return -1;
     }
-    context->last_active_time = clock_->CurrentTimeMs();
-    size_t budget = context->keyframe_size_budget_bytes;
-    if (context->discarded_keyframe_capture_us > 0 &&
-        encoded_frame.CapturedTimestamp() > 0 &&
-        encoded_frame.CapturedTimestamp() <=
-            context->discarded_keyframe_capture_us) {
-      return 0;
-    }
     const int64_t now_ms = clock_->CurrentTimeMs();
+    context->last_active_time = now_ms;
     auto& startup = context->startup;
-    if (context->StartupExpired(now_ms)) {
-      context->ResetStartup();
-      budget = context->keyframe_size_budget_bytes;
-    }
-    const bool limited = startup.pending && startup.limit.pixels;
-    int floor_width = 0, floor_height = 0;
-    bool at_floor = false;
-    bool retry_delivered_size = false;
-    if (budget > 0 && keyframe && encoded_frame.Size() > budget) {
-      std::tie(floor_width, floor_height) = ResolutionAdapter::MinimumResolution(
-          context->source_width, context->source_height);
-      context->ApplyEncoderFloor(floor_width, floor_height);
-      at_floor = static_cast<int>(encoded_frame.EncodedWidth()) <= floor_width ||
-                 static_cast<int>(encoded_frame.EncodedHeight()) <= floor_height;
-      // A text-heavy refresh can exceed the regular 180 ms allowance. On a
-      // healthy balanced stream, try the bounded recovery budget before
-      // shrinking an established picture just to fit a single IDR.
-      const auto& last = context->last_sent_keyframe;
-      const bool balanced_refresh =
-          media_config_.video_degradation_preference ==
-              MiniRtcVideoDegradationPreferenceBalanced &&
-          last && last->width >= static_cast<int>(encoded_frame.EncodedWidth()) &&
-          last->height >= static_cast<int>(encoded_frame.EncodedHeight()) &&
-          !context->resolution_upgrade_network_blocked &&
-          !context->resolution_upgrade_probe_active && !startup.pending;
-      if (limited && at_floor && startup.oversizes) {
-        // Some hardware has a high minimum size. Allow one second of media
-        // at the floor, still bounded even on an optimistic initial rate.
-        const auto floor_budget = std::clamp<int64_t>(
-            context->fec_protection.media_bitrate_bps / 8, 0,
-            DesktopStartup::kRelay.bytes);
-        budget = std::max<size_t>(budget, floor_budget);
-      }
-      if (!limited &&
-          (at_floor || balanced_refresh || resolution_adapter_->IsHighDetailBalancedHevc()) &&
-          paced_sender_ &&
-          paced_sender_->ExpectedQueueTime() < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
-          paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs)) {
-        // Charge a bounded recovery frame to the frame dropper and let
-        // normal queue admission pause captures while the pacer drains.
-        budget = std::max(budget, context->recovery_keyframe_budget_bytes);
-        retry_delivered_size = resolution_adapter_->IsHighDetailBalancedHevc() &&
-            last && last->expires_ms > now_ms && last->projected_bytes <= budget &&
-            last->width == static_cast<int>(encoded_frame.EncodedWidth()) &&
-            last->height == static_cast<int>(encoded_frame.EncodedHeight());
-      }
-    }
-    if (budget > 0 && keyframe && encoded_frame.Size() > budget) {
-      bool startup_retry = false;
-      if (startup.pending) {
-        startup_retry = ++startup.oversizes <= (limited ? 3 : 1);
-        if (!startup_retry) {
-          context->ResetStartup();
-          budget = context->keyframe_size_budget_bytes;
-        }
-      }
-      // One modest overshoot at a proven healthy size can be scene-dependent.
-      // Discard it and request one fresh keyframe before changing resolution.
-      // Never send over budget or grant this retry to an unproven upgrade.
-      const bool recently_healthy_size =
-          context->encoded_frame_rate_ready &&
-          context->measured_encoded_frame_rate >=
-              VideoAdaptationPolicy::UpgradeFrameRate(
-                  media_config_.max_frame_rate, true) &&
-          context->encoded_frame_rate_healthy_since_ms > 0 &&
-          now_ms - context->encoded_frame_rate_healthy_since_ms >= 2000 &&
-          now_ms - context->last_resolution_change_ms >= 2000 &&
-          context->encode_queue_delay_window_ready &&
-          context->p95_encode_queue_delay_ms <= 33 &&
-          context->normalized_qp_ewma >= 0 &&
-          context->normalized_qp_ewma <= 0.60f &&
-          static_cast<double>(encoded_frame.Size()) <= budget * 1.25;
-      const bool retry_same_resolution =
-          media_config_.video_degradation_preference ==
-              MiniRtcVideoDegradationPreferenceBalanced &&
-          media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
-          !context->resolution_upgrade_probe_active &&
-          !context->awaiting_budget_keyframe &&
-          !context->resolution_upgrade_network_blocked &&
-          context->keyframe_budget_retry_count == 0 &&
-          encoded_frame.EncodedWidth() == context->target_width &&
-          encoded_frame.EncodedHeight() == context->target_height &&
-          (retry_delivered_size || recently_healthy_size);
-      if (retry_same_resolution) {
-        context->keyframe_resolution_recovery =
-            StreamContext::KeyframeResolutionRecovery{
-                static_cast<int>(encoded_frame.EncodedWidth()),
-                static_cast<int>(encoded_frame.EncodedHeight()),
-                now_ms + 30000};
-        context->keyframe_same_resolution_retry = true;
-        context->keyframe_budget_retry_count = 1;
-        context->awaiting_budget_keyframe = true;
-        context->discarded_keyframe_capture_us =
-            std::max(context->discarded_keyframe_capture_us,
-                     encoded_frame.CapturedTimestamp());
-        FullIntraRequest(channel_name);
-        return 0;
-      }
-      // Preserve the hard send budget, but a small first overshoot only needs
-      // a proportional resize. Repeated or large overshoots need more headroom
-      // because size does not scale exactly with area across key frames.
-      const bool small_first_overshoot =
-          context->keyframe_budget_retry_count == 0 &&
-          static_cast<double>(encoded_frame.Size()) <=
-              static_cast<double>(budget) * 1.10;
-      const double headroom = small_first_overshoot ? 0.98 : 0.8;
-      double scale = std::sqrt(headroom * static_cast<double>(budget) /
-                               encoded_frame.Size());
-      if (startup_retry) {
-        // Leave enough headroom to avoid spending startup on tiny resizes.
-        scale = startup.oversizes >= 3 ? 0.0 : std::min(scale, 0.75);
-      }
-      context->keyframe_budget_retry_count =
-          std::min(1000, context->keyframe_budget_retry_count + 1);
-      const int width = std::max(floor_width,
-          static_cast<int>(encoded_frame.EncodedWidth() * scale) & ~1);
-      const int height = std::max(floor_height,
-          static_cast<int>(encoded_frame.EncodedHeight() * scale) & ~1);
-      if (at_floor) {
-        // External FIRs are coalesced with this retry. An encoder that cannot
-        // fit even the smallest frame must not re-encode it on every capture.
-        context->keyframe_retry_after_ms = now_ms + std::min(
-            500, 50 * context->keyframe_budget_retry_count);
-      }
-      if (!at_floor || now_ms >= context->next_keyframe_retry_log_ms) {
-        context->next_keyframe_retry_log_ms = now_ms + 5000;
-        LOG_INFO("Keyframe budget retry: channel={} capture_us={} bytes={} "
-                 "budget={} size={}x{} retry={}x{} attempt={} pacer_ms={}",
-                 channel_name, encoded_frame.CapturedTimestamp(), encoded_frame.Size(),
-                 budget, encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight(),
-                 width, height, context->keyframe_budget_retry_count,
-                 paced_sender_ ? paced_sender_->ExpectedQueueTime().ms() : 0);
-      }
-      if (startup_retry && limited)
-        startup.limit.pixels = std::min(startup.limit.pixels, width * height);
-      if (UsesKeyframeSizeBudget(media_config_))
-        NoteKeyframeBudgetFailure(context, width, height);
-      context->keyframe_failed_pixels =
-          static_cast<int64_t>(encoded_frame.EncodedWidth()) *
-          encoded_frame.EncodedHeight();
-      context->keyframe_failed_bytes =
-          encoded_frame.Size() + encoded_frame.Size() / 20;
-      context->keyframe_failure_ms = clock_->CurrentTimeMs();
-      context->last_resolution_change_ms = clock_->CurrentTimeMs();
-      context->ResetEncodedFrameRateTracking();
-      context->ResetEncoderQualityTracking();
-      context->ResetEncodeQueueDelayTracking();
-      context->post_upgrade_protection_until_ms = 0;
-      context->discarded_keyframe_capture_us =
-          std::max(context->discarded_keyframe_capture_us,
-                   encoded_frame.CapturedTimestamp());
-      FullIntraRequest(channel_name);
-      return 0;
-    }
-    if (context->awaiting_budget_keyframe && !keyframe) {
+    if (context->StartupExpired(now_ms)) context->ResetStartup();
+    const bool limited = startup.pending && startup.pixel_limit;
+
+    if (context->awaiting_keyframe && !keyframe) {
       // These frames may reference the key frame we discarded, including
       // output already in flight in an asynchronous hardware encoder.
       FullIntraRequest(channel_name);
@@ -2703,11 +2411,25 @@ int IceTransportController::OnVideoEncoded(
       uint32_t rtp_timestamp = 0;
       const int result = enqueue(&rtp_timestamp);
       if (result < 0) {
-        context->awaiting_budget_keyframe = true;
+        if (result == VideoChannelSend::kFrameTooLarge) {
+          // Only the receiver's reassembly limit can force a smaller refresh.
+          auto [width, height] = resolution_adapter_->GetNextLowerResolution(
+              encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight(),
+              context->source_width, context->source_height);
+          context->ApplyEncoderFloor(width, height);
+          if (AdaptsDesktopResolution(media_config_) && width > 0 && height > 0 &&
+              width < int(encoded_frame.EncodedWidth()) &&
+              height < int(encoded_frame.EncodedHeight())) {
+            ReduceKeyframeResolution(context, width, height);
+          } else {
+            context->oversized_frame_retry_after_ms = now_ms + kOversizedFrameRetryMs;
+          }
+        }
+        context->InvalidateVideoReference();
+        FullIntraRequest(channel_name);
         return result;
       }
       context->last_keyframe_enqueue_us = clock_->CurrentTimeUs();
-      context->last_keyframe_capture_us = encoded_frame.CapturedTimestamp();
       context->last_keyframe_allocation_bps =
           context->fec_protection.media_bitrate_bps;
       // An encoder can take several inputs to prepare a lower-rate stream.
@@ -2719,58 +2441,33 @@ int IceTransportController::OnVideoEncoded(
       }
       if (startup.pending) {
         startup = queued;
-        context->FinishStartupKeyframe();
+        startup.pending = false;
       } else if (startup.recovery_until_ms) {
         // A different synchronization point supersedes the startup IDR.
         context->ResetStartup();
       }
-      if (context->keyframe_resolution_recovery) {
-        auto& recovery = *context->keyframe_resolution_recovery;
-        const int64_t pixels =
-            static_cast<int64_t>(encoded_frame.EncodedWidth()) *
-            encoded_frame.EncodedHeight();
-        const int64_t target_pixels =
-            static_cast<int64_t>(recovery.width) * recovery.height;
-        if (encoded_frame.EncodedWidth() == recovery.width &&
-            encoded_frame.EncodedHeight() == recovery.height) {
-          context->keyframe_resolution_recovery.reset();
-        } else if (pixels > 0 && pixels < target_pixels &&
-                   pixels * 2 >= target_pixels &&
-                   clock_->CurrentTimeMs() < recovery.expires_ms) {
-          // Only extrapolate from a nearby, successfully encoded size. Keep
-          // 25% margin and enforce the hard budget again at the trial size.
-          recovery.projected_bytes = static_cast<double>(encoded_frame.Size()) *
-                                     target_pixels / pixels * 1.25;
-        }
-      }
       if (limited) {
         LOG_INFO("Desktop startup queued: channel={} size={}x{} bytes={} "
-                 "budget={} retry={} rtt_ms={} hold_ms={}",
+                 "retry={} rtt_ms={} hold_ms={}",
                  channel_name, encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight(),
-                 encoded_frame.Size(), budget, startup.retries,
+                 encoded_frame.Size(), startup.retries,
                  startup_rtt_ms_.load(), startup.settle_until_ms - now_ms);
       }
-      if (UsesKeyframeSizeBudget(media_config_)) {
-        context->last_sent_keyframe = StreamContext::KeyframeResolutionRecovery{
-            static_cast<int>(encoded_frame.EncodedWidth()),
-            static_cast<int>(encoded_frame.EncodedHeight()), now_ms + 30000,
-            encoded_frame.Size() * 1.15};
-        if (!limited && context->awaiting_budget_keyframe) {
+      if (AdaptsDesktopResolution(media_config_)) {
+        context->last_keyframe_resolution.emplace(
+            encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight());
+        if (!limited && context->awaiting_keyframe) {
           LOG_INFO("Keyframe recovery queued: channel={} ssrc={} rtp_ts={} capture_us={} "
-                   "size={}x{} bytes={} budget={} retries={}", channel_name,
+                   "size={}x{} bytes={}", channel_name,
                    context->ssrc.value_or(0), rtp_timestamp,
                    encoded_frame.CapturedTimestamp(), encoded_frame.EncodedWidth(),
-                   encoded_frame.EncodedHeight(), encoded_frame.Size(), budget,
-                   context->keyframe_budget_retry_count);
+                   encoded_frame.EncodedHeight(), encoded_frame.Size());
         }
       }
-      context->keyframe_retry_after_ms = 0;
-      context->awaiting_budget_keyframe = false;
-      context->keyframe_same_resolution_retry = false;
-      context->keyframe_budget_retry_count = 0;
+      context->oversized_frame_retry_after_ms = 0;
+      context->awaiting_keyframe = false;
     }
-    context->video_rate_control.Fill(encoded_frame.Size(), keyframe,
-                                     clock_->CurrentTimeMs());
+    context->video_rate_control.Fill(encoded_frame.Size(), keyframe, now_ms);
   }
 
   if (measure_encode_delay) {
@@ -2785,12 +2482,23 @@ int IceTransportController::OnVideoEncoded(
       !context->transceiver || context->video_settings_generation != settings_generation) {
     return -1;
   }
-  if (video_send_paused_ || context->awaiting_budget_keyframe ||
-      (encoded_frame.CapturedTimestamp() > 0 &&
-       encoded_frame.CapturedTimestamp() <= context->discarded_keyframe_capture_us)) {
-    return 0;
+  if (video_send_paused_ || context->awaiting_keyframe) return 0;
+  const auto last_keyframe = context->last_keyframe_enqueue_us;
+  const int result = enqueue(nullptr);
+  if (result < 0) {
+    // A failed reference delta also breaks the chain. A newer IDR may have
+    // repaired it while we switched to the exclusive sender lock.
+    lock.unlock();
+    std::unique_lock write_lock(stream_senders_mutex_);
+    const auto current = stream_senders_.find(channel_name);
+    if (current != stream_senders_.end() && current->second == context &&
+        context->video_settings_generation == settings_generation &&
+        context->last_keyframe_enqueue_us == last_keyframe) {
+      context->InvalidateVideoReference();
+      FullIntraRequest(channel_name);
+    }
   }
-  return enqueue(nullptr);
+  return result;
 }
 
 int IceTransportController::SendAudio(const MiniRtcAudioFrame* audio_frame,
@@ -3698,12 +3406,6 @@ int IceTransportController::UpdateVideoSettings(
       context->native_resolution_probe_attempted = false;
       context->source_resolution_initialized_ms = self->clock_->CurrentTimeMs();
       context->last_resolution_change_ms = self->clock_->CurrentTimeMs();
-      context->keyframe_resolution_recovery.reset();
-      context->keyframe_limited_upgrade = false;
-      context->keyframe_failed_pixels = 0;
-      context->keyframe_failed_bytes = 0;
-      context->keyframe_failure_ms = 0;
-      context->keyframe_same_resolution_retry = false;
       context->last_static_detail_refresh_ms = -1;
       context->ResetStartup();
       context->mapped_target_width.reset();
@@ -3714,17 +3416,11 @@ int IceTransportController::UpdateVideoSettings(
       context->ResetEncoderQualityTracking();
       context->ResetEncodeQueueDelayTracking();
       context->post_upgrade_protection_until_ms = 0;
-      context->awaiting_budget_keyframe = false;
-      context->keyframe_budget_retry_count = 0;
-      context->discarded_keyframe_capture_us = 0;
-      context->keyframe_size_budget_bytes = 0;
-      context->keyframe_retry_after_ms = 0;
-      context->recovery_keyframe_budget_bytes = 0;
+      context->awaiting_keyframe = false;
+      context->oversized_frame_retry_after_ms = 0;
       context->last_keyframe_enqueue_us.reset();
       context->last_keyframe_allocation_bps = 0;
-      context->last_keyframe_capture_us = 0;
-      context->last_sent_keyframe.reset();
-      context->regular_keyframe_size_budget_bytes = 0;
+      context->last_keyframe_resolution.reset();
       context->resolution_upgrade_network_blocked = false;
       self->FullIntraRequest(name);
     }
@@ -4251,7 +3947,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
                 network_estimate.loss_rate_ratio, network_rtt_ms);
         for (auto& [channel_name, context] : stream_senders_) {
           if (!has_recent_video_output(context) || !context->codec ||
-              context->startup.limit.pixels) {
+              context->startup.pixel_limit) {
             continue;
           }
           const int sub_target_bitrate = static_cast<int>(context->fec_protection.media_bitrate_bps);
@@ -4355,13 +4051,20 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
           }
 
           // A still page needs one sharp refresh, even when its capture rate
-          // cannot qualify a moving-video upgrade. A failed IDR still goes
-          // through bounded recovery; let the stream settle before retrying.
-          const bool refresh_detail = idle_detail && !context->awaiting_budget_keyframe &&
+          // cannot qualify a moving-video upgrade. Let the stream settle
+          // after a rollback before trying another upgrade.
+          const bool refresh_detail = idle_detail && !context->awaiting_keyframe &&
               !context->resolution_upgrade_probe_active &&
+              now_ms >= context->next_resolution_upgrade_probe_ms &&
               (context->last_static_detail_refresh_ms < 0 ||
                now_ms - context->last_static_detail_refresh_ms >= 15000);
           if (context->freeze_resolution && (!allow_spatial_downgrade || refresh_detail)) {
+            if (refresh_detail && paced_sender_) {
+              const auto backlog = paced_sender_->GetVideoBacklog();
+              if (backlog.keyframe_ssrc ||
+                  std::max(backlog.remaining, backlog.oldest) > TimeDelta::Millis(20))
+                continue;
+            }
             // Quality-priority static content can use the selected quality
             // ceiling even when its instantaneous bitrate is low. Still respect
             // Low/Medium caps instead of unconditionally restoring native.
@@ -4642,7 +4345,6 @@ void IceTransportController::UpdateFecProtection() {
   }
   const auto [oldest, remaining, keyframe_ssrc] = paced_sender_->GetVideoBacklog();
   const int64_t queue_ms = std::max(remaining, oldest).ms();
-  std::optional<std::pair<uint32_t, int64_t>> abandoned;
   const auto mode = video_fec_.enabled ? fec_mode_.load() : FecMode::kOff;
   const bool log = fec_log_ms_ < 0 || now_ms - fec_log_ms_ >= 5000;
   bool publish = false;
@@ -4722,30 +4424,12 @@ void IceTransportController::UpdateFecProtection() {
                                    protection_fraction);
         config.media_bitrate_bps = std::min<int64_t>(config.media_bitrate_bps,
             resolution_adapter_->MaxMediaBitrate(c->source_width, c->source_height));
-        // Only replace a draining startup IDR if a rate cut makes it
-        // impossible to meet the receiver's assembly deadline. Queue times
-        // are aggregate, so they cannot justify discarding on multiple displays.
-        if (ssrc && ssrc == keyframe_ssrc && now_ms < c->startup.recovery_until_ms) {
-          const bool misses_deadline = oldest + remaining >=
-              TimeDelta::Millis(video_recovery::kKeyframeAssemblyLimitMs);
-          const bool heavy_loss = network.feedback.samples >= 40 &&
-                                  network.feedback.loss_rate() >= 0.10;
-          if (new_snapshot && videos == 1 && misses_deadline &&
-              c->last_keyframe_capture_us > 0 && config.media_bitrate_bps > 0 &&
-              c->last_keyframe_allocation_bps >= 2 * config.media_bitrate_bps &&
-              oldest >= TimeDelta::Millis(350) &&
-              remaining >= TimeDelta::Millis(heavy_loss ? 700 : video_recovery::kDeltaAssemblyLimitMs)) {
-            abandoned = {ssrc, c->last_keyframe_capture_us};
-            c->discarded_keyframe_capture_us = std::max(
-                c->discarded_keyframe_capture_us, c->last_keyframe_capture_us);
-            c->startup.RequestRetry(now_ms);
-            c->awaiting_budget_keyframe = true;
-            c->last_keyframe_allocation_bps = 0;
-            FullIntraRequest(item.first);
-          } else if (now_ms + 75 >= c->startup.settle_until_ms) {
-            c->startup.settle_until_ms = now_ms + DesktopStartup::kProbeGuardMs;
-            HoldStartupProbes(DesktopStartup::kProbeGuardMs);
-          }
+        // A rate cut can delay an in-flight keyframe. Extend the probe
+        // guard while it drains without invalidating its reference chain.
+        if (ssrc && ssrc == keyframe_ssrc && now_ms < c->startup.recovery_until_ms &&
+            now_ms + 75 >= c->startup.settle_until_ms) {
+          c->startup.settle_until_ms = now_ms + DesktopStartup::kProbeGuardMs;
+          HoldStartupProbes(DesktopStartup::kProbeGuardMs);
         }
         media_total += config.media_bitrate_bps;
         fec_total += config.fec_bitrate_bps;
@@ -4857,9 +4541,6 @@ void IceTransportController::UpdateFecProtection() {
     publish = !fec_update_queued_;
     fec_update_queued_ = true;
   }
-  if (abandoned)
-    paced_sender_->AbandonVideoFrame(
-        abandoned->first, webrtc::Timestamp::Micros(abandoned->second));
   if (probe_limit != applied_probe_limit_bps_) {
     controller_->SetMaxTotalAllocatedBitrate(DataRate::BitsPerSec(probe_limit));
     paced_sender_->SetProbeBitrateLimit(probe_limit);
@@ -4956,7 +4637,7 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
       // Use the actual temporary size for rate updates as well as codec init.
       int width = context->target_width.value_or(context->source_width);
       int height = context->target_height.value_or(context->source_height);
-      if (context->startup.limit.pixels) {
+      if (context->startup.pixel_limit) {
         std::tie(width, height) =
             context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
       }

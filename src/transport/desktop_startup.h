@@ -18,45 +18,37 @@ namespace minirtc {
 // Per display, owned by the sender lock. A cap of zero leaves the established
 // desktop policy in control. These are pixel counts, also for portrait screens.
 struct DesktopStartup {
-  struct Limit {
-    int pixels = 0;
-    size_t bytes = 0;
-  };
-
-  static constexpr Limit kRelay{960 * 540, 26 * 1024};
-  static constexpr Limit kWeak{640 * 360, 22 * 1024};
-  static constexpr Limit kVeryWeak{480 * 270, 14 * 1024};
-  static constexpr Limit kFloor{320 * 180, 9 * 1024};
+  static constexpr int kRelayPixels = 960 * 540;
+  static constexpr int kWeakPixels = 640 * 360;
+  static constexpr int kVeryWeakPixels = 480 * 270;
+  static constexpr int kFloorPixels = 320 * 180;
   static constexpr int64_t kEncodeTimeoutMs = 1500;
   static constexpr int64_t kProbeGuardMs = 200;
+  // Only early refresh requests can step down the startup resolution.
+  static constexpr int64_t kRecoveryWindowMs = 5000;
 
-  static Limit InitialLimit(bool relay, int64_t bps, int64_t rtt_ms) {
+  static int InitialPixelLimit(bool relay, int64_t bps, int64_t rtt_ms) {
     // ICE measures latency before the first bandwidth report. A relay
     // starting rate can substantially overestimate a cellular downlink.
-    if ((bps > 0 && bps < 400'000) || rtt_ms >= 180) return kVeryWeak;
+    if ((bps > 0 && bps < 400'000) || rtt_ms >= 180) return kVeryWeakPixels;
     if ((bps > 0 && bps < 800'000) || rtt_ms >= 90)
-      return kWeak;
-    if (relay || rtt_ms >= 60) return kRelay;
-    return {};
+      return kWeakPixels;
+    if (relay || rtt_ms >= 60) return kRelayPixels;
+    return 0;
   }
 
-  // Only a receiver refresh request or an abandoned IDR can step down a
-  // picture already sent. A local ForceIdr (e.g. a monitor switch) cannot.
+  // A local ForceIdr (e.g. a monitor switch) must not step down the picture.
   void RequestRetry(int64_t now_ms) {
     if (pending || retry || now_ms >= recovery_until_ms || retries >= 3) return;
     retry = true;
   }
 
-  void StepDown(Limit current) {
-    const Limit next = sent_pixels > kWeak.pixels       ? kWeak
-                       : sent_pixels > kVeryWeak.pixels ? kVeryWeak
-                                                        : kFloor;
-    limit.pixels = std::min(sent_pixels, next.pixels);
-    limit.bytes = std::min(limit.bytes, next.bytes);
-    if (current.pixels) {
-      limit.pixels = std::min(limit.pixels, current.pixels);
-      limit.bytes = std::min(limit.bytes, current.bytes);
-    }
+  void StepDown(int current_limit) {
+    const int next = sent_pixels > kWeakPixels       ? kWeakPixels
+                     : sent_pixels > kVeryWeakPixels ? kVeryWeakPixels
+                                                     : kFloorPixels;
+    pixel_limit = std::min(sent_pixels, next);
+    if (current_limit) pixel_limit = std::min(pixel_limit, current_limit);
     ++retries;
     retry = false;
   }
@@ -65,7 +57,7 @@ struct DesktopStartup {
                    int64_t rtt_ms) {
     sent_pixels = pixels;
     if (!recovery_until_ms)
-      recovery_until_ms = now_ms + video_recovery::kKeyframeAssemblyLimitMs;
+      recovery_until_ms = now_ms + kRecoveryWindowMs;
     // A short guard covers asynchronous packetization. Then the actual
     // pacer backlog controls admission. Leave the receiver's repair window
     // open before a full-size refresh can supersede its outstanding RTX.
@@ -88,13 +80,12 @@ struct DesktopStartup {
   bool pending = false;
   bool retry = false;
   int retries = 0;
-  int oversizes = 0;
+  int pixel_limit = 0;
   int sent_pixels = 0;
   int64_t started_ms = 0;
   int64_t guard_until_ms = 0;
   int64_t settle_until_ms = 0;
   int64_t recovery_until_ms = 0;
-  Limit limit;
 };
 
 }  // namespace minirtc

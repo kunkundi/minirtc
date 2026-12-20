@@ -233,6 +233,10 @@ With native output, `frame.data` may be null even though `size` still contains t
 
 The initial `video_frame_rate` accepts 30, 60, 120 or 144 fps. Other values normalize to 60. During a session, `MiniRtcUpdateVideoSettings` also accepts 15 fps. Degradation preferences are `MaintainFrameRate`, `MaintainResolution`, and `Balanced`. The application still supplies captured frames at an appropriate cadence.
 
+For native desktop sharing, the sender chooses the initial resolution based on link conditions before encoding. Startup, recovery and resize keyframes share the same pacing queue. The receiver accepts up to 4096 RTP packets per frame and continues assembling a keyframe while new fragments arrive. If a keyframe exceeds this limit, the sender tries a smaller resolution when the selected policy allows it. If it cannot reduce the resolution, it waits at least 500 ms before retrying.
+
+When streaming to a browser, all video tracks and retransmissions on the connection share a 1 MiB send queue, including RTP extensions and estimated transport overhead. The sender serves rate-limited retransmissions first, then keyframes, then delta frames. Keyframes drain at the current pacing rate without a fixed deadline. The sender pauses encoding subsequent frames on that track while its keyframe drains. Delta frames retain their deadline. If other tracks occupy the space needed for a keyframe, the sender waits for room before retrying.
+
 <a id="video-bitrate"></a>
 
 ### Estimate video bitrate

@@ -650,22 +650,6 @@ void PacedSender::EnqueueReadyPacket(
   pacing_controller_.EnqueuePacket(std::move(packet));
 }
 
-void PacedSender::AbandonVideoFrame(uint32_t ssrc,
-                                   webrtc::Timestamp capture_time) {
-  RunOrPost([this, ssrc, capture_time] {
-    const auto stream = video_streams_.find(ssrc);
-    if (stream == video_streams_.end() ||
-        stream->second.keyframe_capture_time > capture_time)
-      return;
-    // The controller has already blocked dependent deltas. Retire the FEC
-    // block and reject late history callbacks until the replacement arrives.
-    OnKeyframeEnqueued(ssrc, capture_time + webrtc::TimeDelta::Micros(1));
-    RemovePacketsForSsrcOnQueue(ssrc);
-    if (auto rtx = GetRtxSsrcForMedia(ssrc)) RemovePacketsForSsrcOnQueue(*rtx);
-    MaybeProcessPackets(webrtc::Timestamp::MinusInfinity());
-  });
-}
-
 void PacedSender::RemovePacketsForSsrc(uint32_t ssrc) {
   RunOrPost([this, ssrc] {
     RemovePacketsForSsrcOnQueue(ssrc);

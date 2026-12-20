@@ -30,7 +30,8 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
   void Stop();
   void RegisterStream(
       uint32_t ssrc, std::shared_ptr<::rtc::RtcpSrReporter> reporter = nullptr);
-  bool CanEncode(uint32_t ssrc);
+  bool CanEncode(uint32_t ssrc, bool force_keyframe = false);
+  void RequestRefresh(uint32_t ssrc);
   void SetFrameDeadline(int deadline_ms);
   bool AdmitAudio(size_t payload_size);
   bool TakeKeyFrameRequest(uint32_t ssrc);
@@ -49,6 +50,8 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
   struct StreamState {
     bool waiting_for_keyframe = true;
     bool request_keyframe = true;
+    size_t queued_keyframe_packets = 0;
+    size_t retry_keyframe_bytes = 0;
     int64_t last_keyframe_request_ms = -1;
     int64_t last_freeze_request_ms = -1;
     int64_t active_ms = -1;
@@ -65,6 +68,16 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
     std::shared_ptr<::rtc::RtcpSrReporter> reporter;
     bool sequence_started = false;
     uint16_t next_sequence = 0;
+
+    void RequestRefresh() {
+      if (!queued_keyframe_packets) request_keyframe = true;
+    }
+    bool CanRequestKeyframe(int64_t now_ms) const {
+      return !queued_keyframe_packets &&
+             (request_keyframe || waiting_for_keyframe) &&
+             (last_keyframe_request_ms < 0 ||
+              now_ms - last_keyframe_request_ms >= 500);
+    }
   };
   struct Packet {
     ::rtc::message_ptr message;
@@ -76,7 +89,6 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
   };
   struct CachedPacket {
     Packet packet;
-    int64_t sent_ms;
     int64_t last_repair_ms = -1;
     int repairs = 0;
   };
@@ -97,7 +109,10 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
   WebQosController qos_;
   WebQosController::Budget budget_;
   std::unordered_map<uint32_t, StreamState> streams_;
-  std::deque<Packet> packets_;
+  // Repairs first, then complete keyframes in arrival order, then deltas.
+  // Both queues share the same byte limit and pacing tokens.
+  std::deque<Packet> priority_packets_;
+  std::deque<Packet> deltas_;
   size_t queued_bytes_ = 0;
   std::map<uint64_t, CachedPacket> cache_;
   size_t cache_bytes_ = 0;

@@ -401,6 +401,10 @@ void VideoChannelSend::Destroy() {
 int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
                                 uint32_t* timestamp) {
   if (!rtp_packetizer_ || !paced_sender_) return -1;
+  // Bound packetization work before accounting for smaller FEC payloads
+  // and codec headers. Check the exact number of packets below.
+  if (encoded_frame.Size() > rtp::kMaxVideoPacketsPerFrame * MAX_NALU_LEN)
+    return kFrameTooLarge;
   const bool is_key_frame =
       encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey;
   rtp_packetizer_->SetIsKeyFrame(is_key_frame);
@@ -411,8 +415,8 @@ int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
       rtp_packetizer_->Build((uint8_t*)encoded_frame.Buffer(),
                              (uint32_t)encoded_frame.Size(), rtp_timestamp,
                              true);
-  const auto packet_count =
-      static_cast<uint16_t>(std::min<size_t>(rtp_packets.size(), UINT16_MAX));
+  if (rtp_packets.size() > rtp::kMaxVideoPacketsPerFrame) return kFrameTooLarge;
+  const auto packet_count = static_cast<uint16_t>(rtp_packets.size());
   for (size_t index = 0; index < rtp_packets.size(); ++index) {
     auto* packet_to_send =
         static_cast<webrtc::RtpPacketToSend*>(rtp_packets[index].get());

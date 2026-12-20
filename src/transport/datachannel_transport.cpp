@@ -240,7 +240,14 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     LOG_ERROR("Encoder task queue not init");
     return -1;
   }
-  if (!media_handler_->CanEncode(stream->ssrc_)) return 0;
+  // Leave explicit refresh requests pending until cadence and queue
+  // admission succeed. A refresh can supersede this track's queued deltas.
+  bool refresh_pending = b_force_i_frame_.load();
+  if (!refresh_pending) {
+    std::lock_guard lock(force_i_frame_streams_mutex_);
+    refresh_pending = force_i_frame_streams_.count(stream_id) != 0;
+  }
+  if (!media_handler_->CanEncode(stream->ssrc_, refresh_pending)) return 0;
   const auto budget = media_handler_->Budget(stream->ssrc_);
   // Each controller negotiates its own cap on the shared capture stream.
   {
@@ -279,8 +286,8 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   std::weak_ptr<DataChannelTransport> weak_self = shared_from_this();
   std::weak_ptr<::rtc::Track> weak_track = track;
   const bool should_force_i_frame =
-      force_i_frame || force_stream_i_frame ||
-      media_handler_->TakeKeyFrameRequest(stream->ssrc_);
+      media_handler_->TakeKeyFrameRequest(stream->ssrc_) || force_i_frame ||
+      force_stream_i_frame;
 
   task_queue_encode_->PostTask([weak_self, weak_track, codec,
                                 raw_frame = std::move(raw_frame), stream_id,
@@ -288,6 +295,12 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     stream->video_encode_pending_ = false;
     auto self = weak_self.lock();
     if (!self) return -1;
+    // Another encode may have published a large keyframe after admission.
+    // Skip this stale input before it can create a dependent delta.
+    if (!self->media_handler_->CanEncode(stream->ssrc_, should_force_i_frame)) {
+      if (should_force_i_frame) self->RequestVideoKeyFrame(stream_id);
+      return 0;
+    }
     // A settings transaction may replace the encoder after frame admission.
     if (codec != stream->codec_) return 0;
 
@@ -339,9 +352,8 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
         std::max(16000,
                  static_cast<int>(budget.video_bps * budget.decode_scale)),
         source_width, source_height, &target_width, &target_height);
-    // Only repeated IDRs that cannot fit the bounded pacer may temporarily
-    // reduce quality-priority pixels. Keep at least a readable 720p desktop,
-    // rather than mapping a transient bitrate estimate straight down to 180p.
+    // Repeated hits on the queue capacity can force a smaller picture.
+    // Keep at least a readable 720p desktop in quality-priority mode.
     const bool keyframe_recovery = keep_resolution && budget.keyframe_scale < 1;
     if (keyframe_recovery) {
       int floor_width = 0, floor_height = 0;
@@ -369,8 +381,8 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                             stream->source_height_ != source_height;
     if (new_source || !stream->adapted_width_) {
       // A conservative initial bandwidth estimate is not evidence that the
-      // desktop needs 180p. Start with readable pixels; bounded keyframe/queue
-      // recovery can still reduce them immediately on genuinely weak links.
+      // desktop needs 180p. Start with readable pixels and use actual
+      // queue and decoder pressure to adjust them on weak links.
       if (!keep_resolution)
         self->resolution_adapter_->GetStartupResolution(
             source_width, source_height, &target_width, &target_height);
@@ -405,7 +417,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
           budget.decode_scale,
           new_source || !current_pixels ? "startup"
           : upscale                     ? "bandwidth_recovery"
-          : keyframe_recovery           ? "keyframe_budget"
+          : keyframe_recovery           ? "queue_capacity"
           : pipeline_pressure           ? "pipeline_pressure"
                                         : "sustained_bandwidth");
       stream->adapted_width_ = target_width;
@@ -638,8 +650,9 @@ void DataChannelTransport::ProcessBrowserFeedback(const std::string& message) {
     if (!refresh.empty() && frozen &&
         (last_frame_refresh_ms_ < 0 || now - last_frame_refresh_ms_ >= 1000)) {
       std::shared_lock streams_lock(video_streams_mutex_);
-      if (video_streams_.count(refresh)) {
-        RequestVideoKeyFrame(refresh);
+      auto stream = video_streams_.find(refresh);
+      if (stream != video_streams_.end() && stream->second) {
+        media_handler_->RequestRefresh(stream->second->ssrc_);
         last_frame_refresh_ms_ = now;
       }
     }

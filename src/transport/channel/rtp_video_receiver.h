@@ -203,6 +203,7 @@ class RtpVideoReceiver : public ThreadBase {
     std::optional<uint16_t> last_sequence_number;
     bool recovery_escalated = false;
     bool soft_fir_requested = false;
+    uint32_t fragment_count = 0;
     int64_t last_progress_time = 0;
     uint64_t request_generation = 0;
     std::optional<int64_t> admission_blocked_since_ms;

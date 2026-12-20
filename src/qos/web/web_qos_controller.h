@@ -25,9 +25,7 @@ class WebQosController {
   static constexpr int kInitialNetworkBps = 3000000;
 
   struct Budget {
-    // Start near the native desktop encoder's 2.5 Mbit/s media budget. A very
-    // small startup rate can reject every full-resolution keyframe before the
-    // browser receives enough media to estimate the path.
+    // Start near the native desktop encoder's 2.5 Mbit/s media rate.
     int network_bps = kInitialNetworkBps;
     int receiver_bps = 0;
     int video_bps = 2454000;
@@ -43,14 +41,13 @@ class WebQosController {
   explicit WebQosController(int64_t now_ms, int max_network_bps = kDefaultMaxNetworkBitrateBps);
   void Start(int64_t now_ms);
   void OnPacketSent(size_t bytes);
-  void OnKeyFrameBlocked(int64_t now_ms);
   void OnReceiverEstimate(int bitrate_bps, int64_t now_ms);
   void OnReceiverReport(int64_t lost, int64_t expected, int rtt_ms,
                         int64_t now_ms);
   bool OnTelemetry(int64_t lost, int64_t expected, int rtt_ms,
                    double jitter_buffer_ms, double decode_ms, double fps,
                    bool frozen, int64_t now_ms, int received_bps = 0);
-  Budget Update(int64_t now_ms, int queue_ms);
+  Budget Update(int64_t now_ms, int queue_ms, bool pacing_keyframe = false);
 
  private:
   void UpdateNetworkFeedback(int64_t lost, int64_t expected, int rtt_ms,
@@ -84,9 +81,6 @@ class WebQosController {
   bool application_limited_ = false;
   int acknowledged_bps_ = 0;
   int64_t last_received_rate_ms_ = -1;
-  int64_t last_packet_feedback_ms_ = -1;
-  int64_t last_recovery_probe_ms_ = -1;
-  int64_t recovery_probe_until_ms_ = -1;
 };
 
 }  // namespace minirtc

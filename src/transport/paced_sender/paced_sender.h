@@ -201,7 +201,6 @@ class PacedSender : public webrtc::RtpPacketPacer,
   void EnqueuePacket(std::unique_ptr<webrtc::RtpPacketToSend> packet);
   // Remove any pending packets matching this SSRC from the packet queue.
   void RemovePacketsForSsrc(uint32_t ssrc);
-  void AbandonVideoFrame(uint32_t ssrc, webrtc::Timestamp capture_time);
 
   void CreateProbeClusters(
       std::vector<webrtc::ProbeClusterConfig> probe_cluster_configs) override;

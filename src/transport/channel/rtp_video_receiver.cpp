@@ -20,7 +20,6 @@
 namespace minirtc {
 namespace {
 
-constexpr uint32_t kMaxPacketsPerFrame = 4096;
 // A worst-case NACK needs one four-byte PID/BLP field per packet id. Keeping a
 // batch at 256 ids guarantees that one feedback block fits in the 1200-byte
 // RTCP sender buffer, so every transport result maps to exactly one id batch.
@@ -36,18 +35,11 @@ uint32_t FramePacketCount(uint16_t start_sequence_number,
                           uint16_t end_sequence_number) {
   const uint32_t packet_count =
       static_cast<uint16_t>(end_sequence_number - start_sequence_number) + 1u;
-  return packet_count <= kMaxPacketsPerFrame ? packet_count : 0;
+  return packet_count <= rtp::kMaxVideoPacketsPerFrame ? packet_count : 0;
 }
 
 uint16_t SequenceNumberAt(uint16_t start_sequence_number, uint32_t offset) {
   return static_cast<uint16_t>(start_sequence_number + offset);
-}
-
-// A large desktop keyframe can take several seconds to serialize on TURN.
-// The RTT-based no-progress deadline still abandons stalled frames promptly.
-constexpr int64_t FrameAssemblyLimitMs(bool keyframe) {
-  return keyframe ? video_recovery::kKeyframeAssemblyLimitMs
-                  : video_recovery::kDeltaAssemblyLimitMs;
 }
 
 bool IsHevcIrap(uint8_t type) { return type >= 16 && type <= 21; }
@@ -228,13 +220,17 @@ bool RtpVideoReceiver::StoreFrameFragment(std::map<uint16_t, Packet>& fragments,
   // The recovery thread may have retired this frame during packet processing.
   if (IsFrameTimestampObsoleteLocked(timestamp)) return false;
   PendingFrame& pending_frame = pending_frames_[timestamp];
-  if (pending_frame.is_complete) return false;
+  // Bound incomplete frames even before both frame markers are available.
+  if (pending_frame.is_complete ||
+      pending_frame.fragment_count >= rtp::kMaxVideoPacketsPerFrame)
+    return false;
   auto [it, inserted] = fragments.try_emplace(sequence_number, packet);
   if (!inserted) {
     if (it->second.Timestamp() == timestamp) return false;
     it->second = packet;  // Sequence number reused by a different frame.
   }
-  // A previously missing fragment advances assembly even after the tail arrived.
+  // Only distinct fragments count as progress, including late repairs.
+  ++pending_frame.fragment_count;
   pending_frame.last_progress_time = clock_->CurrentTime().ms();
   const bool first_fragment = !pending_frame.last_sequence_number;
   if (first_fragment) {
@@ -968,9 +964,11 @@ RtpVideoReceiver::FrameRecoveryState RtpVideoReceiver::FrameRecoveryStateLocked(
   // A large keyframe can keep making progress after the first loss.
   if (frame.is_keyframe && !frame.is_complete)
     start = std::max(start, frame.last_progress_time);
-  return {missing.has_value(), start,
-          std::min(start + timing.hard_deadline_ms,
-                   frame.arrival_time + FrameAssemblyLimitMs(frame.is_keyframe))};
+  // Keyframes expire on stalled progress. Only deltas have a total age limit.
+  int64_t deadline = start + timing.hard_deadline_ms;
+  if (!frame.is_keyframe)
+    deadline = std::min(deadline, frame.arrival_time + video_recovery::kDeltaAssemblyLimitMs);
+  return {missing.has_value(), start, deadline};
 }
 
 std::optional<NackRequester::RetryDeadline>
@@ -1183,8 +1181,7 @@ bool RtpVideoReceiver::IsReceivingKeyFrame() {
   for (const auto& [_, frame] : pending_frames_) {
     if (frame.is_keyframe &&
         (frame.is_complete ||
-         (now_ms - frame.arrival_time <= FrameAssemblyLimitMs(true) &&
-          now_ms - frame.last_progress_time <= timing.soft_deadline_ms)))
+         now_ms - frame.last_progress_time <= timing.soft_deadline_ms))
       return true;
   }
   return false;
@@ -1358,7 +1355,6 @@ bool RtpVideoReceiver::Process() {
       recovery_timestamp = it->first;
       recovery_request_generation = it->second.request_generation;
       const int64_t frame_age_ms = now_ms - it->second.arrival_time;
-      const int64_t assembly_limit_ms = FrameAssemblyLimitMs(it->second.is_keyframe);
       const auto state = FrameRecoveryStateLocked(it->second, recovery_timing);
       const bool has_blocking_nacks = state.has_blocking_nacks;
       const int64_t recovery_age_ms = now_ms - state.recovery_start_ms;
@@ -1405,7 +1401,8 @@ bool RtpVideoReceiver::Process() {
         pending_frames_.erase(it);
       } else if (it->second.is_complete &&
                  (!has_blocking_nacks || it->second.is_keyframe) &&
-                 (it->second.is_keyframe || frame_age_ms <= assembly_limit_ms)) {
+                 (it->second.is_keyframe ||
+                  frame_age_ms <= video_recovery::kDeltaAssemblyLimitMs)) {
         if (frame_admission_ && !frame_admission_(it->second.is_keyframe)) {
           recovery_admission_stalls_.fetch_add(1, std::memory_order_relaxed);
           // Decoder admission has no readiness callback. Retry only while a
@@ -1460,7 +1457,7 @@ bool RtpVideoReceiver::Process() {
           threshold = recovery_timing.soft_deadline_ms +
                       recovery_timing.soft_fir_confirmation_delay_ms;
         }
-        const auto delay = std::min(assembly_limit_ms - frame_age_ms,
+        const auto delay = std::min(state.deadline_ms - now_ms,
                                     threshold - recovery_age_ms);
         RequestProcess(
             std::chrono::milliseconds(std::max<int64_t>(1, delay + 1)));
