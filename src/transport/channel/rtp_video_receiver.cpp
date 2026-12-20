@@ -163,11 +163,10 @@ bool RtpVideoReceiver::RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
                                                  bool& fec_source) {
   fec_source = false;
   const uint32_t media_ssrc = remote_ssrc_.load();
-  const auto rtx_pt = rtp::VideoRtxPayloadType(media_payload_type_);
-  if (rtx_packet.PayloadType() != rtx_pt ||
+  if (rtx_pt_ == rtp::UNDEFINED || rtx_packet.PayloadType() != rtx_pt_ ||
       rtx_packet.PayloadSize() <= 2 || rtx_packet.HeaderSize() < kFixedHeaderSize ||
       media_ssrc == 0 || media_payload_type_ == rtp::PAYLOAD_TYPE::UNDEFINED ||
-      media_payload_type_ == rtx_pt) {
+      media_payload_type_ == rtx_pt_) {
     return false;
   }
 
@@ -354,7 +353,7 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet,
   }
   using Source = NackRequester::PacketSource;
   const bool repair = packet.PayloadType() == rtp::RS_FEC;
-  const bool rtx = packet.PayloadType() == rtp::VideoRtxPayloadType(media_payload_type_);
+  const bool rtx = rtx_pt_ != rtp::UNDEFINED && packet.PayloadType() == rtx_pt_;
   const uint32_t auxiliary_ssrc = rtx_ssrc_.load();
   if ((repair || rtx) && (!auxiliary_ssrc || packet.Ssrc() != auxiliary_ssrc)) {
     if (rtx) LOG_WARN("Dropping unnegotiated RTX packet from SSRC {}", packet.Ssrc());

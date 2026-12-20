@@ -23,6 +23,7 @@ typedef enum {
   H264_FEC_REPAIR = 98,
   AV1 = 99,
   H265 = 101,  // 100 is reserved for H.265 padding probes.
+  SECONDARY_RTX = 125,
   H265_RTX = 126,
   OPUS = 111,
   RS_FEC = 122,

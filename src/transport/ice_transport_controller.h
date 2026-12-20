@@ -79,7 +79,7 @@ class IceTransportController
  public:
   void Create(bool offer_peer, std::string remote_user_id,
               rtp::PAYLOAD_TYPE video_codec_payload_type,
-              bool video_rtx_enabled, bool hardware_acceleration,
+              rtp::PAYLOAD_TYPE video_rtx_pt, bool hardware_acceleration,
               bool native_video_output,
               std::optional<uint8_t> video_abs_send_time_ext_id,
               std::optional<uint8_t> video_abs_recv_time_ext_id,

@@ -28,7 +28,10 @@ class VideoChannelReceive : public MediaChannel {
   virtual ~VideoChannelReceive();
 
  public:
-  void Initialize(rtp::PAYLOAD_TYPE payload_type) override;
+  void Initialize(rtp::PAYLOAD_TYPE payload_type) override {
+    Initialize(payload_type, rtp::VideoRtxPayloadType(payload_type));
+  }
+  void Initialize(rtp::PAYLOAD_TYPE payload_type, rtp::PAYLOAD_TYPE rtx_pt);
   void SetFecEnabled(bool enabled) override { fec_.enabled = enabled; }
   void SetFecCapabilities(VideoFecCapabilities caps) { fec_ = caps; }
   void Destroy() override;

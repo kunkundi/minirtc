@@ -175,21 +175,21 @@ AbsoluteSendTimeExtensionIds GetAbsoluteSendTimeExtensionIds(
 
 struct VideoTransportCapabilities {
   bool hevc_aggregation = false;
-  bool rtx = false;
+  rtp::PAYLOAD_TYPE rtx_pt = rtp::UNDEFINED;
   bool nack = false;
   bool fir = false;
   bool reduced_size_rtcp = false;
 };
 
-VideoTransportCapabilities ParseVideoTransportCapabilities(
-    const std::string& video_section, int media_payload_type) {
+VideoTransportCapabilities ParseVideoTransportCapabilitiesForRtx(
+    const std::string& video_section, int media_payload_type,
+    rtp::PAYLOAD_TYPE rtx_pt) {
   VideoTransportCapabilities capabilities;
   if (video_section.empty()) {
     return capabilities;
   }
 
-  const std::string rtx_payload_type =
-      std::to_string(rtp::VideoRtxPayloadType(media_payload_type));
+  const std::string rtx_payload_type = std::to_string(rtx_pt);
   const std::string media_payload = std::to_string(media_payload_type);
   const std::string rtpmap_prefix =
       "a=rtpmap:" + rtx_payload_type + " ";
@@ -201,6 +201,7 @@ VideoTransportCapabilities ParseVideoTransportCapabilities(
   bool payload_on_media_line = false;
   bool has_rtx_mapping = false;
   bool has_matching_apt = false;
+  bool conflicting_apt = false;
   bool has_nack_feedback = false;
 
   std::istringstream lines(video_section);
@@ -209,7 +210,8 @@ VideoTransportCapabilities ParseVideoTransportCapabilities(
     line = Trim(line);
     if (line.rfind("m=video ", 0) == 0) {
       std::istringstream fields(line);
-      std::string field;
+      std::string tag, port, protocol, field;
+      fields >> tag >> port >> protocol;
       while (fields >> field) {
         payload_on_media_line |= field == rtx_payload_type;
       }
@@ -229,9 +231,11 @@ VideoTransportCapabilities ParseVideoTransportCapabilities(
         parameter = Trim(parameter);
         const size_t separator = parameter.find('=');
         if (separator != std::string::npos &&
-            Trim(parameter.substr(0, separator)) == "apt" &&
-            Trim(parameter.substr(separator + 1)) == media_payload) {
-          has_matching_apt = true;
+            Trim(parameter.substr(0, separator)) == "apt") {
+          if (Trim(parameter.substr(separator + 1)) == media_payload)
+            has_matching_apt = true;
+          else
+            conflicting_apt = true;
         }
       }
     }
@@ -246,22 +250,35 @@ VideoTransportCapabilities ParseVideoTransportCapabilities(
       media_payload_type == rtp::H265 &&
       SupportsUniqueIceAttribute(video_section, "a=x-minirtc-h265-ap:",
                                  kHevcAggregation);
-  capabilities.rtx =
-      payload_on_media_line && has_rtx_mapping && has_matching_apt;
-  capabilities.nack = capabilities.rtx && has_nack_feedback;
+  if (payload_on_media_line && has_rtx_mapping && has_matching_apt &&
+      !conflicting_apt)
+    capabilities.rtx_pt = rtx_pt;
+  capabilities.nack = capabilities.rtx_pt != rtp::UNDEFINED && has_nack_feedback;
   return capabilities;
 }
 
+VideoTransportCapabilities ParseVideoTransportCapabilities(
+    const std::string& video_section, int media_pt) {
+  auto caps = ParseVideoTransportCapabilitiesForRtx(
+      video_section, media_pt, rtp::VideoRtxPayloadType(media_pt));
+  if (caps.rtx_pt == rtp::UNDEFINED &&
+      (media_pt == rtp::H264 || media_pt == rtp::AV1)) {
+    caps = ParseVideoTransportCapabilitiesForRtx(
+        video_section, media_pt, rtp::SECONDARY_RTX);
+  }
+  return caps;
+}
+
 std::string BuildVideoTransportAttributes(int media_pt,
-                                          bool include_rtx, bool include_nack,
+                                          rtp::PAYLOAD_TYPE rtx_pt,
+                                          bool include_nack,
                                           bool include_fir,
                                           bool include_reduced_size_rtcp) {
   const std::string media_payload = std::to_string(media_pt);
   std::string attributes;
   if (media_pt == rtp::H265) attributes += "a=rtpmap:" + media_payload + " H265/90000\n";
-  if (include_rtx) {
-    const std::string rtx_payload =
-        std::to_string(rtp::VideoRtxPayloadType(media_pt));
+  if (rtx_pt != rtp::UNDEFINED) {
+    const std::string rtx_payload = std::to_string(rtx_pt);
     attributes += "a=rtpmap:" + rtx_payload + " rtx/90000\n";
     attributes +=
         "a=fmtp:" + rtx_payload + " apt=" + media_payload + "\n";
@@ -1315,11 +1332,20 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
       "UDP/TLS/RTP/SAVPF " + std::to_string(primary);
   for (int pt : support_video_payload_types_)
     if (pt != primary) video_capabilities += " " + std::to_string(pt);
+  // Keep the primary codec on legacy RTX PT 127. Each additional codec
+  // needs its own RTX PT so that apt always identifies exactly one format.
+  const auto secondary = primary == rtp::AV1 ? rtp::H264 : rtp::AV1;
+  const bool offer_secondary =
+      std::find(support_video_payload_types_.begin(),
+                support_video_payload_types_.end(),
+                secondary) != support_video_payload_types_.end();
   const bool offer_hevc =
       std::find(support_video_payload_types_.begin(),
                 support_video_payload_types_.end(),
                 rtp::H265) != support_video_payload_types_.end();
   video_capabilities += " " + std::to_string(rtp::RTX) + " 122";
+  if (offer_secondary)
+    video_capabilities += " " + std::to_string(rtp::SECONDARY_RTX);
   if (offer_hevc) video_capabilities += " " + std::to_string(rtp::H265_RTX);
   const std::string audio_capabilities = "UDP/TLS/RTP/SAVPF 111";
   const std::string data_capabilities = "UDP/TLS/RTP/SAVPF 120 121";
@@ -1332,10 +1358,14 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
   std::string video_ssrc_lines =
       BuildLocalAbsoluteSendTimeExtmap({video_abs_send_time_ext_id_,
                                         video_abs_recv_time_ext_id_}) +
-      BuildVideoTransportAttributes(primary, true, true, true, true);
+      BuildVideoTransportAttributes(primary, rtp::RTX, true, true, true);
+  if (offer_secondary)
+    video_ssrc_lines += BuildVideoTransportAttributes(
+        secondary, rtp::SECONDARY_RTX, true, true, false);
   if (offer_hevc) {
     video_ssrc_lines += std::string(kHevcAggregation) + "\r\n";
-    video_ssrc_lines += BuildVideoTransportAttributes(rtp::H265, true, true, true, false);
+    video_ssrc_lines += BuildVideoTransportAttributes(
+        rtp::H265, rtp::H265_RTX, true, true, false);
     if (prefered_video_payload_type_ == rtp::H265)
       video_ssrc_lines += "a=x-minirtc-prefer-h265\n";
   }
@@ -1370,11 +1400,12 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
 
   std::string negotiated_video_capability =
       protocol + std::to_string(negotiated_video_pt_);
-  if (remote_video_capabilities.rtx) {
+  const bool use_rtx = remote_video_capabilities.rtx_pt != rtp::UNDEFINED;
+  if (use_rtx) {
     negotiated_video_capability +=
-        " " + std::to_string(rtp::VideoRtxPayloadType(negotiated_video_pt_));
+        " " + std::to_string(remote_video_capabilities.rtx_pt);
   }
-  const auto fec = NegotiateVideoFec(video_section, remote_video_capabilities.rtx);
+  const auto fec = NegotiateVideoFec(video_section, use_rtx);
   if (fec.enabled) negotiated_video_capability += " 122";
   const std::string negotiated_audio_pt =
       protocol + std::to_string(negotiated_audio_pt_);
@@ -1382,7 +1413,7 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
       protocol + std::to_string(negotiated_data_pt_);
 
   std::string video_ssrc_lines = BuildVideoTransportAttributes(
-      negotiated_video_pt_, remote_video_capabilities.rtx,
+      negotiated_video_pt_, remote_video_capabilities.rtx_pt,
       remote_video_capabilities.nack, remote_video_capabilities.fir,
       remote_video_capabilities.reduced_size_rtcp);
   video_ssrc_lines =
@@ -1406,14 +1437,14 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
   }
   audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
   std::string data_ssrc_lines;
-  AppendLocalSenderSsrcAttributes(remote_video_capabilities.rtx,
+  AppendLocalSenderSsrcAttributes(use_rtx,
                                   video_ssrc_lines, audio_ssrc_lines,
                                   data_ssrc_lines);
 
   if (ice_transport_controller_) {
     ice_transport_controller_->Create(
         offer_peer_, remote_user_id_, negotiated_video_pt_,
-        remote_video_capabilities.rtx, hardware_acceleration_,
+        remote_video_capabilities.rtx_pt, hardware_acceleration_,
         native_video_output_, video_abs_send_time_ext_id_,
         video_abs_recv_time_ext_id_, audio_abs_send_time_ext_id_,
         audio_abs_recv_time_ext_id_,
@@ -1715,11 +1746,11 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
           ParseVideoTransportCapabilities(video_section, negotiated_video_pt_);
       ice_transport_controller_->SetHevcAggregation(video.hevc_aggregation);
       ice_transport_controller_->SetFecEnabled(
-          NegotiateVideoFec(video_section, video.rtx),
+          NegotiateVideoFec(video_section, video.rtx_pt != rtp::UNDEFINED),
           SupportsOpusFec(GetMediaSection(remote_sdp, "audio")));
       if (offer_peer_) {
         ice_transport_controller_->Create(
-            offer_peer_, remote_user_id_, negotiated_video_pt_, video.rtx,
+            offer_peer_, remote_user_id_, negotiated_video_pt_, video.rtx_pt,
             hardware_acceleration_, native_video_output_,
             video_abs_send_time_ext_id_, video_abs_recv_time_ext_id_,
             audio_abs_send_time_ext_id_, audio_abs_recv_time_ext_id_,
@@ -2032,6 +2063,7 @@ uint8_t IceTransport::CheckIsRtpPacket(const char* buffer, size_t size) {
                              payload_type != rtp::PAYLOAD_TYPE::H264 &&
                              payload_type != rtp::H265 && payload_type != rtp::H265 - 1 &&
                              payload_type != rtp::H265_RTX &&
+                             payload_type != rtp::SECONDARY_RTX &&
                              payload_type != rtp::PAYLOAD_TYPE::AV1 &&
                              payload_type != rtp::PAYLOAD_TYPE::OPUS &&
                              payload_type != rtp::PAYLOAD_TYPE::RTX &&
@@ -2047,6 +2079,7 @@ uint8_t IceTransport::CheckIsRtpPacket(const char* buffer, size_t size) {
 
   if (payload_type == rtp::PAYLOAD_TYPE::H264 ||
       payload_type == rtp::H265 || payload_type == rtp::H265_RTX ||
+      payload_type == rtp::SECONDARY_RTX ||
       payload_type == rtp::PAYLOAD_TYPE::AV1 ||
       payload_type == rtp::PAYLOAD_TYPE::OPUS ||
       payload_type == rtp::PAYLOAD_TYPE::RTX ||
@@ -2096,6 +2129,7 @@ uint8_t IceTransport::CheckIsVideoPacket(const char* buffer, size_t size) {
   if (rtp::PAYLOAD_TYPE::H264 == pt || (rtp::PAYLOAD_TYPE::H264 - 1) == pt ||
       rtp::PAYLOAD_TYPE::RS_FEC == pt || rtp::PAYLOAD_TYPE::AV1 == pt ||
       pt == rtp::H265 || pt == rtp::H265 - 1 || pt == rtp::H265_RTX ||
+      pt == rtp::SECONDARY_RTX ||
       (rtp::PAYLOAD_TYPE::AV1 - 1) == pt || rtp::PAYLOAD_TYPE::RTX == pt) {
     return pt;
   } else {

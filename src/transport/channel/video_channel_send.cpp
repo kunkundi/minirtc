@@ -114,13 +114,15 @@ VideoChannelSend::~VideoChannelSend() {
 
 void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                   std::shared_ptr<PacedSender> packet_sender) {
-  Initialize(payload_type, std::move(packet_sender), false);
+  Initialize(payload_type, std::move(packet_sender), rtp::UNDEFINED);
 }
 
 void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                   std::shared_ptr<PacedSender> packet_sender,
-                                  bool rtx_enabled, bool hevc_aggregation) {
-  rtx_enabled_ = rtx_enabled;
+                                  rtp::PAYLOAD_TYPE rtx_pt,
+                                  bool hevc_aggregation) {
+  rtx_pt_ = rtx_pt;
+  const bool rtx_enabled = rtx_pt != rtp::UNDEFINED;
   paced_sender_ = packet_sender;
   if (fec_state_) fec_state_->active.store(false);
   fec_state_ = std::make_shared<FecSendState>();
@@ -129,13 +131,13 @@ void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
   fec_state_->channel = channel_name_;
   fec_state_->rtx_ssrc = rtx_ssrc_;
   paced_sender_->RegisterVideoSsrc(
-      ssrc_, rtx_enabled_ ? rtx_ssrc_ : ssrc_, [state = fec_state_] {
+      ssrc_, rtx_enabled ? rtx_ssrc_ : ssrc_, [state = fec_state_] {
         if (state->active.load()) state->sender.ResetForKeyframe();
       });
   rtp_packetizer_ = RtpPacketizer::Create(payload_type, ssrc_, hevc_aggregation);
-  if (fec_enabled_ && rtx_enabled_) rtp_packetizer_->SetMaxPayloadSize(1100);
+  if (fec_enabled_ && rtx_enabled) rtp_packetizer_->SetMaxPayloadSize(1100);
   padding_packetizer_ = RtpPacketizer::Create(
-      payload_type, rtx_enabled_ ? rtx_ssrc_ : ssrc_);
+      payload_type, rtx_enabled ? rtx_ssrc_ : ssrc_);
   rtp_packetizer_->SetAbsoluteSendTimeExtensionId(
       abs_send_time_ext_id_);
   padding_packetizer_->SetAbsoluteSendTimeExtensionId(
@@ -164,7 +166,7 @@ void VideoChannelSend::OnSentRtpPacket(
   // extension, and the media datagram has been sent successfully. Protect these
   // exact plaintext bytes, then enqueue repairs through the same pacer/SRTP
   // path.
-  if (fec_enabled_ && rtx_enabled_ && paced_sender_ &&
+  if (fec_enabled_ && rtx_pt_ != rtp::UNDEFINED && paced_sender_ &&
       fec_state_ && fec_state_->active.load() &&
       packet->packet_type() == webrtc::RtpPacketMediaType::kVideo) {
     auto repairs =
@@ -277,7 +279,7 @@ void VideoChannelSend::OnReceiveNack(
   //   }
   // }
 
-  if (!rtx_enabled_ || !task_queue_history_ ||
+  if (rtx_pt_ == rtp::UNDEFINED || !task_queue_history_ ||
       nack_sequence_numbers.empty()) {
     return;
   }
@@ -443,7 +445,7 @@ int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
 }
 
 int32_t VideoChannelSend::ReSendPacket(uint16_t packet_id) {
-  if (!rtx_enabled_ || !paced_sender_) {
+  if (rtx_pt_ == rtp::UNDEFINED || !paced_sender_) {
     return -1;
   }
 
@@ -458,7 +460,7 @@ int32_t VideoChannelSend::ReSendPacket(uint16_t packet_id) {
             const uint16_t original_sequence_number =
                 stored_packet.SequenceNumber();
             retransmit_packet->SetSsrc(rtx_ssrc_);
-            retransmit_packet->SetPayloadType(rtp::VideoRtxPayloadType(stored_packet.PayloadType()));
+            retransmit_packet->SetPayloadType(rtx_pt_);
             retransmit_packet->set_retransmitted_sequence_number(
                 original_sequence_number);
             retransmit_packet->set_original_ssrc(stored_packet.Ssrc());
