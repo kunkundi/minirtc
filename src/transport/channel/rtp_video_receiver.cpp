@@ -1350,10 +1350,14 @@ bool RtpVideoReceiver::Process() {
           !webrtc::AheadOf(it->first, *last_complete_frame_ts_);
       bool newer_complete_keyframe_available = false;
       // A complete synchronization point supersedes a broken chain even
-      // before the repair warning. Keep playable deltas in decode order.
-      if ((!pending.is_complete || has_blocking_nacks || waiting_for_sync ||
-           pending.recovery_escalated || delta_expired) &&
-          !(it->second.is_complete && it->second.is_keyframe)) {
+      // before the repair warning. Preserve playable deltas unless decoder
+      // backpressure has already exhausted their latency budget.
+      const bool stale_at_decoder = pending.admission_blocked_since_ms &&
+          frame_age_ms >= recovery_timing.soft_deadline_ms;
+      if (stale_at_decoder ||
+          ((!pending.is_complete || has_blocking_nacks || waiting_for_sync ||
+            pending.recovery_escalated || delta_expired) &&
+           !(pending.is_complete && pending.is_keyframe))) {
         for (auto keyframe_it = std::next(it);
              keyframe_it != pending_frames_.end(); ++keyframe_it) {
           if (keyframe_it->second.is_complete &&
@@ -1392,15 +1396,13 @@ bool RtpVideoReceiver::Process() {
                  !delta_expired) {
         if (frame_admission_ && !frame_admission_(it->second.is_keyframe)) {
           recovery_admission_stalls_.fetch_add(1, std::memory_order_relaxed);
-          // Decoder admission has no readiness callback. Retry only while a
-          // complete frame is actually waiting for decoder capacity.
+          // Completion normally wakes us. Keep a fallback for lost output
+          // callbacks and capacity held by other displays on the shared queue.
           RequestProcess(std::chrono::milliseconds(5));
-          if (!it->second.is_keyframe) break;
-          // A complete IDR can recover a stalled decoder when its output
-          // timeout expires. Start its wait at the first admission refusal.
           auto& since = it->second.admission_blocked_since_ms;
           if (!since) since = now_ms;
-          if (now_ms - *since < video_recovery::kDecodeOutputTimeoutMs) break;
+          if (!it->second.is_keyframe ||
+              now_ms - *since < video_recovery::kDecodeOutputTimeoutMs) break;
           recovery_timed_out = true;
         } else {
           // All packets of this keyframe have been assembled. Earlier losses

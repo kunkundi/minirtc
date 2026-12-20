@@ -80,6 +80,7 @@ class RtpVideoReceiver : public ThreadBase {
           on_receive_complete_frame) {
     on_receive_complete_frame_ = on_receive_complete_frame;
   }
+  void NotifyDecoderReady() { RequestProcess(); }
   // Called only for a complete, decodable frame. Recovery and expiry keep
   // running while the consumer is full.
   void SetFrameAdmissionFunc(std::function<bool(bool is_keyframe)> frame_admission) {

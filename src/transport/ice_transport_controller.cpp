@@ -722,18 +722,25 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
                                          std::make_shared<DecodeReservation>(backlog));
           }
         });
+    backlog->channel = video_channel;
     video_channel->SetFrameAdmissionFunc([weak_self, backlog](bool keyframe) {
       auto self = weak_self.lock();
       if (!self || !self->task_queue_decode_) return false;
+      // Arm before checking pending so a concurrent completion cannot
+      // disappear between a failed admission and the wait.
+      backlog->waiting.store(true);
       const int queued = self->task_queue_decode_->PendingTasks();
       if (queued >= kMaxQueuedDecodes) return false;
       const int limit = self->MaxPendingDecodes();
-      if (backlog->pending < limit) return true;
+      const int pending = backlog->pending.load();
       // A decoder which lost its output callbacks needs a fresh IDR to
       // reset. Allow one recovery task after the normal output timeout.
-      return keyframe && queued == 0 && backlog->pending == limit &&
-             self->clock_->CurrentTimeMs() - backlog->last_submission_ms >=
-                 video_recovery::kDecodeOutputTimeoutMs;
+      const bool recover = keyframe && queued == 0 && pending == limit &&
+          self->clock_->CurrentTimeMs() - backlog->last_submission_ms >=
+              video_recovery::kDecodeOutputTimeoutMs;
+      if (pending >= limit && !recover) return false;
+      backlog->waiting.store(false);
+      return true;
     });
     context->transceiver = std::move(video_channel);
   }

@@ -48,6 +48,10 @@ class VideoChannelReceive : public MediaChannel {
   void OnClockOffset(int64_t offset_us, int64_t rtt_us) override;
   void ResetClockOffset() override;
 
+  void NotifyDecoderReady() {
+    if (rtp_video_receiver_) rtp_video_receiver_->NotifyDecoderReady();
+  }
+
   /// Returns false while the decode consumer is behind; completed frames stay
   /// queued in that case. Settable before or after Initialize().
   void SetFrameAdmissionFunc(std::function<bool(bool is_keyframe)> frame_admission);
