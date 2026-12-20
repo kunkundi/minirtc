@@ -93,7 +93,11 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     if (LoadNvEncodeApi() != 0) return -1;
 #ifdef _WIN32
     if (use_directx) {
-      directx_ = NvEncoderD3D11::Create(frame_width_, frame_height_).release();
+      auto replacement = directx_
+          ? directx_->Reopen(frame_width_, frame_height_)
+          : NvEncoderD3D11::Create(frame_width_, frame_height_);
+      if (directx_) ReleaseEncoderResources();
+      directx_ = replacement.release();
       if (!directx_) return -1;
       encoder_ = directx_;
     } else
@@ -579,9 +583,6 @@ int NvidiaVideoEncoder::ResetEncodeResolution(unsigned int width,
 #ifdef _WIN32
   if (directx_ && (!support_dynamic_resolution_ || !directx_->Fits(width, height))) {
     auto config = CurrentConfig(width, height);
-    // All DirectX submissions are synchronous. Retire the old session first
-    // so a resolution switch also works at the driver's concurrent-session cap.
-    ReleaseEncoderResources();
     if (InitBackend(config, true) != 0)
       NVENC_THROW_ERROR("Could not reopen Direct3D encoder at the requested size",
                         NV_ENC_ERR_ENCODER_NOT_INITIALIZED);

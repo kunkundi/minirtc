@@ -24,6 +24,14 @@ class NvEncoderD3D11 final : public NvEncoder {
  public:
   static std::unique_ptr<NvEncoderD3D11> Create(uint32_t width,
                                                 uint32_t height);
+  // Retire the synchronous session first to stay within the driver's
+  // session limit. Keep the device across resizes unless it was lost.
+  std::unique_ptr<NvEncoderD3D11> Reopen(uint32_t width, uint32_t height) {
+    DestroyEncoder();
+    if (FAILED(device_->GetDeviceRemovedReason())) return Create(width, height);
+    return std::unique_ptr<NvEncoderD3D11>(
+        new NvEncoderD3D11(device_.Get(), width, height));
+  }
   // Close the NVENC session while its D3D11 device is still alive.
   ~NvEncoderD3D11() override { DestroyEncoder(); }
   bool Prepare(const RawFrame& frame);
