@@ -26,12 +26,15 @@ VideoChannelReceive::~VideoChannelReceive() {}
 void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                      rtp::PAYLOAD_TYPE rtx_pt,
                                      std::shared_ptr<VideoFeedback> feedback,
-                                     std::shared_ptr<VideoPlayoutControl> playout) {
+                                     std::shared_ptr<VideoPlayoutControl> playout,
+                                     bool discardable_hint) {
   rtp_video_receiver_ =
       std::make_unique<RtpVideoReceiver>(clock_, ice_io_statistics_, std::move(feedback));
   rtp_video_receiver_->SetLogContext(channel_name_);
   rtp_video_receiver_->SetMediaConfig(ssrc_, rtx_ssrc_, payload_type, rtx_pt);
-  rtp_video_receiver_->SetFecEnabled(fec_enabled_, fec_span_enabled_);
+  rtp_video_receiver_->SetFecEnabled(fec_enabled_, fec_span_enabled_,
+                                     fec_interleave_enabled_);
+  rtp_video_receiver_->SetDiscardableFrameHint(discardable_hint);
   rtp_video_receiver_->SetPlayoutControl(std::move(playout));
   rtp_video_receiver_->SetAbsoluteSendTimeExtensionId(
       abs_send_time_ext_id_);

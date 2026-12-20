@@ -8,6 +8,37 @@
 
 namespace minirtc {
 namespace {
+constexpr size_t kMaxRepairCost = kFecMaxWirePacket + kFecWireOverhead;
+// Preparing two full RS lanes may take more than one pacer burst.
+constexpr size_t kBlockCreditLimit = 2 * kFecMaxRepairs * kMaxRepairCost;
+
+constexpr size_t InterleaveLanes(size_t cost) {
+  if (!cost) return kFecMaxStride;
+  if (cost > kMaxRepairCost) return 1;
+  // Aim for two repairs per lane in the first burst. Full-sized packets
+  // keep two lanes and can send the remaining parity as credit refills.
+  return std::clamp<size_t>(FecRateBudget::kDefaultBurstBytes / 2 / cost,
+                            2, kFecMaxStride);
+}
+
+struct RepairLayout {
+  size_t cost;
+  size_t lanes;
+  size_t source_cost;
+  size_t source_limit;
+};
+
+RepairLayout GetRepairLayout(size_t header, size_t max_source, bool interleave) {
+  const size_t cost = header + kFecHeaderSize + max_source + 2 + kFecWireOverhead;
+  const size_t lanes = interleave ? InterleaveLanes(cost) : 1;
+  // Preserve the existing v1 and small-packet credit policy. For the new
+  // two/three-lane blocks, source_ratio pays for padded source bytes.
+  // The independent rate budget always pays the complete wire cost.
+  if (lanes > 1 && lanes < kFecMaxStride)
+    return {cost, lanes, max_source, kBlockCreditLimit};
+  return {cost, lanes, cost, FecRateBudget::kDefaultBurstBytes};
+}
+
 uint16_t Read16(const uint8_t* p) { return (uint16_t(p[0]) << 8) | p[1]; }
 uint32_t Read32(const uint8_t* p) {
   return (uint32_t(Read16(p)) << 16) | Read16(p + 2);
@@ -65,6 +96,20 @@ bool SupportsRsFecSpan(const std::string& section) {
   return found;
 }
 
+bool SupportsRsFecInterleave(const std::string& section) {
+  if (!SupportsRsFec(section)) return false;
+  std::istringstream lines(section);
+  std::string line;
+  bool found = false;
+  while (std::getline(lines, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.rfind("a=x-minirtc-fec-interleave:", 0) != 0) continue;
+    if (found || line != kFecInterleaveSdpAttribute) return false;
+    found = true;
+  }
+  return found;
+}
+
 bool SupportsOpusFec(const std::string& section) {
   std::istringstream lines(section);
   std::string line;
@@ -88,6 +133,7 @@ void RtpFecSender::Reset() {
   source_scratch_.clear();
   repair_scratch_.clear();
   rate_budget_ = FecRateBudget();
+  if (config_.interleave) rate_budget_.SetMaxBurstBytes(kBlockCreditLimit);
 }
 
 void RtpFecSender::ResetForKeyframe() {
@@ -112,12 +158,25 @@ void RtpFecSender::SetProtection(const FecProtectionConfig& config, int64_t now_
     credit_bytes_ *= next.source_ratio / config_.source_ratio;
   if (!next.source_ratio || next.fec_bitrate_bps == 0 ||
       (next.keyframe_only && !keyframe_) ||
+      (!next.interleave && pending_.size() > kFecMaxSources) ||
       (block_config_.span_window_ms && !next.span_window_ms && !pending_.empty())) {
     pending_.clear();
     credit_bytes_ = 0;
   }
-  if (next.fec_bitrate_bps >= 0)
+  // A short pending block can finish as v1 after negotiation is withdrawn.
+  // It must not keep growing under the previous block snapshot.
+  if (!next.interleave) {
+    block_config_.interleave = false;
+    credit_bytes_ =
+        std::min<double>(credit_bytes_, FecRateBudget::kDefaultBurstBytes);
+  }
+  if (next.fec_bitrate_bps < 0) {
+    rate_budget_ = FecRateBudget();
+  } else {
+    rate_budget_.SetMaxBurstBytes(
+        next.interleave ? kBlockCreditLimit : FecRateBudget::kDefaultBurstBytes);
     rate_budget_.SetRate(next.fec_bitrate_bps, now_ms);
+  }
   config_ = next;
 }
 
@@ -132,7 +191,8 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
                                    bool keyframe) {
   FecSymbols result;
   repair_deadline_ms_ = -1;
-  if (!HeaderSize(p, size) || size > kFecMaxMediaPacket || !repair_ssrc ||
+  const size_t header = HeaderSize(p, size);
+  if (!header || size > kFecMaxMediaPacket || !repair_ssrc ||
       repair_ssrc == Read32(p + 8)) {
     pending_.clear();
     ++stats_.rejected_packets;
@@ -154,12 +214,29 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
     pending_.clear();
   }
   last_packet_ms_ = now_ms;
+  const auto layout_for = [this, header](size_t max_source) {
+    const bool interleave = block_config_.interleave &&
+                            (!block_config_.span_window_ms || keyframe_);
+    return GetRepairLayout(header, max_source, interleave);
+  };
   if (!pending_.empty()) {
     // Small frames protected one at a time rarely earn a repair from the
     // ratio credit. A negotiated span keeps collecting consecutive frames.
     const auto& last = pending_.back();
     const bool new_frame = Read32(last.data() + 4) != Read32(p + 4);
-    if (Read32(last.data() + 8) != Read32(p + 8) || keyframe != keyframe_ ||
+    bool split = false;
+    if (pending_.size() >= kFecMaxSources) {
+      // A larger source changes the cost of every repair. Grow only if even
+      // an immediate flush can protect each required lane within both budgets.
+      const auto layout = layout_for(std::max(max_source_size_, size));
+      const size_t required = pending_.size() / kFecMaxSources + 1;
+      auto budget = rate_budget_;
+      split = required > layout.lanes ||
+              required * layout.source_cost > credit_bytes_ ||
+              !budget.Consume(required * layout.cost, now_ms,
+                              /*preparing_repair=*/true);
+    }
+    if (split || Read32(last.data() + 8) != Read32(p + 8) || keyframe != keyframe_ ||
         (new_frame != bool(last[1] & 0x80)) ||
         (new_frame && (keyframe || !block_config_.span_window_ms)) ||
         uint16_t(Read16(last.data() + 2) + 1) != Read16(p + 2) ||
@@ -172,17 +249,24 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
   const double ratio = keyframe && config_.keyframe_priority
                            ? std::min(0.25, config_.source_ratio + 0.05)
                            : config_.source_ratio;
-  credit_bytes_ = std::min(credit_bytes_ + size * ratio, 4800.0);
   if (pending_.empty()) {
     first_ms_ = now_ms;
+    max_source_size_ = 0;
     block_config_ = config_;
     keyframe_ = keyframe;
   }
+  max_source_size_ = std::max(max_source_size_, size);
+  const auto layout = layout_for(max_source_size_);
+  credit_bytes_ = std::min<double>(credit_bytes_ + size * ratio,
+                                   layout.source_limit);
   pending_.emplace_back(p, p + size);
   // Avoid delaying an IDR or a substantial block to collect another frame.
   const bool can_span = block_config_.span_window_ms && !keyframe_ &&
                         pending_.size() < kFecMaxSources / 2;
-  if (pending_.size() == kFecMaxSources || ((p[1] & 0x80) && !can_span)) {
+  // A single frame may grow to kFecMaxStride lanes when interleave is
+  // negotiated. Spanning multi-frame blocks keep the 16-packet bound.
+  const size_t max_block = layout.lanes * kFecMaxSources;
+  if (pending_.size() >= max_block || ((p[1] & 0x80) && !can_span)) {
     auto tail = Flush(repair_ssrc, now_ms);
     for (auto& repair : tail) result.push_back(std::move(repair));
   }
@@ -200,14 +284,17 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
     ++stats_.expired_blocks;
     return packets;
   }
-  size_t size = 0;
-  for (const auto& p : pending) size = std::max(size, p.size() + 2);
+  const size_t size = max_source_size_ + 2;
   const auto& last = pending.back();
   const size_t header = HeaderSize(last.data(), last.size());
   const bool spans = std::any_of(pending.begin(), pending.end(), [&](const auto& p) {
     return Read32(p.data() + 4) != Read32(last.data() + 4);
   });
-  const size_t wire_size = header + kFecHeaderSize + size;
+  // A single RS code covers every loss pattern up to its repair count.
+  // Splitting a block that already fits one code only weakens it.
+  const auto layout = GetRepairLayout(
+      header, max_source_size_, pending.size() > kFecMaxSources && block_config_.interleave);
+  const size_t wire_size = layout.cost - kFecWireOverhead;
   if (wire_size > kFecMaxWirePacket) {
     ++stats_.budget_skips;
     return packets;
@@ -216,55 +303,82 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
   const double block_ratio = keyframe_ && block_config_.keyframe_priority && ratio > 0
                                  ? std::min(0.25, ratio + 0.05) : ratio;
   size_t repair_count =
-      std::min({kFecMaxRepairs, size_t(std::ceil(pending.size() * block_ratio)),
-                size_t(credit_bytes_ / (wire_size + 64))});
+      std::min({layout.lanes * kFecMaxRepairs,
+                size_t(std::ceil(pending.size() * block_ratio)),
+                size_t(credit_bytes_ / layout.source_cost)});
+  // Even a full send bucket can only refill until the last tick before
+  // expiry. The pacer rechecks both live budgets at actual send time.
+  if (config_.fec_bitrate_bps >= 0) {
+    const int64_t rate = std::min<int64_t>(config_.fec_bitrate_bps, 1'000'000'000);
+    const size_t refill = size_t((deadline - now_ms - 1) * rate / 8000);
+    repair_count = std::min(
+        repair_count, (FecRateBudget::kDefaultBurstBytes + refill) / layout.cost);
+  }
   size_t affordable = 0;
   while (affordable < repair_count &&
-         rate_budget_.Consume(wire_size + 64, now_ms, /*preparing_repair=*/true))
+         rate_budget_.Consume(layout.cost, now_ms, /*preparing_repair=*/true))
     ++affordable;
   repair_count = affordable;
   if (!repair_count) {
     ++stats_.budget_skips;
     return packets;
   }
+  const size_t stride = std::min(layout.lanes, repair_count);
+  // A mid-block rate cut can still withdraw credit. Protect a contiguous
+  // prefix in that case, without ever emitting a lane with more than 16 sources.
+  const size_t protected_count = std::min(pending.size(), stride * kFecMaxSources);
+  if (protected_count != pending.size()) ++stats_.budget_skips;
+  packets.resize(repair_count);
   auto& sources = source_scratch_;
-  sources.resize(pending.size());
-  for (size_t i = 0; i < pending.size(); ++i) {
-    sources[i].assign(size, 0);
-    Write16(sources[i].data(), pending[i].size());
-    std::copy(pending[i].begin(), pending[i].end(), sources[i].begin() + 2);
-  }
   auto& repairs = repair_scratch_;
-  if (!FecEncoder().EncodeSymbols(sources, repair_count, &repairs)) {
-    ++stats_.codec_errors;
-    return packets;
+  for (size_t lane = 0; lane < stride; ++lane) {
+    const size_t lane_sources = (protected_count - lane + stride - 1) / stride;
+    const size_t lane_repairs =
+        repair_count / stride + (lane < repair_count % stride ? 1 : 0);
+    sources.resize(lane_sources);
+    for (size_t i = 0; i < lane_sources; ++i) {
+      const auto& source = pending[lane + i * stride];
+      sources[i].assign(size, 0);
+      Write16(sources[i].data(), source.size());
+      std::copy(source.begin(), source.end(), sources[i].begin() + 2);
+    }
+    repairs.clear();
+    if (!FecEncoder().EncodeSymbols(sources, lane_repairs, &repairs)) {
+      ++stats_.codec_errors;
+      continue;
+    }
+    for (size_t i = 0; i < repairs.size(); ++i) {
+      // A paced first burst should cover all lanes before adding depth.
+      auto& packet = packets[i * stride + lane];
+      packet.resize(wire_size);
+      std::copy_n(last.data(), header, packet.data());
+      packet[1] = kRsFecPayloadType;
+      Write16(packet.data() + 2, 0);  // Pacer owns the RTX sequence space.
+      Write32(packet.data() + 8, repair_ssrc);
+      auto* h = packet.data() + header;
+      h[0] = 'M';
+      h[1] = 'F';
+      h[2] = stride > 1 ? 2 : 1;
+      h[3] = uint8_t(lane_sources);
+      h[4] = uint8_t(repairs.size());
+      h[5] = uint8_t(lane_sources + i);
+      Write16(h + 6, size);
+      Write32(h + 8, Read32(pending[lane].data() + 8));
+      Write16(h + 12, Read16(pending[lane].data() + 2));
+      h[14] = stride > 1 ? kFecInterleaveFlag : (spans ? kFecSpanFlag : 0);
+      h[15] = stride > 1 ? uint8_t(stride) : 0;
+      std::copy(repairs[i].begin(), repairs[i].end(),
+                packet.begin() + header + kFecHeaderSize);
+    }
   }
-  for (size_t i = 0; i < repairs.size(); ++i) {
-    std::vector<uint8_t> packet(wire_size);
-    std::copy_n(last.data(), header, packet.data());
-    packet[1] = kRsFecPayloadType;
-    Write16(packet.data() + 2, 0);  // Pacer owns the RTX sequence space.
-    Write32(packet.data() + 8, repair_ssrc);
-    auto* h = packet.data() + header;
-    h[0] = 'M';
-    h[1] = 'F';
-    h[2] = 1;
-    h[3] = uint8_t(sources.size());
-    h[4] = uint8_t(repair_count);
-    h[5] = uint8_t(sources.size() + i);
-    Write16(h + 6, size);
-    Write32(h + 8, Read32(pending.front().data() + 8));
-    Write16(h + 12, Read16(pending.front().data() + 2));
-    h[14] = spans ? kFecSpanFlag : 0;
-    h[15] = 0;
-    std::copy(repairs[i].begin(), repairs[i].end(),
-              packet.begin() + header + kFecHeaderSize);
-    packets.push_back(std::move(packet));
-  }
-  credit_bytes_ -= repairs.size() * (wire_size + 64);
+  packets.erase(std::remove_if(packets.begin(), packets.end(),
+                               [](const auto& p) { return p.empty(); }),
+                packets.end());
+  credit_bytes_ -= packets.size() * layout.source_cost;
+  if (packets.empty()) return packets;
   repair_deadline_ms_ = repair_deadline_ms_ < 0 ? deadline :
                         std::min(repair_deadline_ms_, deadline);
-  stats_.repair_packets += repairs.size();
+  stats_.repair_packets += packets.size();
   return packets;
 }
 
@@ -275,14 +389,16 @@ struct RtpFecReceiver::Block {
   int64_t arrival = 0;
   bool done = false;
   bool span = false;  // Sources may belong to several frames.
+  size_t stride = 1;  // >1 for interleaved lanes (version 2 headers).
   FecSymbols repairs;
   std::vector<bool> present;
 };
 
 RtpFecReceiver::RtpFecReceiver(uint32_t media_ssrc, uint32_t repair_ssrc,
-                               uint8_t media_pt, bool allow_span)
+                               uint8_t media_pt, bool allow_span,
+                               bool allow_interleave)
     : media_ssrc_(media_ssrc), repair_ssrc_(repair_ssrc), media_pt_(media_pt),
-      allow_span_(allow_span) {}
+      allow_span_(allow_span), allow_interleave_(allow_interleave) {}
 RtpFecReceiver::~RtpFecReceiver() = default;
 
 void RtpFecReceiver::Expire(int64_t now_ms) {
@@ -335,9 +451,35 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
              Read32(p + 8) == repair_ssrc_ && size - header >= kFecHeaderSize) {
     const uint8_t* h = p + header;
     const size_t k = h[3], r = h[4], id = h[5], symbol_size = Read16(h + 6);
-    const bool span = h[14] == kFecSpanFlag;
-    if (h[0] != 'M' || h[1] != 'F' || h[2] != 1 || h[15] || !k ||
-        (h[14] && (!span || !allow_span_ || k == 1)) ||
+    const uint8_t version = h[2], flag = h[14], stride = h[15];
+    bool span = false, interleave = false;
+    if (version == 1) {
+      if (flag == kFecSpanFlag) {
+        span = true;
+        if (!allow_span_ || k == 1) {
+          ++stats_.rejected_packets;
+          return recovered;
+        }
+      } else if (flag != 0) {
+        ++stats_.rejected_packets;
+        return recovered;
+      }
+      if (stride) {
+        ++stats_.rejected_packets;
+        return recovered;
+      }
+    } else if (version == 2) {
+      if (flag != kFecInterleaveFlag || !allow_interleave_ || stride < 2 ||
+          stride > kFecMaxStride) {
+        ++stats_.rejected_packets;
+        return recovered;
+      }
+      interleave = true;
+    } else {
+      ++stats_.rejected_packets;
+      return recovered;
+    }
+    if (h[0] != 'M' || h[1] != 'F' || !k ||
         k > kFecMaxSources || !r || r > kFecMaxRepairs || id < k ||
         id >= k + r || symbol_size < 14 ||
         symbol_size > kFecMaxMediaPacket + 2 ||
@@ -364,13 +506,15 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
       block->r = r;
       block->size = symbol_size;
       block->span = span;
+      block->stride = interleave ? stride : 1;
       block->arrival = now_ms;
       block->repairs.resize(r);
       block->present.assign(r, false);
       it = blocks_.emplace(key, std::move(block)).first;
     }
     auto& b = *it->second;
-    if (b.k != k || b.r != r || b.size != symbol_size || b.span != span) {
+    if (b.k != k || b.r != r || b.size != symbol_size || b.span != span ||
+        b.stride != (interleave ? stride : 1)) {
       ++stats_.rejected_packets;
       return recovered;
     }
@@ -391,7 +535,7 @@ void RtpFecReceiver::TryDecode(Block& b, FecSymbols* recovered) {
   size_t have = 0;
   std::array<const std::vector<uint8_t>*, kFecMaxSources> present{};
   for (size_t i = 0; i < b.k; ++i) {
-    const auto it = sources_.find(uint16_t(b.base + i));
+    const auto it = sources_.find(uint16_t(b.base + i * b.stride));
     if (it == sources_.end() ||
         ((!b.span || i + 1 == b.k) &&
          Read32(it->second.bytes.data() + 4) != b.timestamp))
@@ -443,7 +587,8 @@ void RtpFecReceiver::TryDecode(Block& b, FecSymbols* recovered) {
     if (length > b.size - 2 || !HeaderSize(p, length) ||
         Read32(p + 8) != media_ssrc_ ||
         ((!b.span || i + 1 == b.k) && Read32(p + 4) != b.timestamp) ||
-        Read16(p + 2) != uint16_t(b.base + i) || (p[1] & 127) != media_pt_) {
+        Read16(p + 2) != uint16_t(b.base + i * b.stride) ||
+        (p[1] & 127) != media_pt_) {
       ++stats_.rejected_packets;
       return;
     }

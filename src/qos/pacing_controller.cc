@@ -84,9 +84,11 @@ PacingController::PacingController(Clock* clock, PacketSender* packet_sender,
       include_overhead_(false),
       circuit_breaker_threshold_(1 << 16) {
   if (!drain_large_queues_) {
-    LOG_WARN(
-        "Pacer queues will not be drained, pushback experiment must be "
-        "enabled.");
+    // MiniRTC selects this for bounded screen-content queues: frame admission
+    // bounds queue growth, so accelerating large frames would compete with the
+    // path capacity that admission just measured. Keep it out of warnings.
+    LOG_DEBUG(
+        "Pacer queues will not be drained (bounded video queue enabled).");
   }
 }
 

@@ -257,15 +257,37 @@ The last argument sets a best-effort quality floor, independent of the preset in
 
 These are adaptation thresholds for delta frames. An enabled floor reduces the frame rate when the picture budget is tight or the mean quantizer stays above the threshold. The sender can step down to 5 fps and recover as conditions improve. When usable feedback is missing, including HEVC with only sample QP, the sender estimates cost from the bitrate and picture size. It can send frames below the target to avoid freezing. The thresholds do not impose a hard per-frame QP cap or guarantee identical visual quality across encoders.
 
+### Bitrate pushback for native screen sharing
+
+The sender checks whether the queue needs at least 60 ms to drain and the recent delta frame size exceeds the remaining budget. Two consecutive overruns within 250 ms cap the encoder target by up to 15% of the current allocation, accounting for reductions already applied by the pacer. Frame cadence uses the original media budget. The cap expires after 150 ms below 30 ms of queued media, or after 600 ms without another confirmed overrun. The sender still rejects new frames if the queue reaches 120 ms or the oldest packet has waited 150 ms.
+
+### Video playout smoothing on native connections
+
+Smoothing is off by default. For INI-based ID connections, set the default for new connections in the MiniRTC configuration file.
+
+```ini
+[video decoding]
+playout_smoothing = true
+```
+
+On an active native ID or direct IP connection, call `MiniRtcSetVideoPlayoutSmoothing(peer, remote_id, remote_id_size, true)` to enable smoothing for all incoming video streams. Pass `false` to disable it. Reconnecting restores the default. Smoothing delays early frames by up to 50 ms before decoding. Keyframes and frames in recovery bypass the delay, as do all frames for 750 ms after local mouse or keyboard input.
+
 <a id="video-layers"></a>
 
 ### Scalable video coding (SVC) on native connections
 
-SVC is experimental and off by default. With SVC off, the sender uses `L1T1` and the peer advertises no spatial AV1 capabilities. Bandwidth adaptation can still change bitrate, frame rate and resolution.
+Native video defaults to a single layer (L1T1). High RTT and sustained packet loss do not enable L1T2. For INI-based ID connections, enable layering on the sender with the following setting.
 
-Call `MiniRtcSetExperimentalSvc(peer, true)` after peer creation and before negotiation to opt in. Pass `false` to opt out. Changes affect future native connections on this peer. Active connections keep their settings. For INI-based ID connections, an explicit `experimental_svc` value under `[video encoding]` takes precedence at initialization. Use the API for direct IP connections.
+```ini
+[video encoding]
+experimental_svc = true
+```
 
-Only the sender needs to opt in for temporal layering. Spatial AV1 requires both peers to opt in and a sender built with libaom. `MiniRtcSetVideoLayerLimit` only caps existing layers and cannot enable SVC.
+For ID or direct IP connections, call `MiniRtcSetExperimentalSvc(peer, true)` after creating the peer and before negotiation. Pass `false` to return to one layer. At initialization, an explicit INI value takes precedence over an earlier API call. Only future native connections use the new setting. Active connections keep their settings. The `playout_smoothing` setting under `[video decoding]` controls receive smoothing independently.
+
+Enabling SVC requests L1T2 and allows AV1 spatial negotiation. Encoders without temporal layering support can fall back to one layer. Temporal layering is a sender setting. Spatial AV1 requires both peers to opt in and a sender built with libaom. `MiniRtcSetVideoLayerLimit` only caps existing layers and cannot enable SVC.
+
+Native H.264 and H.265 peers can negotiate `a=x-minirtc-discardable:1 14`. Each disposable T1 packet and the first packet of the following T0 delta frame carry a four-byte RTP extension. This requires the one-byte absolute send time extension on a different ID. The receiver can then skip missing T1 packets while preserving earlier reference losses for repair. Peers without this capability use normal loss recovery.
 
 Layer IDs start at zero. Each video stream uses one SSRC. All spatial layers for a capture share one RTP timestamp. The sender filters temporal enhancement frames before assigning RTP sequence numbers or generating repair packets. When the pacing queue backs up, the sender can suspend T1 until the queue drains. Keyframes always belong to T0.
 

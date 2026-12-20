@@ -99,11 +99,13 @@ class IceTransportController
   // SRTP is negotiated from the local setting and the remote SDP before
   // Create() starts the media pipelines. Keep the controller in sync when the
   // remote peer does not advertise a DTLS fingerprint.
+  void SetDiscardableFrameHint(bool enabled) { discardable_hint_ = enabled; }
   void SetHevcAggregation(bool enabled) { hevc_aggregation_ = enabled; }
   void SetFecEnabled(bool video, bool audio, bool audio_red = false,
-                     bool video_span = false) {
+                     bool video_span = false, bool video_interleave = false) {
     video_fec_enabled_ = video;
     video_fec_span_ = video && video_span;
+    video_fec_interleave_ = video && video_interleave;
     media_config_.audio_fec_enabled = audio;
     audio_red_negotiated_ = audio_red;
   }
@@ -242,7 +244,8 @@ class IceTransportController
   void MaybeDegradeResolutionOnEncodeTime(const std::string& channel_name,
                                           int queue_delay_ms,
                                           const EncodedFrame& encoded_frame,
-                                          uint64_t settings_generation);
+                                          uint64_t settings_generation,
+                                          bool drop_enhancement);
 
  private:
   void ScheduleCongestionControl();
@@ -350,6 +353,7 @@ class IceTransportController
     std::optional<DetailRefresh> detail_refresh;
     std::optional<int> desired_target_bitrate;
     std::optional<int> applied_target_bitrate;
+    VideoAdaptationPolicy::DesktopAdmission desktop_admission;
     bool bitrate_update_queued = false;
     int64_t bitrate_retry_after_ms = 0;
     VideoEncoderRateControl video_rate_control;
@@ -856,12 +860,15 @@ class IceTransportController
   bool enable_srtp_;
   bool audio_data_srtp_enabled_ = false;
   bool video_rtx_enabled_ = false;
+  bool discardable_hint_ = false;
   bool hevc_aggregation_ = false;
   bool video_fec_enabled_ = false;
   const std::shared_ptr<VideoPlayoutControl> playout_ =
       std::make_shared<VideoPlayoutControl>();
   // The peer accepts FEC blocks that span several frames.
   bool video_fec_span_ = false;
+  // The peer accepts interleaved FEC lanes for single frames.
+  bool video_fec_interleave_ = false;
   bool audio_red_negotiated_ = false;
   std::atomic<FecMode> fec_mode_{FecMode::kAdaptive};
   uint64_t fec_config_version_ = 0;

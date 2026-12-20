@@ -321,6 +321,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         break;
       }
 
+      ice_transport_->SetVideoPlayoutSmoothing(info_.video_playout_smoothing);
       for (auto& stream_id : media_stream_ids_.video) {
         ice_transport_->AddVideoStream(stream_id);
       }
@@ -392,6 +393,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       }
       ice_transport_->SetTransmissionId(transmission_id);
 
+      ice_transport_->SetVideoPlayoutSmoothing(info_.video_playout_smoothing);
       for (auto& stream_id : media_stream_ids_.video) {
         ice_transport_->AddVideoStream(stream_id);
       }

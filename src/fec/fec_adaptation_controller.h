@@ -11,8 +11,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 
 namespace minirtc {
+constexpr size_t kFecWireOverhead = 64;
+
 enum class FecMode { kOff, kFixed, kAdaptive };
 enum class FecPacketKind { kMedia, kRepair, kRtx, kOther };
 enum class FecDecision {
@@ -90,6 +93,9 @@ struct FecProtectionConfig {
   // Nonzero only for peers that negotiated kFecSpanSdpAttribute: a block may
   // then cover consecutive frames sent within this many milliseconds.
   int64_t span_window_ms = 0;
+  // Peer negotiated kFecInterleaveSdpAttribute: single-frame blocks may be
+  // split into up to kFecMaxStride RS lanes and collect up to 64 packets.
+  bool interleave = false;
 };
 
 class FecAdaptationController {
@@ -124,15 +130,19 @@ int MaxWireBitrateForMedia(int media_bps, const FecProtectionConfig &config,
 // for failed/dropped sends: this avoids feedback-driven retransmission bursts.
 class FecRateBudget {
 public:
-  // RTX can allow a short repair burst; FEC retains its 4800-byte default.
+  // Encoding can accumulate a whole block. Actual FEC sends keep this cap
+  // both per stream and across the connection.
+  static constexpr size_t kDefaultBurstBytes = 4800;
   void SetMaxBurstBytes(size_t bytes);
   void SetRate(int64_t bps, int64_t now_ms);
+  // No credit is spent. A disabled rate or an oversized request cannot fit.
+  std::optional<int64_t> WaitMs(size_t bytes, int64_t now_ms);
   bool Consume(size_t bytes, int64_t now_ms, bool preparing_repair = false);
 
 private:
   void Refill(int64_t now_ms);
   int64_t rate_bps_ = -1, last_ms_ = -1;
-  double credit_ = 0, max_credit_ = 4800;
+  double credit_ = 0, max_credit_ = kDefaultBurstBytes;
 };
 } // namespace minirtc
 #endif

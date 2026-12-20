@@ -34,6 +34,10 @@ class RtpPacketizer {
       uint32_t payload_size, uint32_t rtp_timestamp,
       bool use_rtp_packet_to_send) = 0;
 
+  std::vector<std::unique_ptr<RtpPacket>> BuildVideo(
+      uint8_t* payload, uint32_t size, uint32_t timestamp, bool keyframe,
+      bool signal_discardable);
+
   virtual void SetIsKeyFrame(bool is_key_frame) {}
 
   void SetAbsoluteSendTimeExtensionId(
@@ -51,10 +55,12 @@ class RtpPacketizer {
     return abs_send_time_ext_id_.has_value();
   }
   void AppendAbsoluteSendTimeExtension(
-      std::vector<uint8_t>& rtp_packet_frame) const;
+      std::vector<uint8_t>& rtp_packet_frame);
 
  private:
   std::optional<uint8_t> abs_send_time_ext_id_;
+  bool reserve_discardable_hint_ = false;
+  bool reserve_previous_hint_ = false;
 };
 }  // namespace minirtc
 

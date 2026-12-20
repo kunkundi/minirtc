@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <set>
 #include <vector>
 
 #include "api/clock/clock.h"
@@ -84,6 +83,8 @@ class NackRequester {
   bool HasRttSample() const { return has_rtt_sample_; }
   void UpdateRtt(int64_t rtt_ms);
   void ClearUpTo(uint16_t seq_num);
+  bool ClearMissingRun(uint16_t end, uint16_t count,
+                       std::vector<uint16_t>& nack_batch);
 
  private:
   void AddPacketsToNack(uint16_t seq_num_start, uint16_t seq_num_end);
@@ -100,7 +101,6 @@ class NackRequester {
  private:
   std::shared_ptr<Clock> clock_;
   std::map<uint16_t, NackInfo, DescendingSeqNumComp<uint16_t>> nack_list_;
-  std::set<uint16_t, DescendingSeqNumComp<uint16_t>> recovered_list_;
   Histogram reordering_histogram_;
   struct DelaySample {
     Timestamp received = Timestamp::MinusInfinity();
@@ -108,7 +108,8 @@ class NackRequester {
   };
   struct TailRequest {
     uint16_t sequence;
-    Timestamp sent;
+    Timestamp first_sent;
+    Timestamp last_sent;
   };
   static constexpr size_t kReorderSamples = 8;
   static constexpr size_t kRepairSamples = 16;

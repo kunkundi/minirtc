@@ -120,7 +120,9 @@ void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
 
 void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                   std::shared_ptr<PacedSender> packet_sender,
-                                  rtp::PAYLOAD_TYPE rtx_pt, bool hevc_aggregation) {
+                                  rtp::PAYLOAD_TYPE rtx_pt, bool hevc_aggregation,
+                                  bool discardable_hint) {
+  discardable_hint_ = discardable_hint;
   rtx_pt_ = rtx_pt;
   const bool rtx_enabled = rtx_pt != rtp::UNDEFINED;
   paced_sender_ = packet_sender;
@@ -425,14 +427,14 @@ int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
   if (!rtp_packetizer_ || !paced_sender_) return -1;
   const bool is_key_frame =
       encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey;
-  rtp_packetizer_->SetIsKeyFrame(is_key_frame);
   const uint32_t rtp_timestamp =
       rtp_timestamp_generator_.TimestampForCaptureTimeUs(
           encoded_frame.CapturedTimestamp());
   std::vector<std::unique_ptr<RtpPacket>> rtp_packets =
-      rtp_packetizer_->Build((uint8_t*)encoded_frame.Buffer(),
-                             (uint32_t)encoded_frame.Size(), rtp_timestamp,
-                             true);
+      rtp_packetizer_->BuildVideo((uint8_t*)encoded_frame.Buffer(),
+                                  (uint32_t)encoded_frame.Size(), rtp_timestamp,
+                                  is_key_frame,
+                                  discardable_hint_ && encoded_frame.IsDiscardable());
   for (size_t index = 0; index < rtp_packets.size(); ++index) {
     auto* packet_to_send =
         static_cast<webrtc::RtpPacketToSend*>(rtp_packets[index].get());

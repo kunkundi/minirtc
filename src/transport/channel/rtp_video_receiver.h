@@ -83,7 +83,9 @@ class RtpVideoReceiver : public ThreadBase {
     InsertRtpPacket(packet, clock_->CurrentTime());
   }
   void InsertRtpPacket(RtpPacket& packet, webrtc::Timestamp arrival);
-  void SetFecEnabled(bool enabled, bool allow_span = false);
+  void SetFecEnabled(bool enabled, bool allow_span = false,
+                     bool allow_interleave = false);
+  void SetDiscardableFrameHint(bool enabled) { discardable_hint_ = enabled; }
   void SetPlayoutControl(std::shared_ptr<VideoPlayoutControl> control) {
     playout_ = std::move(control);
   }
@@ -157,6 +159,7 @@ class RtpVideoReceiver : public ThreadBase {
  private:
   void InsertMediaPacket(RtpPacket& packet, NackRequester::PacketSource source,
                          webrtc::Timestamp arrival);
+  bool AssembleMediaPacket(RtpPacket& packet);
   void ProcessH265RtpPacket(RtpPacket& packet);
   bool CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1);
 
@@ -170,7 +173,8 @@ class RtpVideoReceiver : public ThreadBase {
                                  bool& fec_source);
   template <typename Packet>
   bool StoreFrameFragment(std::map<uint16_t, Packet>& fragments,
-                          const Packet& packet, bool is_keyframe, bool is_end);
+                          const Packet& packet, bool is_keyframe, bool is_start,
+                          bool is_end);
   bool GetFrameSequenceRange(uint32_t timestamp, const char* codec_name,
                              uint16_t* start_sequence_number,
                              uint16_t* end_sequence_number,
@@ -195,6 +199,10 @@ class RtpVideoReceiver : public ThreadBase {
     // Total assembly budget of a delta frame. Grows with the RTT-scaled
     // repair window so a long path keeps its final RTX opportunity.
     int64_t delta_assembly_limit_ms = video_recovery::kDeltaAssemblyLimitMs;
+    // Minimum spacing between speculative tail-marker requests.
+    int64_t tail_nack_retry_ms =
+        video_recovery::TailNackRetryIntervalMs(100);
+    int64_t rtt_ms = 0;  // No measured RTT yet.
   };
   FrameRecoveryTiming GetFrameRecoveryTiming();
   void ResetPathTiming();
@@ -251,10 +259,16 @@ class RtpVideoReceiver : public ThreadBase {
     std::optional<int64_t> playout_due_ms;
     int64_t arrival_time = 0;
     bool is_keyframe = false;
+    // The packetizer's planned T1 range can be truncated by a pacer flush.
+    std::optional<std::pair<uint16_t, uint16_t>> discardable_range;
+    // A following T0 reports the actual preceding run in media sequence space.
+    std::optional<std::pair<uint16_t, uint16_t>> previous_discardable_range;
     std::optional<uint16_t> last_sequence_number;
     bool tail_received = false;
     bool recovery_escalated = false;
     bool soft_fir_requested = false;
+    int tail_nack_attempts = 0;
+    std::optional<int64_t> tail_nack_attempt_ms;
     int64_t last_progress_time = 0;
     uint64_t request_generation = 0;
     std::optional<int64_t> admission_blocked_since_ms;
@@ -281,6 +295,7 @@ class RtpVideoReceiver : public ThreadBase {
   };
   std::map<uint32_t, PendingFrame, RtpTimestampLess> pending_frames_;
   std::mutex pending_frames_mtx_;
+  bool discardable_hint_ = false;
   std::shared_ptr<VideoPlayoutControl> playout_;
   VideoPlayoutTiming playout_timing_;
   std::function<bool(bool is_keyframe)> frame_admission_;
@@ -356,6 +371,7 @@ class RtpVideoReceiver : public ThreadBase {
 
   std::atomic<uint64_t> recovery_completed_frames_{0};
   std::atomic<uint64_t> recovery_discarded_frames_{0};
+  std::atomic<uint64_t> recovery_skipped_enhancement_frames_{0};
   std::atomic<uint64_t> recovery_soft_stalls_{0};
   std::atomic<uint64_t> recovery_hard_timeouts_{0};
   // Ticks where a completed frame was held because the decode consumer was

@@ -310,6 +310,13 @@ void FecRateBudget::SetRate(int64_t bps, int64_t now_ms) {
     credit_ = 0;
   rate_bps_ = bps;
 }
+std::optional<int64_t> FecRateBudget::WaitMs(size_t bytes, int64_t now_ms) {
+  if (rate_bps_ < 0) return 0;
+  if (!rate_bps_ || bytes > max_credit_) return std::nullopt;
+  Refill(now_ms);
+  if (bytes <= credit_) return 0;
+  return static_cast<int64_t>(std::ceil((bytes - credit_) * 8000 / rate_bps_));
+}
 bool FecRateBudget::Consume(size_t bytes, int64_t now_ms, bool preparing_repair) {
   if (rate_bps_ < 0)
     return true;

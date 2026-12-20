@@ -23,12 +23,18 @@ struct VideoPlayoutControl {
   std::atomic<int64_t> bypass_until_ms{0};
 
   void OnData(const std::string& channel, int64_t now_ms) {
-    if (enabled.load() && (channel == "mouse" || channel == "keyboard"))
+    if (Enabled() && (channel == "mouse" || channel == "keyboard"))
       bypass_until_ms.store(now_ms + 750);
   }
 
+  bool Enabled() const { return enabled.load(); }
+
+  bool Bypassing(int64_t now_ms) const {
+    return Enabled() && now_ms < bypass_until_ms.load();
+  }
+
   bool Active(int64_t now_ms) const {
-    return enabled.load() && now_ms >= bypass_until_ms.load();
+    return Enabled() && now_ms >= bypass_until_ms.load();
   }
 };
 

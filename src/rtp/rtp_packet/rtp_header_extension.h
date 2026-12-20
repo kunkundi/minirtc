@@ -19,6 +19,13 @@ inline constexpr char kAbsoluteSendTimeUri[] =
     "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
 inline constexpr uint8_t kPreferredAbsoluteSendTimeExtensionId = 3;
 
+// Native peers negotiate this ID together with the discardable-frame hint.
+// T1 carries a 12-bit fragment index and a 12-bit packet count. With count
+// zero, the first packet of T0 instead reports the number of immediately
+// preceding disposable packets in the same media sequence space.
+inline constexpr uint8_t kDiscardableFrameExtensionId = 14;
+inline constexpr size_t kMaxDiscardablePackets = 0xfff;
+
 inline bool IsValidOneByteExtensionId(uint32_t id) {
   // RFC 8285 reserves 0 for padding and 15 for future use.
   return id >= 1 && id <= 14;

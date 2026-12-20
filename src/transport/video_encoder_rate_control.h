@@ -21,7 +21,8 @@ namespace minirtc {
 class VideoEncoderRateControl {
  public:
   int SetRates(int media_bitrate_bps, int min_bitrate_bps,
-               double cwnd_reduce_ratio, int64_t now_ms = -1) {
+               double cwnd_reduce_ratio, int64_t now_ms = -1,
+               int encoder_ceiling_bps = 0) {
     target_bitrate_bps_ = std::max(0, media_bitrate_bps);
     cwnd_drop_interval_ = 0;
     const int min_bitrate = std::max(0, min_bitrate_bps);
@@ -47,6 +48,10 @@ class VideoEncoderRateControl {
             ? std::max(1, static_cast<int>(target_bitrate_bps_ /
                                            encoder_utilization_))
             : 0;
+    // Projected pacer pressure caps only the encoder. Keep the frame
+    // dropper's budget and take the tightest cut instead of stacking cuts.
+    if (encoder_ceiling_bps > 0)
+      encoder_target_bps_ = std::min(encoder_target_bps_, encoder_ceiling_bps);
     return encoder_target_bps_;
   }
 

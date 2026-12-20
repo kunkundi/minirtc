@@ -74,7 +74,7 @@ std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
   const bool requested_tail = tail_request_ && tail_request_->sequence == seq_num;
   if (requested_tail) {
     if (source == PacketSource::kRtx)
-      RecordRepair(tail_request_->sent, clock_->CurrentTime());
+      RecordRepair(tail_request_->first_sent, clock_->CurrentTime());
     tail_request_.reset();
   }
 
@@ -111,18 +111,9 @@ std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
     return {};
   }
 
-  if (is_recovered) {
-    recovered_list_.insert(seq_num);
-
-    // Remove old ones so we don't accumulate recovered packets.
-    auto it = recovered_list_.lower_bound(seq_num - kMaxPacketAge);
-    if (it != recovered_list_.begin())
-      recovered_list_.erase(recovered_list_.begin(), it);
-
-    // Do not send nack for packets recovered by FEC or RTX.
-    return {};
-  }
-
+  // A restored packet proves its media sequence arrived. When it leads the
+  // original stream it also exposes any earlier holes, just like an original.
+  // Otherwise a complete FEC/RTX frame can bypass a missing reference.
   if (missing_changed)
     *missing_changed = seq_num != static_cast<uint16_t>(newest_seq_num_ + 1);
   AddPacketsToNack(newest_seq_num_ + 1, seq_num);
@@ -159,16 +150,40 @@ void NackRequester::OnNackBatchSent(
 
 void NackRequester::OnTailNackSent(uint16_t sequence) {
   // Transport callbacks run unlocked. The reply may already have arrived.
-  if (initialized_ && sequence == static_cast<uint16_t>(newest_seq_num_ + 1) &&
-      recovered_list_.find(sequence) == recovered_list_.end()) {
-    tail_request_ = TailRequest{sequence, clock_->CurrentTime()};
-  }
+  if (!initialized_ || sequence != static_cast<uint16_t>(newest_seq_num_ + 1))
+    return;
+  const auto now = clock_->CurrentTime();
+  if (tail_request_ && tail_request_->sequence == sequence)
+    tail_request_->last_sent = now;
+  else
+    tail_request_ = TailRequest{sequence, now, now};
 }
 
 bool NackRequester::ConsumeKeyFrameRequest() {
   const bool request_keyframe = keyframe_request_pending_;
   keyframe_request_pending_ = false;
   return request_keyframe;
+}
+
+bool NackRequester::ClearMissingRun(uint16_t end, uint16_t count,
+                                    std::vector<uint16_t>& nack_batch) {
+  // Use the following frame's hint only when the whole run was lost.
+  // For partial pictures the assembler checks all observed fragment hints.
+  if (!count || count > nack_list_.size()) return false;
+  const uint16_t first = end - count;
+  const auto begin = nack_list_.find(first);
+  auto it = begin;
+  for (uint16_t seq = first; seq != end; ++seq, ++it) {
+    if (it == nack_list_.end() || it->first != seq) return false;
+  }
+  nack_list_.erase(begin, it);
+  const auto in_run = [first, count](uint16_t seq) {
+    return static_cast<uint16_t>(seq - first) < count;
+  };
+  nack_batch.erase(std::remove_if(nack_batch.begin(), nack_batch.end(), in_run),
+                   nack_batch.end());
+  if (tail_request_ && in_run(tail_request_->sequence)) tail_request_.reset();
+  return true;
 }
 
 void NackRequester::ClearUpTo(uint16_t seq_num) {
@@ -181,8 +196,6 @@ void NackRequester::ClearUpTo(uint16_t seq_num) {
   if (tail_request_ && AheadOrAt(seq_num, tail_request_->sequence))
     tail_request_.reset();
   nack_list_.erase(nack_list_.begin(), nack_list_.upper_bound(seq_num));
-  recovered_list_.erase(recovered_list_.begin(),
-                        recovered_list_.upper_bound(seq_num));
 }
 
 std::optional<Timestamp> NackRequester::FirstMissingTime(
@@ -294,8 +307,10 @@ std::optional<Timestamp> NackRequester::ExpectedRepairTime(
   Timestamp first = Timestamp::MinusInfinity();
   Timestamp last = Timestamp::MinusInfinity();
   if (tail_request_ && tail_request_->sequence == through_sequence &&
-      now >= tail_request_->sent && now - tail_request_->sent < RtxLifetime()) {
-    first = last = tail_request_->sent;
+      now >= tail_request_->last_sent &&
+      now - tail_request_->first_sent < RtxLifetime()) {
+    first = tail_request_->first_sent;
+    last = tail_request_->last_sent;
   }
   const auto end = nack_list_.upper_bound(through_sequence);
   for (auto it = nack_list_.begin(); it != end; ++it) {
@@ -306,7 +321,7 @@ std::optional<Timestamp> NackRequester::ExpectedRepairTime(
     // A speculative request can become a confirmed hole. Its delivery
     // clock still starts at the original request.
     const auto sent = tail_request_ && tail_request_->sequence == it->first
-                          ? tail_request_->sent
+                          ? tail_request_->first_sent
                           : info.first_sent_at_time;
     first = std::max(first, sent);
     last = std::max(last, info.sent_at_time);
@@ -346,8 +361,6 @@ void NackRequester::AddPacketsToNack(uint16_t seq_num_start,
   const auto now = clock_->CurrentTime();
   const auto delay = SendNackDelay(now);
   for (uint16_t seq_num = seq_num_start; seq_num != seq_num_end; ++seq_num) {
-    // Do not send nack for packets that are already recovered by FEC or RTX
-    if (recovered_list_.find(seq_num) != recovered_list_.end()) continue;
     nack_list_.insert_or_assign(
         seq_num, NackInfo(seq_num, seq_num + WaitNumberOfPackets(0.5), now, delay));
   }

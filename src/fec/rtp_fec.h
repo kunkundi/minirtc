@@ -31,7 +31,16 @@ constexpr char kFecSdpAttribute[] = "a=x-minirtc-fec:rs-v1 122";
 // repairs carry kFecSpanFlag in header byte 14. Receivers without the
 // extension reject such repairs, so senders keep per-frame blocks for them.
 constexpr char kFecSpanSdpAttribute[] = "a=x-minirtc-fec-span:1";
+// Optional rs-v1 extension: a single frame is split into `stride` RS lanes
+// (sources base + i*stride) so a burst of consecutive losses is spread over
+// several independent codes. Version 2 headers carry the stride in byte 15.
+// Receivers without the extension reject them, so senders negotiate first.
+constexpr char kFecInterleaveSdpAttribute[] = "a=x-minirtc-fec-interleave:1";
 constexpr uint8_t kFecSpanFlag = 1;
+constexpr uint8_t kFecInterleaveFlag = 2;
+constexpr size_t kFecMaxStride = 4;
+constexpr size_t kFecMaxInterleaveSources = kFecMaxSources * kFecMaxStride;
+constexpr int64_t kFecInterleaveBlockWindowMs = 50;
 constexpr int64_t kFecFrameBlockWindowMs = 20;
 constexpr int64_t kFecMaxSpanMs = 50;
 
@@ -42,6 +51,7 @@ constexpr int64_t FecSpanWindowMs(int64_t rtt_ms) {
 
 bool SupportsRsFec(const std::string& media_section);
 bool SupportsRsFecSpan(const std::string& media_section);
+bool SupportsRsFecInterleave(const std::string& media_section);
 bool SupportsOpusFec(const std::string& media_section);
 
 struct FecTransportStats {
@@ -67,8 +77,13 @@ class RtpFecSender {
   // How long the pending block may stay open after its first packet.
   int64_t BlockWindowMs() const {
     const auto& config = pending_.empty() ? config_ : block_config_;
-    return config.span_window_ms > 0 && (pending_.empty() || !keyframe_)
-               ? config.span_window_ms : kFecFrameBlockWindowMs;
+    if (config.span_window_ms > 0 && (pending_.empty() || !keyframe_))
+      return config.span_window_ms;
+    if (config.interleave)
+      return std::min(kFecInterleaveBlockWindowMs,
+                      std::max<int64_t>(kFecFrameBlockWindowMs,
+                                        config.recovery_window_ms / 3));
+    return kFecFrameBlockWindowMs;
   }
   int64_t RepairDeadlineMs() const { return repair_deadline_ms_; }
   void Reset();
@@ -78,6 +93,7 @@ class RtpFecSender {
  private:
   FecSymbols Flush(uint32_t repair_ssrc, int64_t now_ms);
   FecSymbols pending_;
+  size_t max_source_size_ = 0;
   FecSymbols source_scratch_, repair_scratch_;
   int64_t first_ms_ = 0;
   double credit_bytes_ = 0;
@@ -95,7 +111,7 @@ class RtpFecSender {
 class RtpFecReceiver {
  public:
   RtpFecReceiver(uint32_t media_ssrc, uint32_t repair_ssrc, uint8_t media_pt,
-                 bool allow_span = true);
+                 bool allow_span = true, bool allow_interleave = false);
   ~RtpFecReceiver();
   FecSymbols AddPacket(const uint8_t* packet, size_t size, int64_t now_ms);
   void Expire(int64_t now_ms);
@@ -116,6 +132,7 @@ class RtpFecReceiver {
   uint32_t repair_ssrc_;
   uint8_t media_pt_;
   const bool allow_span_;
+  const bool allow_interleave_;
   std::map<uint16_t, Source> sources_;
   std::map<Key, std::unique_ptr<Block>> blocks_;
   FecTransportStats stats_;

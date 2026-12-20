@@ -168,6 +168,8 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
     starting_bitrates.relay_bps = StartingBitrates::Parse(
         reader.Get("bandwidth", "relay_start_bitrate_bps", ""),
         defaults.relay_bps);
+    connection_info_.video_playout_smoothing =
+        reader.GetBoolean("video decoding", "playout_smoothing", false);
     connection_info_.experimental_svc = reader.GetBoolean(
         "video encoding", "experimental_svc", connection_info_.experimental_svc);
     connection_info_.desktop_realtime_rate_control = !reader.GetBoolean(

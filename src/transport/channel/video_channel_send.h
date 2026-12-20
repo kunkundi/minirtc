@@ -62,7 +62,8 @@ class VideoChannelSend : public MediaChannel {
                   std::shared_ptr<PacedSender> packet_sender) override;
   void Initialize(rtp::PAYLOAD_TYPE payload_type,
                   std::shared_ptr<PacedSender> packet_sender,
-                  rtp::PAYLOAD_TYPE rtx_pt, bool hevc_aggregation = false);
+                  rtp::PAYLOAD_TYPE rtx_pt, bool hevc_aggregation = false,
+                  bool discardable_hint = false);
   void Destroy() override;
   void SetFecEnabled(bool enabled) override { fec_enabled_ = enabled; }
   void SetFecProtection(const FecProtectionConfig& config) override;
@@ -101,6 +102,7 @@ class VideoChannelSend : public MediaChannel {
   std::shared_ptr<PacedSender> paced_sender_ = nullptr;
   std::shared_ptr<IceAgent> ice_agent_ = nullptr;
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;
+  bool discardable_hint_ = false;
   std::unique_ptr<RtpPacketizer> rtp_packetizer_ = nullptr;
   std::unique_ptr<RtpPacketizer> padding_packetizer_ = nullptr;
   std::optional<uint8_t> abs_send_time_ext_id_;

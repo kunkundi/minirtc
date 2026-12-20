@@ -31,6 +31,7 @@ namespace {
 
 // Native SDP only. Each direction is independent, so a dav1d-only receiver
 // can accept layered AV1 without requiring a libaom encoder of its own.
+constexpr char kDiscardableFrame[] = "a=x-minirtc-discardable:1 14";
 constexpr char kHevcAggregation[] = "a=x-minirtc-h265-ap:1";
 constexpr char kAv1SvcSend[] = "a=x-minirtc-av1-svc-send:L2T2";
 constexpr char kAv1SvcReceive[] = "a=x-minirtc-av1-svc-recv:L2T2";
@@ -1375,6 +1376,7 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
       BuildLocalAbsoluteSendTimeExtmap({video_abs_send_time_ext_id_,
                                         video_abs_recv_time_ext_id_}) +
       BuildVideoTransportAttributes(primary, rtp::RTX, true, true, true);
+  video_ssrc_lines += std::string(kDiscardableFrame) + "\r\n";
   if (offer_secondary)
     video_ssrc_lines += BuildVideoTransportAttributes(
         secondary, rtp::SECONDARY_RTX, true, true, false);
@@ -1395,6 +1397,7 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
                                         audio_abs_recv_time_ext_id_});
   video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
                       kFecSpanSdpAttribute + "\r\n" +
+                      kFecInterleaveSdpAttribute + "\r\n" +
                       "a=rtpmap:122 x-minirtc-rs/90000\r\n";
   audio_ssrc_lines += OpusAttributes(true);
   std::string data_ssrc_lines;
@@ -1443,6 +1446,9 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
   std::string audio_ssrc_lines =
       BuildLocalAbsoluteSendTimeExtmap({audio_abs_send_time_ext_id_,
                                         audio_abs_recv_time_ext_id_});
+  if (SupportsUniqueIceAttribute(video_section, "a=x-minirtc-discardable:",
+                                 kDiscardableFrame))
+    video_ssrc_lines += std::string(kDiscardableFrame) + "\r\n";
   if (negotiated_video_pt_ == rtp::H265 &&
       SupportsUniqueIceAttribute(video_section,
                                  "a=x-minirtc-h265-ap:", kHevcAggregation))
@@ -1451,6 +1457,8 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
     video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n";
     if (SupportsRsFecSpan(video_section))
       video_ssrc_lines += std::string(kFecSpanSdpAttribute) + "\r\n";
+    if (SupportsRsFecInterleave(video_section))
+      video_ssrc_lines += std::string(kFecInterleaveSdpAttribute) + "\r\n";
     video_ssrc_lines += "a=rtpmap:122 x-minirtc-rs/90000\r\n";
   }
   if (send_av1_svc_) video_ssrc_lines += std::string(kAv1SvcSend) + "\r\n";
@@ -1774,12 +1782,16 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
       } else {
         send_av1_svc_ = receive_av1_svc_ = false;
       }
-      // Temporal layers only affect sender-side filtering. Spatial layers
-      // change the AV1 decoder requirements and need explicit negotiation.
+      // Only the sender opts in to temporal layers. Receiving discardable
+      // frame hints remains independent of our outgoing layer count.
       const auto mode = send_av1_svc_ ? ScalabilityMode::kL2T2
                       : experimental_svc_ ? ScalabilityMode::kL1T2
                                           : ScalabilityMode::kL1T1;
       ice_transport_controller_->SetVideoScalability(mode, receive_av1_svc_);
+      ice_transport_controller_->SetDiscardableFrameHint(
+          (negotiated_video_pt_ == rtp::H264 || negotiated_video_pt_ == rtp::H265) &&
+          SupportsUniqueIceAttribute(video_section, "a=x-minirtc-discardable:",
+                                     kDiscardableFrame));
       ice_transport_controller_->SetHevcAggregation(
           negotiated_video_pt_ == rtp::H265 &&
           SupportsUniqueIceAttribute(video_section, "a=x-minirtc-h265-ap:",
@@ -1789,7 +1801,8 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
       ice_transport_controller_->SetFecEnabled(
           rtx_pt != rtp::UNDEFINED && SupportsRsFec(video_section),
           SupportsOpusFec(audio_section), audio_red_negotiated_,
-          SupportsRsFecSpan(video_section));
+          SupportsRsFecSpan(video_section),
+          SupportsRsFecInterleave(video_section));
       if (offer_peer_) {
         ice_transport_controller_->Create(
             offer_peer_, remote_user_id_, negotiated_video_pt_, rtx_pt,

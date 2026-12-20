@@ -52,10 +52,12 @@ public:
   // refreshes keep the strict loss gate. An RTX stream can fund a spatial
   // upgrade from its post-repair budget at up to 5% loss.
   struct NetworkHealth {
-    double loss_rate;
-    int64_t queueing_ms;
+    double loss_rate = 1;
+    int64_t queueing_ms = INT64_MAX;
+    int64_t rtt_ms = 0;  // 0 when unknown.
 
     bool LowDelay() const { return queueing_ms <= kMaxQueueingDelayMs; }
+    bool ShortRtt() const { return rtt_ms > 0 && rtt_ms <= kShortRttMs; }
     bool Healthy(bool has_rtx = false) const {
       return LowDelay() && loss_rate >= 0 &&
              loss_rate <= (has_rtx ? kStaticContentCriticalLossRate
@@ -65,6 +67,80 @@ public:
       return !(loss_rate <= kStaticContentCriticalLossRate) ||
              queueing_ms >= kCriticalQueueingDelayMs;
     }
+  };
+  static constexpr int64_t kShortRttMs = 75;
+
+  // Desktop capture admission. A projected overrun (queue half full and the
+  // recent delta already larger than the remaining frame budget) can lower the
+  // encoder target instead of discarding the capture. Frames are dropped only
+  // once the pacer queue itself exceeds its hard limits.
+  enum class DesktopAdmissionAction { kAdmit, kPushback, kDrop };
+  struct DesktopAdmission {
+    static constexpr int64_t kQueueFullMs = 120;
+    static constexpr int64_t kPacerLimitMs = 150;
+    static constexpr int64_t kProjectedQueueMs = 60;
+    static constexpr double kPushbackFactor = 0.85;
+    static constexpr int64_t kConfirmationMs = 250;
+    static constexpr int64_t kPushbackHoldMs = 600;
+    static constexpr int64_t kDrainMs = 150;
+
+    static DesktopAdmissionAction Decide(int64_t remaining_ms,
+                                         int64_t oldest_ms,
+                                         bool projected_full) {
+      if (remaining_ms >= kQueueFullMs || oldest_ms >= kPacerLimitMs)
+        return DesktopAdmissionAction::kDrop;
+      return projected_full ? DesktopAdmissionAction::kPushback
+                            : DesktopAdmissionAction::kAdmit;
+    }
+
+    // Reduce the current budget by one step, never below the encoder minimum.
+    static int PushbackCeiling(int current_bps, int min_bps) {
+      if (current_bps <= 0) return current_bps;
+      int reduced = static_cast<int>(current_bps * kPushbackFactor);
+      if (reduced >= current_bps) reduced = current_bps - 1;
+      return std::max(min_bps, reduced);
+    }
+
+    // Require two adjacent admitted captures. A single large delta or
+    // an idle interval must not cost a full hold period.
+    void ObserveQueue(int64_t now_ms, int64_t remaining_ms,
+                      DesktopAdmissionAction action) {
+      if (action == DesktopAdmissionAction::kPushback) {
+        if (last_overrun_ms_ >= 0 && now_ms > last_overrun_ms_ &&
+            now_ms - last_overrun_ms_ <= kConfirmationMs)
+          until_ms_ = now_ms + kPushbackHoldMs;
+        last_overrun_ms_ = now_ms;
+      } else {
+        last_overrun_ms_ = -1;
+      }
+      if (action != DesktopAdmissionAction::kAdmit ||
+          remaining_ms >= kProjectedQueueMs / 2) {
+        drained_ms_ = -1;
+      } else if (drained_ms_ < 0) {
+        drained_ms_ = now_ms;
+      } else if (now_ms - drained_ms_ >= kDrainMs) {
+        until_ms_ = 0;
+      }
+    }
+
+    // Price each cut against the current allocation. The connection-wide
+    // pacer may have already removed part or all of this reduction.
+    int LimitBudget(int budget_bps, int min_bps, int64_t now_ms,
+                    double remaining_reduction) const {
+      if (budget_bps <= 0 || budget_bps <= min_bps || now_ms >= until_ms_ ||
+          remaining_reduction <= 0)
+        return budget_bps;
+      const double reduction = std::min(1.0, remaining_reduction);
+      return std::max(PushbackCeiling(budget_bps, min_bps),
+                      budget_bps - static_cast<int>(budget_bps * reduction));
+    }
+
+    void Reset() { *this = DesktopAdmission{}; }
+
+   private:
+    int64_t last_overrun_ms_ = -1;
+    int64_t drained_ms_ = -1;
+    int64_t until_ms_ = 0;
   };
 
   // Ignore small bandwidth-estimate movements. A spatial downgrade is only

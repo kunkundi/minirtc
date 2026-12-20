@@ -316,15 +316,18 @@ MINIRTC_API int MiniRtcUpdateVideoBitrateLimit(
 MINIRTC_API int MiniRtcGetVideoSourceFrameRateLimit(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size);
 
-/** Opt in to experimental scalable video coding for future native connections.
- * Off by default. Call before initialization or between negotiations. Temporal
- * layering is local to the sender. AV1 spatial layering requires both peers.
+/** Opt in to scalable video coding for future native connections.
+ * Off by default. The sender stays on L1T1 even under network loss.
+ * Pass true to request L1T2 and allow AV1 spatial negotiation. Spatial
+ * layering requires both peers to opt in. Call before initialization
+ * or between negotiations. INI peers can set [video encoding] experimental_svc.
  * Active sessions retain their settings. Returns -1 for an invalid peer.
  */
 MINIRTC_API int MiniRtcSetExperimentalSvc(MiniRtcPeerPtr* peer, bool enabled);
 
 /** Enable adaptive video smoothing on an active native connection.
- * Defaults to off. Holds early frames for at most 50 ms before decoding.
+ * Off by default. For INI-based peers, set [video decoding] playout_smoothing.
+ * When enabled, holds early frames for at most 50 ms before decoding.
  * Sending mouse or keyboard data temporarily bypasses the delay.
  * Returns -1 for an invalid peer, remote ID or unsupported transport.
  */

@@ -151,9 +151,11 @@ int64_t TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_sen
     kind = FecPacketKind::kRepair;
   else if (packet_to_send.packet_type() == RtpPacketMediaType::kRetransmission)
     kind = FecPacketKind::kRtx;
+  // The per-stream feedback windows use SystemClock::CurrentTimeMs(),
+  // which truncates. Timestamp::ms() can put a sample 1 ms in the future.
   fec_feedback_.Register(feedback.sent.sequence_number, feedback.ssrc, kind,
                          packet_to_send.size() + overhead_bytes,
-                         packet_to_send.payload_size(), creation_time.ms());
+                         packet_to_send.payload_size(), creation_time.us() / 1000);
   return feedback.sent.sequence_number;
 }
 
@@ -272,7 +274,7 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
     }
     if (!received && packet_feedback->reported_lost) continue;
     fec_feedback_.Feedback(packet_feedback->sent.sequence_number, received,
-                            feedback_receive_time.ms());
+                            feedback_receive_time.us() / 1000);
     PacketResult result;
     result.sent_packet = packet_feedback->sent;
     result.previously_reported_lost = packet_feedback->reported_lost;

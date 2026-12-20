@@ -173,6 +173,10 @@ bool RtpPacket::Parse(const uint8_t* buffer, uint32_t size) {
 
 bool RtpPacket::UpdateAbsoluteSendTimestamp(uint8_t extension_id,
                                             uint32_t abs_send_time) {
+  return UpdateExtension24(extension_id, abs_send_time);
+}
+
+bool RtpPacket::UpdateExtension24(uint8_t extension_id, uint32_t value) {
   if (extension_profile_ != kOneByteExtensionProfileId) {
     return false;
   }
@@ -183,11 +187,11 @@ bool RtpPacket::UpdateAbsoluteSendTimestamp(uint8_t extension_id,
       continue;
     }
 
-    abs_send_time &= 0x00FFFFFF;
+    value &= 0x00FFFFFF;
     uint8_t* data = buffer_.MutableData() + extension.data_offset;
-    data[0] = static_cast<uint8_t>(abs_send_time >> 16);
-    data[1] = static_cast<uint8_t>(abs_send_time >> 8);
-    data[2] = static_cast<uint8_t>(abs_send_time);
+    data[0] = static_cast<uint8_t>(value >> 16);
+    data[1] = static_cast<uint8_t>(value >> 8);
+    data[2] = static_cast<uint8_t>(value);
     extension.data.assign(data, data + 3);
     return true;
   }
@@ -201,17 +205,22 @@ bool RtpPacket::GetAbsoluteSendTimestamp(uint32_t* abs_send_time) const {
 
 bool RtpPacket::GetAbsoluteSendTimestamp(uint8_t extension_id,
                                          uint32_t* abs_send_time) const {
-  if (!abs_send_time) {
+  return GetExtension24(extension_id, abs_send_time);
+}
+
+bool RtpPacket::GetExtension24(uint8_t extension_id, uint32_t* value) const {
+  if (!value) {
     return false;
   }
+  bool found = false;
   for (const auto& extension : extensions_) {
-    if (extension.id == extension_id && extension.data.size() == 3) {
-      *abs_send_time = (static_cast<uint32_t>(extension.data[0]) << 16) |
-                       (static_cast<uint32_t>(extension.data[1]) << 8) |
-                       extension.data[2];
-      return true;
-    }
+    if (extension.id != extension_id) continue;
+    if (found || extension.data.size() != 3) return false;
+    *value = (static_cast<uint32_t>(extension.data[0]) << 16) |
+             (static_cast<uint32_t>(extension.data[1]) << 8) |
+             extension.data[2];
+    found = true;
   }
-  return false;
+  return found;
 }
 }  // namespace minirtc

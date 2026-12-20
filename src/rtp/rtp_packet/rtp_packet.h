@@ -213,6 +213,9 @@ class RtpPacket {
   void SetCsrcs(std::vector<uint32_t> &csrcs) { csrcs_ = csrcs; }
   void SetSize(size_t size) { size_ = size; }
 
+  bool UpdateExtension24(uint8_t extension_id, uint32_t value);
+  bool GetExtension24(uint8_t extension_id, uint32_t* value) const;
+
   bool UpdateAbsoluteSendTimestamp(uint8_t extension_id,
                                    uint32_t abs_send_time);
 
