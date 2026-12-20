@@ -5,6 +5,8 @@
 #include <spdlog/sinks/dist_sink.h>
 #ifdef _WIN32
 #include <spdlog/sinks/msvc_sink.h>
+#else
+#include <spdlog/details/console_globals.h>
 #endif
 
 #include <filesystem>
@@ -16,7 +18,6 @@ std::once_flag g_logger_once_flag;
 std::mutex g_logger_mutex;
 std::mutex g_configuration_mutex;
 std::shared_ptr<spdlog::sinks::dist_sink_mt> g_output;
-std::shared_ptr<spdlog::details::thread_pool> g_log_pool;
 std::shared_ptr<spdlog::logger> g_logger;
 bool g_logger_configured = false;
 MiniRtcOnLog g_callback = nullptr;
@@ -28,6 +29,16 @@ constexpr spdlog::level::level_enum kLevels[] = {
     spdlog::level::trace, spdlog::level::debug, spdlog::level::info,
     spdlog::level::warn, spdlog::level::err, spdlog::level::critical,
     spdlog::level::off};
+
+struct LogWorker {
+  std::shared_ptr<spdlog::details::thread_pool> pool;
+
+  ~LogWorker() {
+    // Ignore new messages from late static destructors. Releasing the pool
+    // then drains queued records and joins MiniRTC's worker.
+    g_logger->set_level(spdlog::level::off);
+  }
+};
 
 class CallbackSink final : public spdlog::sinks::base_sink<std::mutex> {
  public:
@@ -128,15 +139,22 @@ std::shared_ptr<spdlog::logger> get_logger() {
     g_log_dir = NormalizeLogDirectory(g_log_dir);
     auto output = std::make_shared<spdlog::sinks::dist_sink_mt>();
     output->set_sinks(Outputs(g_log_dir, g_level, g_callback, g_callback_data));
-    g_log_pool = std::make_shared<spdlog::details::thread_pool>(8192, 1);
+    auto pool = std::make_shared<spdlog::details::thread_pool>(8192, 1);
     auto logger = std::make_shared<spdlog::async_logger>(
-        LOGGER_NAME, output, g_log_pool,
+        LOGGER_NAME, output, pool,
         spdlog::async_overflow_policy::overrun_oldest);
     logger->set_level(kLevels[g_level]);
     logger->flush_on(spdlog::level::info);
     spdlog::register_logger(logger);
     g_output = std::move(output);
     g_logger = std::move(logger);
+#ifndef _WIN32
+    // The console sink may first be enabled after a callback is removed.
+    (void)spdlog::details::console_mutex::mutex();
+#endif
+    // Construct the owner last so it shuts down before spdlog's registry
+    // and shared console mutex, even when the process exits mid-write.
+    static const LogWorker worker{std::move(pool)};
     if (!g_callback) {
       g_logger->info("Logger initialized");
       SPDLOG_LOGGER_DEBUG(g_logger, "Log file: {}", g_log_dir + "/minirtc.log");
