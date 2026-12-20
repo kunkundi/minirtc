@@ -28,10 +28,13 @@ constexpr double kMinEncodingRateRatio = 0.99;
 BandwidthLimitedCause GetBandwidthLimitedCause(LossBasedState loss_based_state,
                                                bool is_rtt_above_limit,
                                                BandwidthUsage bandwidth_usage) {
-  if (bandwidth_usage == BandwidthUsage::kBwOverusing ||
-      bandwidth_usage == BandwidthUsage::kBwUnderusing) {
+  if (bandwidth_usage == BandwidthUsage::kBwOverusing) {
     return BandwidthLimitedCause::kDelayBasedLimitedDelayIncreased;
-  } else if (is_rtt_above_limit) {
+  }
+  // Underusing means delay is falling (a draining queue), not congestion.
+  // Keep it eligible for bounded recovery probes instead of holding at a low
+  // estimate forever while the desktop sends less than the link can carry.
+  if (is_rtt_above_limit) {
     return BandwidthLimitedCause::kRttBasedBackOffHighRtt;
   }
   switch (loss_based_state) {
@@ -727,7 +730,7 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
               delivery_capacity->bps(), result.target_bitrate.bps());
   }
   if (!clean_feedback ||
-      result.delay_detector_state != BandwidthUsage::kBwNormal) {
+      result.delay_detector_state == BandwidthUsage::kBwOverusing) {
     clean_direct_since_ = Timestamp::MinusInfinity();
   } else if (!clean_direct_since_.IsFinite()) {
     clean_direct_since_ = report.feedback_time;

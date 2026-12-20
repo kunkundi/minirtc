@@ -90,6 +90,7 @@ std::vector<ProbeClusterConfig> ProbeController::OnNetworkAvailability(
   network_available_ = msg.network_available;
   if (!network_available_) {
     direct_recovery_target_ = DataRate::Zero();
+    direct_peak_bitrate_ = DataRate::Zero();
     initial_retry_deadline_ = Timestamp::MinusInfinity();
     probe_episode_.reset();
     min_valid_probe_id_ = next_probe_cluster_id_;
@@ -160,6 +161,15 @@ std::vector<ProbeClusterConfig> ProbeController::SetEstimatedBitrate(
     DataRate bitrate, BandwidthLimitedCause bandwidth_limited_cause,
     Timestamp at_time) {
   bandwidth_limited_cause_ = bandwidth_limited_cause;
+  if (require_video_ && video_started_ && !relay_path_) {
+    direct_peak_bitrate_ =
+        std::max({direct_peak_bitrate_, estimated_bitrate_, bitrate});
+    if (bitrate > DataRate::Zero() && direct_peak_bitrate_ > DataRate::Zero() &&
+        bitrate < direct_peak_bitrate_ * kProbeFractionAfterDrop) {
+      direct_recovery_target_ =
+          std::max(direct_recovery_target_, direct_peak_bitrate_);
+    }
+  }
   if (bitrate < kBitrateDropThreshold * estimated_bitrate_) {
     if (HasSignificantSettledLoss(at_time) &&
         at_time - time_last_probing_initiated_ <= ProbeResultWaitTime())
@@ -540,7 +550,10 @@ std::vector<ProbeClusterConfig> ProbeController::RequestManualProbe(
   if (max_total_allocated_bitrate_ > DataRate::Zero())
     ceiling = std::min(ceiling, max_total_allocated_bitrate_);
   const DataRate base = std::max(estimated_bitrate_, start_bitrate_);
-  const DataRate target = std::min(ceiling, base * config_.alr_probe_scale);
+  DataRate target = base * config_.alr_probe_scale;
+  if (direct_recovery_target_ > estimated_bitrate_)
+    target = std::min(target, direct_recovery_target_);
+  target = std::min(ceiling, target);
   if (base <= DataRate::Zero() || target <= estimated_bitrate_) return {};
   return InitiateProbing(at_time, {target}, /*probe_further=*/false);
 }
@@ -584,6 +597,7 @@ void ProbeController::Reset(Timestamp at_time) {
   time_of_last_large_drop_ = now;
   bitrate_before_last_large_drop_ = DataRate::Zero();
   direct_recovery_target_ = DataRate::Zero();
+  direct_peak_bitrate_ = DataRate::Zero();
   last_drop_in_alr_ = false;
 }
 
@@ -753,10 +767,11 @@ std::vector<ProbeClusterConfig> ProbeController::Process(
   const bool retry_direct = recovering_direct &&
       (follow_up || (!alr_start_time_ && age >= config_.alr_probing_interval));
   if (TimeForAlrProbe(at_time) || retry_direct) {
-    return InitiateProbing(
-        at_time,
-        std::vector<DataRate>{estimated_bitrate_ * config_.alr_probe_scale},
-        /*probe_further=*/!retry_direct);
+    DataRate target = estimated_bitrate_ * config_.alr_probe_scale;
+    if (!relay_path_ && direct_recovery_target_ > estimated_bitrate_)
+      target = std::min(target, direct_recovery_target_);
+    return InitiateProbing(at_time, std::vector<DataRate>{target},
+                           /*probe_further=*/!retry_direct);
   }
   // A normal-state transition can arrive just before the cooldown expires.
   // Keep that one recovery opportunity within GCC's original five-second
@@ -884,7 +899,10 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
 }
 
 void ProbeController::SetRelayPath(bool relay_path) {
-  if (relay_path_ != relay_path) direct_recovery_target_ = DataRate::Zero();
+  if (relay_path_ != relay_path) {
+    direct_recovery_target_ = DataRate::Zero();
+    direct_peak_bitrate_ = DataRate::Zero();
+  }
   relay_path_ = relay_path;
   config_ = ProbeControllerConfig();
   if (relay_path) {
@@ -910,6 +928,7 @@ void ProbeController::OnVideoSendPaused(bool paused) {
   if (video_paused_ == paused) return;
   video_paused_ = paused;
   direct_recovery_target_ = DataRate::Zero();
+  direct_peak_bitrate_ = DataRate::Zero();
   probe_episode_.reset();
   video_started_ = false;
   min_valid_probe_id_ = next_probe_cluster_id_;

@@ -51,10 +51,12 @@ struct DirectLinkRun {
   int final_estimate_bps = 0;
   bool dropped = false;
   int probes_started_after_drop = 0;
+  int first_probe_bps_after_drop = 0;
   bool reached_cap_before_drop = false;
 };
 
 DirectLinkRun RunDirectLink(ProbeController& pc, bool run_drop,
+                            int dropped_bps = kDroppedBps,
                             int64_t* out_drop_ms = nullptr) {
   pc.EnablePeriodicAlrProbing(true);
   pc.OnVideoPacketSent();
@@ -125,7 +127,7 @@ DirectLinkRun RunDirectLink(ProbeController& pc, bool run_drop,
       result.dropped = true;
       if (out_drop_ms) *out_drop_ms = now;
       active.clear();
-      estimate_bps = kDroppedBps;
+      estimate_bps = dropped_bps;
       DeliverFeedback(pc, now, estimate_bps);
       (void)pc.SetEstimatedBitrate(DataRate::BitsPerSec(estimate_bps),
                                    BandwidthLimitedCause::kDelayBasedLimited,
@@ -134,7 +136,12 @@ DirectLinkRun RunDirectLink(ProbeController& pc, bool run_drop,
 
     DeliverFeedback(pc, now, estimate_bps);
     auto probes = pc.Process(Timestamp::Millis(now), /*direct_recovery=*/true);
-    if (result.dropped && !probes.empty()) ++result.probes_started_after_drop;
+    if (result.dropped && !probes.empty()) {
+      ++result.probes_started_after_drop;
+      if (result.first_probe_bps_after_drop == 0)
+        result.first_probe_bps_after_drop =
+            static_cast<int>(probes.front().target_data_rate.bps());
+    }
     queue(probes, now);
 
     if (!run_drop && now >= kStartMs + 3000) break;
@@ -165,6 +172,23 @@ bool TestDirectRecoveryAfterDropOutsideAlr() {
   return ok;
 }
 
+bool TestDirectRecoveryAfterModerateDrop() {
+  ProbeController pc(true);
+  constexpr int kModerateBps = 19'000'000;
+  // 25 -> 19 Mbps is a 24% cut, below the old 34% single-step arming
+  // threshold. The recent peak must still trigger automatic recovery.
+  const auto run = RunDirectLink(pc, /*run_drop=*/true, kModerateBps);
+  bool ok = true;
+  ok &= Expect(run.probes_started_after_drop > 0,
+               "moderate drop must still arm automatic direct recovery");
+  ok &= Expect(run.first_probe_bps_after_drop > kModerateBps &&
+                   run.first_probe_bps_after_drop <= kCapBps,
+               "recovery probe must stay bounded by the recent peak");
+  ok &= Expect(run.final_estimate_bps == kCapBps,
+               "direct estimate must climb back after a moderate drop");
+  return ok;
+}
+
 bool TestManualProbeForRaisedVideoSettings() {
   ProbeController pc(true);
   const auto run = RunDirectLink(pc, /*run_drop=*/false);
@@ -184,7 +208,7 @@ bool TestManualProbeForRaisedVideoSettings() {
   ok &= Expect(probes.size() == 1,
                "raising video settings should start one direct probe");
   if (!probes.empty()) {
-  ok &= Expect(probes.front().target_data_rate.bps() == kDroppedBps * 2,
+    ok &= Expect(probes.front().target_data_rate.bps() == kDroppedBps * 2,
                  "manual probe must stay at the ordinary ALR step");
   }
   // Respect the normal result wait and congestion backoff.
@@ -238,6 +262,7 @@ int main() {
   bool ok = true;
   ok &= TestDirectStartupRamp();
   ok &= TestDirectRecoveryAfterDropOutsideAlr();
+  ok &= TestDirectRecoveryAfterModerateDrop();
   ok &= TestManualProbeForRaisedVideoSettings();
   ok &= TestUpgradeFailureAtSourceCeiling();
   if (!ok) return 1;
