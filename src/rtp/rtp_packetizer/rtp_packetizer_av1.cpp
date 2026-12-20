@@ -1,5 +1,8 @@
 #include "rtp_packetizer_av1.h"
 
+#include <algorithm>
+
+#include "byte_io.h"
 #include "obu_parser.h"
 
 namespace minirtc {
@@ -23,6 +26,36 @@ RtpPacketizerAv1::RtpPacketizerAv1(uint32_t ssrc)
       extension_data_(nullptr) {}
 
 RtpPacketizerAv1::~RtpPacketizerAv1() {}
+
+std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerAv1::BuildPadding(
+    uint32_t payload_size, uint32_t rtp_timestamp, bool use_rtp_packet_to_send) {
+  std::vector<std::unique_ptr<RtpPacket>> packets;
+  while (payload_size) {
+    const auto bytes = std::min(payload_size, max_payload_size_);
+    // Match the native video probe format. Use a separate PT and just one
+    // RTP padding byte so a full-sized probe fits the 8-bit padding count.
+    std::vector<uint8_t> wire(kFixedHeaderSize);
+    wire.reserve(kFixedHeaderSize + 8 + bytes);
+    wire[0] = (kRtpVersion << 6) | 0x20 |
+              (HasAbsoluteSendTimeExtension() ? 0x10 : 0);
+    wire[1] = rtp::AV1 - 1;
+    ByteWriter<uint16_t>::WriteBigEndian(wire.data() + 2, ++sequence_number_);
+    ByteWriter<uint32_t>::WriteBigEndian(wire.data() + 4, rtp_timestamp);
+    ByteWriter<uint32_t>::WriteBigEndian(wire.data() + 8, ssrc_);
+    AppendAbsoluteSendTimeExtension(wire);
+    wire.resize(wire.size() + bytes, 0);
+    wire.back() = 1;
+    std::unique_ptr<RtpPacket> packet;
+    if (use_rtp_packet_to_send)
+      packet = std::make_unique<webrtc::RtpPacketToSend>();
+    else
+      packet = std::make_unique<RtpPacket>();
+    if (!packet->Build(wire.data(), wire.size())) return {};
+    packets.emplace_back(std::move(packet));
+    payload_size -= bytes;
+  }
+  return packets;
+}
 
 std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerAv1::Build(
     uint8_t* payload, uint32_t payload_size, uint32_t rtp_timestamp,
