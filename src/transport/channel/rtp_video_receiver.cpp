@@ -1342,19 +1342,24 @@ bool RtpVideoReceiver::Process() {
       const int64_t recovery_age_ms = now_ms - state.recovery_start_ms;
       const bool waiting_for_sync =
           awaiting_keyframe_ || !last_complete_frame_ts_;
-      const bool assembling_keyframe =
-          it->second.is_keyframe && !it->second.is_complete;
+      const auto& pending = it->second;
+      const bool delta_expired = !pending.is_keyframe &&
+          frame_age_ms > video_recovery::kDeltaAssemblyLimitMs;
       const bool is_older_than_decoded_frame =
           last_complete_frame_ts_.has_value() &&
           !webrtc::AheadOf(it->first, *last_complete_frame_ts_);
       bool newer_complete_keyframe_available = false;
-      if ((assembling_keyframe || waiting_for_sync ||
-           it->second.recovery_escalated) &&
+      // A complete synchronization point supersedes a broken chain even
+      // before the repair warning. Keep playable deltas in decode order.
+      if ((!pending.is_complete || has_blocking_nacks || waiting_for_sync ||
+           pending.recovery_escalated || delta_expired) &&
           !(it->second.is_complete && it->second.is_keyframe)) {
         for (auto keyframe_it = std::next(it);
              keyframe_it != pending_frames_.end(); ++keyframe_it) {
           if (keyframe_it->second.is_complete &&
               keyframe_it->second.is_keyframe) {
+            if (nack_ && keyframe_it->second.last_sequence_number)
+              nack_->ClearUpTo(*keyframe_it->second.last_sequence_number);
             newer_complete_keyframe_available = true;
             break;
           }
@@ -1370,6 +1375,7 @@ bool RtpVideoReceiver::Process() {
         awaiting_keyframe_ = true;
         dropped_timestamp = it->first;
         dropped_frame = true;
+        MarkFrameDiscardedLocked(dropped_timestamp);
         pending_frames_.erase(it);
       } else if (it->second.is_complete && awaiting_keyframe_ &&
                  !it->second.is_keyframe) {
@@ -1383,8 +1389,7 @@ bool RtpVideoReceiver::Process() {
         pending_frames_.erase(it);
       } else if (it->second.is_complete &&
                  (!has_blocking_nacks || it->second.is_keyframe) &&
-                 (it->second.is_keyframe ||
-                  frame_age_ms <= video_recovery::kDeltaAssemblyLimitMs)) {
+                 !delta_expired) {
         if (frame_admission_ && !frame_admission_(it->second.is_keyframe)) {
           recovery_admission_stalls_.fetch_add(1, std::memory_order_relaxed);
           // Decoder admission has no readiness callback. Retry only while a
