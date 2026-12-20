@@ -29,6 +29,8 @@ using nlohmann::json;
 namespace minirtc {
 namespace {
 
+constexpr char kHevcAggregation[] = "a=x-minirtc-h265-ap:1";
+
 const char* CandidateTypeName(NiceCandidateType type) {
   switch (type) {
     case NICE_CANDIDATE_TYPE_HOST:
@@ -171,6 +173,7 @@ AbsoluteSendTimeExtensionIds GetAbsoluteSendTimeExtensionIds(
 }
 
 struct VideoTransportCapabilities {
+  bool hevc_aggregation = false;
   bool rtx = false;
   bool nack = false;
   bool fir = false;
@@ -238,6 +241,10 @@ VideoTransportCapabilities ParseVideoTransportCapabilities(
     capabilities.reduced_size_rtcp |= line == "a=rtcp-rsize";
   }
 
+  capabilities.hevc_aggregation =
+      media_payload_type == rtp::H265 &&
+      SupportsUniqueIceAttribute(video_section, "a=x-minirtc-h265-ap:",
+                                 kHevcAggregation);
   capabilities.rtx =
       payload_on_media_line && has_rtx_mapping && has_matching_apt;
   capabilities.nack = capabilities.rtx && has_nack_feedback;
@@ -1303,6 +1310,7 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
                                         video_abs_recv_time_ext_id_}) +
       BuildVideoTransportAttributes(primary, true, true, true, true);
   if (offer_hevc) {
+    video_ssrc_lines += std::string(kHevcAggregation) + "\r\n";
     video_ssrc_lines += BuildVideoTransportAttributes(rtp::H265, true, true, true, false);
     if (prefered_video_payload_type_ == rtp::H265)
       video_ssrc_lines += "a=x-minirtc-prefer-h265\n";
@@ -1360,6 +1368,8 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
   std::string audio_ssrc_lines =
       BuildLocalAbsoluteSendTimeExtmap({audio_abs_send_time_ext_id_,
                                         audio_abs_recv_time_ext_id_});
+  if (remote_video_capabilities.hevc_aggregation)
+    video_ssrc_lines += std::string(kHevcAggregation) + "\r\n";
   if (fec.enabled) {
     video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n";
     if (fec.span)
@@ -1679,22 +1689,19 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
       const auto video_section = GetMediaSection(remote_sdp, "video");
       const auto video =
           ParseVideoTransportCapabilities(video_section, negotiated_video_pt_);
+      ice_transport_controller_->SetHevcAggregation(video.hevc_aggregation);
       ice_transport_controller_->SetFecEnabled(
           NegotiateVideoFec(video_section, video.rtx),
           SupportsOpusFec(GetMediaSection(remote_sdp, "audio")));
-    }
-    if (ice_transport_controller_ && offer_peer_) {
-      const VideoTransportCapabilities remote_video_capabilities =
-          ParseVideoTransportCapabilities(
-              GetMediaSection(remote_sdp, "video"), negotiated_video_pt_);
-      ice_transport_controller_->Create(
-          offer_peer_, remote_user_id_, negotiated_video_pt_,
-          remote_video_capabilities.rtx, hardware_acceleration_,
-          native_video_output_, video_abs_send_time_ext_id_,
-          video_abs_recv_time_ext_id_, audio_abs_send_time_ext_id_,
-          audio_abs_recv_time_ext_id_,
-          on_receive_video_, on_receive_audio_, on_receive_data_, user_data_,
-        on_receive_encoded_video_, first_video_frame_);
+      if (offer_peer_) {
+        ice_transport_controller_->Create(
+            offer_peer_, remote_user_id_, negotiated_video_pt_, video.rtx,
+            hardware_acceleration_, native_video_output_,
+            video_abs_send_time_ext_id_, video_abs_recv_time_ext_id_,
+            audio_abs_send_time_ext_id_, audio_abs_recv_time_ext_id_,
+            on_receive_video_, on_receive_audio_, on_receive_data_, user_data_,
+            on_receive_encoded_video_, first_video_frame_);
+      }
     }
 
     remote_capabilities_got_ = true;

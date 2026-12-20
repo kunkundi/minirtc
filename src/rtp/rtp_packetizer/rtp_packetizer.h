@@ -20,7 +20,8 @@ namespace minirtc {
 class RtpPacketizer {
  public:
   static std::unique_ptr<RtpPacketizer> Create(uint32_t payload_type,
-                                               uint32_t ssrc);
+                                               uint32_t ssrc,
+                                               bool hevc_aggregation = false);
 
   virtual ~RtpPacketizer() = default;
 

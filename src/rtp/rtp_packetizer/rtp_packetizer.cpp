@@ -8,13 +8,13 @@
 
 namespace minirtc {
 
-std::unique_ptr<RtpPacketizer> RtpPacketizer::Create(uint32_t payload_type,
-                                                     uint32_t ssrc) {
+std::unique_ptr<RtpPacketizer> RtpPacketizer::Create(
+    uint32_t payload_type, uint32_t ssrc, bool hevc_aggregation) {
   switch (payload_type) {
     case rtp::PAYLOAD_TYPE::H264:
       return std::make_unique<RtpPacketizerH264>(ssrc);
     case rtp::H265:
-      return std::make_unique<RtpPacketizerH265>(ssrc);
+      return std::make_unique<RtpPacketizerH265>(ssrc, hevc_aggregation);
     case rtp::PAYLOAD_TYPE::AV1:
       return std::make_unique<RtpPacketizerAv1>(ssrc);
     default:

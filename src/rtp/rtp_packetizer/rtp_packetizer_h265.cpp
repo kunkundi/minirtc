@@ -62,6 +62,54 @@ std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerH265::Build(
   std::lock_guard<std::mutex> lock(mutex_);
   Packets packets;
   if (!frame || !size || max_payload_size_ <= 3) return packets;
+  // RFC 7798 AP without DONL. Buffer the first small NAL by reference
+  // so an isolated NAL still uses the original single-packet format.
+  const uint8_t* first = nullptr;
+  size_t first_size = 0;
+  // Reuse storage across frames, including after a rejected access unit.
+  auto& ap = aggregation_buffer_;
+  ap.clear();
+  auto flush = [&](bool marker) {
+    if (!first) return true;
+    const bool ok = AppendPacket(packets, timestamp, to_send, marker, false,
+                                 nullptr, 0, ap.empty() ? first : ap.data(),
+                                 ap.empty() ? first_size : ap.size());
+    first = nullptr;
+    ap.clear();
+    return ok;
+  };
+  auto append_unit = [&](const uint8_t* data, size_t length) {
+    ap.push_back(static_cast<uint8_t>(length >> 8));
+    ap.push_back(static_cast<uint8_t>(length));
+    ap.insert(ap.end(), data, data + length);
+  };
+  auto small_nal = [&](const uint8_t* data, size_t length, bool marker) {
+    // Aggregate only layer zero. The AP carries the minimum temporal ID.
+    const bool layer_zero = !(data[0] & 1) && !(data[1] & 0xf8);
+    if (!aggregate_ || !layer_zero) {
+      if (!flush(false)) return false;
+      return AppendPacket(packets, timestamp, to_send, marker, false, nullptr,
+                          0, data, length);
+    }
+    // Two bytes for the AP header and two for each NAL length.
+    const size_t used = ap.empty() ? 4 + first_size : ap.size();
+    if (first && used + 2 + length > max_payload_size_ && !flush(false))
+      return false;
+    if (!first) {
+      first = data;
+      first_size = length;
+    } else {
+      if (ap.empty()) {
+        ap.reserve(max_payload_size_);
+        ap.push_back(48 << 1);
+        ap.push_back(first[1]);
+        append_unit(first, first_size);
+      }
+      ap[1] = std::min(ap[1], data[1]);
+      append_unit(data, length);
+    }
+    return !marker || flush(true);
+  };
   const uint8_t* end = frame + size;
   const uint8_t* start_code;
   const uint8_t* nal = FindNal(frame, end, &start_code);
@@ -73,24 +121,21 @@ std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerH265::Build(
     if (type >= 48) return {};
     // An AUD makes the start unambiguous even if the previous frame was lost
     // or the marker packet arrives before the parameter sets.
-    if (packets.empty() && type != 35) {
-      constexpr uint8_t aud[] = {35 << 1, 1, 0x50};
-      if (!AppendPacket(packets, timestamp, to_send, false, false, nullptr, 0,
-                        aud, sizeof(aud)))
-        return {};
+    if (packets.empty() && !first && type != 35) {
+      static constexpr uint8_t aud[] = {35 << 1, 1, 0x50};
+      if (!small_nal(aud, sizeof(aud), false)) return {};
     }
     // Some producers place their AUD after the parameter sets. The synthetic
     // leading AUD already delimits that access unit on the wire.
-    if (type == 35 && !packets.empty()) {
+    if (type == 35 && (first || !packets.empty())) {
       if (next == end) return {};
       nal = next;
       continue;
     }
     if (length <= max_payload_size_) {
-      if (!AppendPacket(packets, timestamp, to_send, next == end, false,
-                        nullptr, 0, nal, length))
-        return {};
+      if (!small_nal(nal, length, next == end)) return {};
     } else {
+      if (!flush(false)) return {};
       for (size_t offset = 2; offset < length;) {
         const size_t bytes =
             std::min<size_t>(length - offset, max_payload_size_ - 3);

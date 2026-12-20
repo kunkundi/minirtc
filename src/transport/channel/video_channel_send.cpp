@@ -119,7 +119,7 @@ void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
 
 void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                   std::shared_ptr<PacedSender> packet_sender,
-                                  bool rtx_enabled) {
+                                  bool rtx_enabled, bool hevc_aggregation) {
   rtx_enabled_ = rtx_enabled;
   paced_sender_ = packet_sender;
   if (fec_state_) fec_state_->active.store(false);
@@ -132,7 +132,7 @@ void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
       ssrc_, rtx_enabled_ ? rtx_ssrc_ : ssrc_, [state = fec_state_] {
         if (state->active.load()) state->sender.ResetForKeyframe();
       });
-  rtp_packetizer_ = RtpPacketizer::Create(payload_type, ssrc_);
+  rtp_packetizer_ = RtpPacketizer::Create(payload_type, ssrc_, hevc_aggregation);
   if (fec_enabled_ && rtx_enabled_) rtp_packetizer_->SetMaxPayloadSize(1100);
   padding_packetizer_ = RtpPacketizer::Create(
       payload_type, rtx_enabled_ ? rtx_ssrc_ : ssrc_);
