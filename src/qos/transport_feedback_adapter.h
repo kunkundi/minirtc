@@ -45,6 +45,7 @@ struct PacketFeedback {
   // The network route that this packet is associated with.
   rtc::NetworkRoute network_route;
 
+  bool in_flight = false;
   bool reported_lost = false;
   uint32_t ssrc = 0;
   uint16_t rtp_sequence_number = 0;
@@ -92,6 +93,8 @@ class TransportFeedbackAdapter {
   uint64_t SetNetworkRoute(const rtc::NetworkRoute& network_route);
 
   DataSize GetOutstandingData() const;
+  // A lost RTCP report must not hold the send window closed indefinitely.
+  void ExpireInFlight(Timestamp now, TimeDelta rtt);
 
   void CommitFecSend(int64_t id) { fec_feedback_.Commit(id); }
   void RemoveFecSend(int64_t id) { fec_feedback_.Remove(id); }
@@ -135,9 +138,12 @@ class TransportFeedbackAdapter {
   Timestamp last_untracked_send_time_ = Timestamp::MinusInfinity();
   RtpSequenceNumberUnwrapper seq_num_unwrapper_;
 
-  // Sequence numbers are never negative, using -1 as it always < a real
-  // sequence number.
-  int64_t last_ack_seq_num_ = -1;
+  void ReleaseInFlight(PacketFeedback& packet);
+  struct OutstandingSend {
+    Timestamp sent_at;
+    int64_t sequence;
+  };
+  std::deque<OutstandingSend> outstanding_sends_;
   InFlightBytesTracker in_flight_;
   rtc::NetworkRoute network_route_;
   uint64_t route_id_ = 0;

@@ -164,6 +164,7 @@ NetworkControlUpdate CongestionControl::OnNetworkAvailability(
 
 NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
   NetworkControlUpdate update;
+  if (msg.data_in_flight) outstanding_data_ = *msg.data_in_flight;
   probe_bitrate_estimator_->RemoveExpiredClusters(msg.at_time);
   if (initial_constraints_) {
     // Configuration has no clock until the first process tick. Using its

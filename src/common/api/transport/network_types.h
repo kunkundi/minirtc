@@ -269,6 +269,7 @@ struct NetworkControlUpdate {
 struct ProcessInterval {
   Timestamp at_time = Timestamp::PlusInfinity();
   std::optional<DataSize> pacer_queue;
+  std::optional<DataSize> data_in_flight;
 };
 
 // Under development, subject to change without notice.
