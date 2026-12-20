@@ -253,6 +253,20 @@ Both fields are in bits per second. `recommended_bps` is the suggested video pay
 
 To migrate from `screen_bitrate.h`, include `<minirtc.h>` and link the updated MiniRTC library. The query estimates payload rates only. When setting a per-peer video budget with `MiniRtcUpdateVideoBitrateLimit`, allow for multiple streams, packet overhead and repair traffic.
 
+### Video forward error correction (FEC) on native connections
+
+After both peers negotiate `rs-v1` (PT 122) and RTX, the sender budgets repairs according to network conditions. If a complete keyframe fits in one block of up to 16 packets, the sender tries to generate at least one repair even when the source ratio would yield less than one. A zero ratio, insufficient wire budget or an expired deadline still prevents transmission.
+
+The receiver tracks originals, RTX and FEC recoveries in the same media sequence space. A restored RTX packet can help decode a repair block. The receiver retains FEC data for the hard frame recovery window, initially 600 ms and then 350 to 1000 ms based on RTT. Each video stream holds at most 512 source packets and 64 repair blocks.
+
+For a delta frame at the head of the queue with a known start, the receiver stops retrying missing packets within that frame when one more RTT would exceed the assembly deadline. Dependent frames stay blocked while an in-flight RTX or FEC repair can still fill the gap. On a static screen, a single incomplete frame with a known start, no end and no known gaps triggers a request for the next sequence number after a period of silence. The receiver makes at most three attempts per speculative sequence number.
+
+Peers negotiate the following extensions independently.
+
+- `a=x-minirtc-fec-span:1` lets consecutive delta frames with fewer than eight packets each share a block above 75 ms RTT. Only repairs wait for collection, for up to 50 ms.
+- `a=x-minirtc-fec-interleave:1` lets single-frame blocks larger than 16 packets spread consecutive losses across interleaved groups. Large frames start their own block and remain eligible at high RTT.
+- `a=x-minirtc-fec-feedback:1` allows a four-byte extension to a single-source video RTCP receiver report. Each interval reports the fraction of original losses recovered by FEC, the fraction of unused repairs and the mean delay from gap detection to recovery. Only recoveries within the report’s sequence range whose originals are still missing at report time count toward coverage. The receiver requires at least two losses, eight repairs and consistent counts. The sender can adjust the adaptive redundancy ratio by up to five percentage points. Standard loss accounting stays unchanged.
+
 <a id="network"></a>
 
 ## Connectivity and configuration

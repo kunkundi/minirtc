@@ -106,15 +106,15 @@ class PacedSender : public webrtc::RtpPacketPacer,
   uint64_t RtxDeferredPackets() const { return rtx_deferred_.load(); }
 
  public:
-  void SendPacket(std::unique_ptr<webrtc::RtpPacketToSend> packet,
+  bool SendPacket(std::unique_ptr<webrtc::RtpPacketToSend> packet,
                   const webrtc::PacedPacketInfo& cluster_info) override {
     if (is_shutdown_.load()) {
       NotifyRtxDropped(*packet, RtxDropReason::kShutdown);
-      return;
+      return false;
     }
     if (ShouldDropVideoPacket(*packet)) {
       NotifyRtxDropped(*packet, VideoRtxDropReason(*packet));
-      return;
+      return false;
     }
     if (packet->packet_type() == webrtc::RtpPacketMediaType::kRetransmission) {
       std::optional<RtxDropReason> reason;
@@ -126,19 +126,21 @@ class PacedSender : public webrtc::RtpPacketPacer,
         reason = RtxDropReason::kBudget;
       if (reason) {
         NotifyRtxDropped(*packet, *reason);
-        return;
+        return false;
       }
     }
     if (packet->packet_type() == webrtc::RtpPacketMediaType::kForwardErrorCorrection) {
       const auto now = clock_->CurrentTime();
-      if ((packet->fec_deadline() && now >= *packet->fec_deadline()) ||
-          now - packet->capture_time() >= webrtc::TimeDelta::Millis(150) ||
-          (fec_budget_managed_ &&
-           (!fec_stream_budgets_.count(packet->Ssrc()) ||
-            !fec_stream_budgets_.at(packet->Ssrc()).Consume(packet->size() + 64, now.ms()) ||
-            !fec_budget_.Consume(packet->size() + 64, now.ms())))) {
-        ++fec_dropped_;
-        return;
+      const auto ready = fec_budgets_.TryConsume(*packet, now);
+      if (ready > now) {
+        if (ready.IsFinite() && deferred_fec_.size() < kMaxDeferredFecPackets) {
+          deferred_fec_.push_back(std::move(packet));
+          next_fec_retry_ = std::min(next_fec_retry_, ready);
+        } else {
+          ++fec_dropped_;
+        }
+        // No airtime or probe credit until the actual send.
+        return false;
       }
     }
     if (on_sent_packet_func_) {
@@ -150,7 +152,9 @@ class PacedSender : public webrtc::RtpPacketPacer,
       packet->UpdateSequenceNumber(sequence_it->second++);
 
       on_sent_packet_func_(std::move(packet), cluster_info);
+      return true;
     }
+    return false;
   }
   // Should be called after each call to SendPacket().
   std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> FetchFec() override {
@@ -272,6 +276,8 @@ class PacedSender : public webrtc::RtpPacketPacer,
   void RemovePacketsForSsrcOnQueue(uint32_t ssrc);
   void DeferRtx(std::unique_ptr<webrtc::RtpPacketToSend> packet);
   void FlushDeferredRtx();
+  void FlushDeferredFec();
+  void DropDeferredFec(std::optional<uint32_t> ssrc = std::nullopt);
   enum class RtxDropReason {
     kSuperseded, kPaused, kNotReady, kCongested, kExpired, kBudget,
     kDeferredOverflow, kQueueDiscard, kShutdown, kCount
@@ -377,10 +383,21 @@ class PacedSender : public webrtc::RtpPacketPacer,
   std::shared_ptr<TaskQueue> task_queue_pacer_;
   int64_t transport_seq_ = 0;
   std::map<uint32_t, uint16_t> ssrc_seq_;
-  FecRateBudget fec_budget_;
-  std::map<uint32_t, FecRateBudget> fec_stream_budgets_;
+  struct FecBudgets {
+    // Return now if both budgets were charged, the earliest retry otherwise,
+    // or infinity if no send is possible before expiry.
+    webrtc::Timestamp TryConsume(const webrtc::RtpPacketToSend& packet,
+                                 webrtc::Timestamp now);
+    FecRateBudget total;
+    std::map<uint32_t, FecRateBudget> streams;
+    bool managed = false;
+  };
+  FecBudgets fec_budgets_;
+  // Keep the retry queue bounded even when several streams contend.
+  static constexpr size_t kMaxDeferredFecPackets = 32;
+  std::deque<std::unique_ptr<webrtc::RtpPacketToSend>> deferred_fec_;
+  webrtc::Timestamp next_fec_retry_ = webrtc::Timestamp::PlusInfinity();
   uint64_t fec_budget_version_ = 0;
-  bool fec_budget_managed_ = false;
   std::atomic<uint64_t> fec_dropped_{0};
   // Bound both queued requests and actual sends: a congested queue or a rate
   // decrease must not turn an earlier allowance into a recovery burst.

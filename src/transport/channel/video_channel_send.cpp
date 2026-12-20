@@ -1,5 +1,7 @@
 #include "video_channel_send.h"
 
+#include <algorithm>
+
 #include "common.h"
 #include "log.h"
 #include "rtc_base/network/sent_packet.h"
@@ -18,7 +20,7 @@ struct VideoChannelSend::FecSendState {
   std::shared_ptr<SystemClock> clock;
   std::string channel;
   uint32_t rtx_ssrc = 0;
-  bool timer_pending = false;  // Pacer queue only.
+  int64_t flush_due_ms = -1;  // Pacer queue only.
   std::atomic<bool> active{true};
 };
 
@@ -40,20 +42,25 @@ void VideoChannelSend::EnqueueRepairs(const std::shared_ptr<FecSendState>& state
 }
 
 void VideoChannelSend::ScheduleFecFlush(const std::shared_ptr<FecSendState>& state) {
-  if (state->timer_pending || !state->active.load()) return;
+  if (!state->active.load()) return;
   const int64_t since = state->sender.PendingSinceMs();
   auto pacer = state->pacer.lock();
   if (since < 0 || !pacer) return;
-  state->timer_pending = true;
-  const int delay = int(std::max<int64_t>(1, since + 20 - state->clock->CurrentTimeMs()));
+  // A keyframe can supersede a longer delta span. Honor the earlier timer.
+  const int64_t due = since + state->sender.BlockWindowMs();
+  if (state->flush_due_ms >= 0 && state->flush_due_ms <= due) return;
+  const int64_t previous_due = state->flush_due_ms;
+  state->flush_due_ms = due;
+  const int delay = int(std::max<int64_t>(
+      1, due - state->clock->CurrentTimeMs()));
   // The task owns only FEC state, never the channel. Destroy cancels via active.
-  if (!pacer->PostFecTask([state] {
-        state->timer_pending = false;
-        if (!state->active.load()) return;
+  if (!pacer->PostFecTask([state, due] {
+        if (!state->active.load() || state->flush_due_ms != due) return;
+        state->flush_due_ms = -1;
         EnqueueRepairs(state, state->sender.FlushExpired(
                                  state->rtx_ssrc, state->clock->CurrentTimeMs()));
         ScheduleFecFlush(state);
-      }, delay)) state->timer_pending = false;
+      }, delay)) state->flush_due_ms = previous_due;
 }
 
 void VideoChannelSend::SetFecProtection(const FecProtectionConfig& config) {
@@ -123,7 +130,7 @@ void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
   fec_state_->rtx_ssrc = rtx_ssrc_;
   paced_sender_->RegisterVideoSsrc(
       ssrc_, rtx_enabled_ ? rtx_ssrc_ : ssrc_, [state = fec_state_] {
-        if (state->active.load()) state->sender.Reset();
+        if (state->active.load()) state->sender.ResetForKeyframe();
       });
   rtp_packetizer_ = RtpPacketizer::Create(payload_type, ssrc_);
   if (fec_enabled_ && rtx_enabled_) rtp_packetizer_->SetMaxPayloadSize(1100);
@@ -162,15 +169,17 @@ void VideoChannelSend::OnSentRtpPacket(
       packet->packet_type() == webrtc::RtpPacketMediaType::kVideo) {
     auto repairs =
         fec_state_->sender.AddPacket(packet->Buffer().data(), packet->Size(),
-                              rtx_ssrc_, clock_->CurrentTimeMs(), packet->is_key_frame());
+                                     rtx_ssrc_, clock_->CurrentTimeMs(),
+                                     packet->is_key_frame(), packet->frame_packet_count());
     const int64_t now_ms = clock_->CurrentTimeMs();
     if (now_ms - last_fec_stats_ms_ >= 5000) {
       const auto& stats = fec_state_->sender.Stats();
       LOG_DEBUG(
           "FEC send: channel={} source={} repair={} budget_skips={} "
-          "rejected={} codec_errors={}",
+          "rejected={} codec_errors={} delta_packets_skipped={}",
           channel_name_, stats.source_packets, stats.repair_packets,
-          stats.budget_skips, stats.rejected_packets, stats.codec_errors);
+          stats.budget_skips, stats.rejected_packets, stats.codec_errors,
+          stats.delta_packets_skipped);
       last_fec_stats_ms_ = now_ms;
     }
     EnqueueRepairs(fec_state_, std::move(repairs));
@@ -402,11 +411,14 @@ int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
       rtp_packetizer_->Build((uint8_t*)encoded_frame.Buffer(),
                              (uint32_t)encoded_frame.Size(), rtp_timestamp,
                              true);
+  const auto packet_count =
+      static_cast<uint16_t>(std::min<size_t>(rtp_packets.size(), UINT16_MAX));
   for (size_t index = 0; index < rtp_packets.size(); ++index) {
     auto* packet_to_send =
         static_cast<webrtc::RtpPacketToSend*>(rtp_packets[index].get());
     packet_to_send->set_is_key_frame(is_key_frame);
     packet_to_send->set_first_packet_of_frame(index == 0);
+    packet_to_send->set_frame_packet_count(packet_count);
   }
 
 #ifdef SAVE_RTP_SENT_STREAM
@@ -438,7 +450,8 @@ int32_t VideoChannelSend::ReSendPacket(uint16_t packet_id) {
             retransmit_packet->set_retransmitted_sequence_number(
                 original_sequence_number);
             retransmit_packet->set_original_ssrc(stored_packet.Ssrc());
-            if (!retransmit_packet->BuildRtxPacket()) {
+            if (!retransmit_packet->BuildRtxPacket(
+                    fec_enabled_ ? abs_send_time_ext_id_ : std::nullopt)) {
               return std::unique_ptr<webrtc::RtpPacketToSend>();
             }
             return retransmit_packet;

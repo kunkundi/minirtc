@@ -431,9 +431,11 @@ void PacingController::ProcessPackets() {
       std::vector<std::unique_ptr<RtpPacketToSend>> keepalive_packets =
           packet_sender_->GeneratePadding(DataSize::Bytes(1));
       for (auto& packet : keepalive_packets) {
-        keepalive_data_sent +=
+        const auto size =
             DataSize::Bytes(packet->payload_size() + packet->padding_size());
-        packet_sender_->SendPacket(std::move(packet), PacedPacketInfo());
+        if (!packet_sender_->SendPacket(std::move(packet), PacedPacketInfo()))
+          break;
+        keepalive_data_sent += size;
         for (auto& packet : packet_sender_->FetchFec()) {
           EnqueuePacket(std::move(packet));
         }
@@ -529,7 +531,11 @@ void PacingController::ProcessPackets() {
                        transport_overhead_per_packet_;
       }
 
-      packet_sender_->SendPacket(std::move(rtp_packet), pacing_info);
+      if (!packet_sender_->SendPacket(std::move(rtp_packet), pacing_info)) {
+        // Avoid generating rejected synthetic padding repeatedly in this loop.
+        if (packet_type == RtpPacketMediaType::kPadding) break;
+        continue;
+      }
       for (auto& packet : packet_sender_->FetchFec()) {
         EnqueuePacket(std::move(packet));
       }

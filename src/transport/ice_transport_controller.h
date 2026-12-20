@@ -36,6 +36,7 @@
 #include "media_channel.h"
 #include "media_codec.h"
 #include "paced_sender.h"
+#include "rtp_fec.h"
 #include "srtp_engine.h"
 #include "task_queue.h"
 #include "task_queue_lock_free.h"
@@ -92,8 +93,8 @@ class IceTransportController
   // SRTP is negotiated from the local setting and the remote SDP before
   // Create() starts the media pipelines. Keep the controller in sync when the
   // remote peer does not advertise a DTLS fingerprint.
-  void SetFecEnabled(bool video, bool audio) {
-    video_fec_enabled_ = video;
+  void SetFecEnabled(VideoFecCapabilities video, bool audio) {
+    video_fec_ = video;
     media_config_.audio_fec_enabled = audio;
   }
   void SetSrtpEnabled(bool enable_srtp) { enable_srtp_ = enable_srtp; }
@@ -633,7 +634,7 @@ class IceTransportController
   bool enable_srtp_;
   bool audio_data_srtp_enabled_ = false;
   bool video_rtx_enabled_ = false;
-  bool video_fec_enabled_ = false;
+  VideoFecCapabilities video_fec_;
   std::atomic<FecMode> fec_mode_{FecMode::kAdaptive};
   uint64_t fec_config_version_ = 0;
   bool fec_update_queued_ = false;  // Guarded by stream_senders_mutex_.

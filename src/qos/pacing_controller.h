@@ -45,7 +45,8 @@ class PacingController {
   class PacketSender {
    public:
     virtual ~PacketSender() = default;
-    virtual void SendPacket(std::unique_ptr<RtpPacketToSend> packet,
+    // Deferred or discarded packets consume no pacing or probe budget.
+    virtual bool SendPacket(std::unique_ptr<RtpPacketToSend> packet,
                             const PacedPacketInfo& cluster_info) = 0;
     // Should be called after each call to SendPacket().
     virtual std::vector<std::unique_ptr<RtpPacketToSend>> FetchFec() = 0;

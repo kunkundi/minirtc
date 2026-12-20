@@ -11,8 +11,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 
 namespace minirtc {
+constexpr size_t kFecWireOverhead = 64;
+
 enum class FecMode { kOff, kFixed, kAdaptive };
 enum class FecPacketKind { kMedia, kRepair, kRtx, kOther };
 enum class FecDecision {
@@ -21,11 +24,25 @@ enum class FecDecision {
   kStartup,
   kHealthy,
   kLoss,
+  kBurstLoss,
+  kRecoveryFeedback,
   kCongested,
   kStale,
   kInsufficientSamples
 };
 const char *FecDecisionName(FecDecision reason);
+
+// One negotiated profile word on a single-source video RR. The standard
+// loss fields and congestion feedback continue to describe wire arrivals.
+struct FecRecoveryReport {
+  uint8_t recovered_percent = 0;  // Fraction of original losses filled by FEC.
+  uint8_t unused_percent = 0;     // Fraction of repairs that filled no hole.
+  uint8_t delay_ms = 0;           // Mean time from gap detection to recovery.
+
+  static uint32_t Encode(int64_t lost, uint64_t repairs, uint64_t recovered,
+                         uint64_t total_delay_ms);
+  static std::optional<FecRecoveryReport> Parse(uint32_t word);
+};
 
 struct FecFeedbackSnapshot {
   size_t samples = 0, lost = 0, max_loss_run = 0;
@@ -71,6 +88,7 @@ struct FecNetworkSnapshot {
   int64_t now_ms = 0, rtt_ms = 0, queue_ms = 0;
   int64_t transport_bps = 0;
   bool congested = false;
+  bool rtx_available = false;
 };
 
 struct FecProtectionConfig {
@@ -83,14 +101,26 @@ struct FecProtectionConfig {
   int64_t recovery_window_ms = 150;
   bool keyframe_priority = false;
   FecDecision reason = FecDecision::kFixed;
+  // In hybrid mode source_ratio then applies only to keyframe blocks.
+  bool keyframe_only = false;
+  // Nonzero only for peers that negotiated kFecSpanSdpAttribute: a block may
+  // then cover consecutive frames sent within this many milliseconds.
+  int64_t span_window_ms = 0;
+  // Peer negotiated kFecInterleaveSdpAttribute: single-frame blocks may be
+  // split into up to kFecMaxStride RS lanes and collect up to 64 packets.
+  bool interleave = false;
 };
 
 class FecAdaptationController {
 public:
+  void OnRecoveryReport(uint32_t word, uint32_t highest_sequence, int64_t now_ms);
   FecProtectionConfig Update(FecMode mode, const FecNetworkSnapshot &network);
   void Reset();
 
 private:
+  std::optional<FecRecoveryReport> recovery_;
+  uint32_t report_sequence_ = 0;
+  int64_t report_ms_ = -1;
   double ratio_ = 0.10, candidate_ = -1;
   int64_t candidate_since_ms_ = -1, last_update_ms_ = -1;
   int64_t previous_bitrate_ = 0, previous_queue_ms_ = 0;
@@ -108,19 +138,28 @@ FecProtectionConfig AllocateFecBudget(FecProtectionConfig config,
                                       double payload_fraction,
                                       double measured_protection_fraction = 0);
 
+// Convert a payload ceiling to a wire budget using the same costs as above.
+int MaxWireBitrateForMedia(int media_bps, const FecProtectionConfig &config,
+                           double payload_fraction,
+                           double measured_protection_fraction);
+
 // A bounded time budget shared by all repair streams in one pacer. No refund
 // for failed/dropped sends: this avoids feedback-driven retransmission bursts.
 class FecRateBudget {
 public:
-  // RTX can allow a short repair burst; FEC retains its 4800-byte default.
+  // Encoding can accumulate a whole block. Actual FEC sends keep this cap
+  // both per stream and across the connection.
+  static constexpr size_t kDefaultBurstBytes = 4800;
   void SetMaxBurstBytes(size_t bytes);
   void SetRate(int64_t bps, int64_t now_ms);
-  bool Consume(size_t bytes, int64_t now_ms);
+  // No credit is spent. A disabled rate or an oversized request cannot fit.
+  std::optional<int64_t> WaitMs(size_t bytes, int64_t now_ms);
+  bool Consume(size_t bytes, int64_t now_ms, bool preparing_repair = false);
 
 private:
   void Refill(int64_t now_ms);
   int64_t rate_bps_ = -1, last_ms_ = -1;
-  double credit_ = 0, max_credit_ = 4800;
+  double credit_ = 0, max_credit_ = kDefaultBurstBytes;
 };
 } // namespace minirtc
 #endif

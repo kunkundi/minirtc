@@ -26,12 +26,8 @@ constexpr int kMaxNackRetries = 100;
 constexpr int kMaxReorderedPackets = 128;
 constexpr int kNumReorderingBuckets = 10;
 constexpr TimeDelta kFailedSendRetryDelay = TimeDelta::Millis(20);
-// Upper bound for the first NACK of a missing packet. WebRTC's historical
-// default of 10 ms exists to absorb reordering, but GetNackBatch already gates
-// on the reordering histogram (send_at_seq_num / WaitNumberOfPackets), so the
-// full delay is pure added latency on a short path: the repair cannot start
-// until it expires. Scale it with the measured RTT instead and keep the old
-// value only as a cap for long/high-variance paths.
+constexpr int kMaxTailNackAttempts = 3;
+// Timer fallback when reordering or a leading repair defers the first NACK.
 constexpr int64_t kMaxSendNackDelayMs = 10;
 }  // namespace
 
@@ -56,13 +52,24 @@ NackRequester::NackRequester(std::shared_ptr<Clock> clock)
 
 NackRequester::~NackRequester() {}
 
-std::vector<uint16_t> NackRequester::ProcessNacks() {
-  return GetNackBatch(kTimeOnly);
+std::vector<uint16_t> NackRequester::ProcessNacks(
+    std::optional<RetryDeadline> limit) {
+  return GetNackBatch(kTimeOnly, limit);
+}
+
+std::optional<int64_t> NackRequester::FecRecoveryDelayMs(uint16_t sequence) const {
+  if (!initialized_ || AheadOf(sequence, newest_seq_num_)) {
+    return 0;
+  }
+  const auto it = nack_list_.find(sequence);
+  if (it == nack_list_.end()) return std::nullopt;
+  return std::max<int64_t>(0, (clock_->CurrentTime() - it->second.created_at_time).ms());
 }
 
 std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
-                                                      bool is_recovered,
+                                                      PacketSource source,
                                                       bool* missing_changed) {
+  const bool is_recovered = source != PacketSource::kOriginal;
   if (missing_changed) *missing_changed = false;
   if (!initialized_) {
     newest_seq_num_ = seq_num;
@@ -80,40 +87,59 @@ std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
       // cannot be attributed to a specific request. Sampling from the first
       // request in that case folds retransmission backoff into the RTT and can
       // keep subsequent frames blocked for seconds.
-      if (is_recovered && nack_list_it->second.retries == 1 &&
-          !nack_list_it->second.sent_at_time.IsInfinite()) {
+      const auto& info = nack_list_it->second;
+      if (source == PacketSource::kRtx && info.retries == 1 &&
+          !info.tail_attempts && !info.send_pending &&
+          info.sent_at_time.IsFinite()) {
         const int64_t rtt_sample_ms =
-            (clock_->CurrentTime() - nack_list_it->second.sent_at_time).ms();
+            (clock_->CurrentTime() - info.sent_at_time).ms();
         UpdateRtt(rtt_sample_ms);
       }
+      if (!is_recovered) UpdateReorderingStatistics(seq_num);
       nack_list_.erase(nack_list_it);
       if (missing_changed) *missing_changed = true;
     }
-    if (!is_recovered) {
-      UpdateReorderingStatistics(seq_num);
-    }
     return {};
   }
 
-  if (is_recovered) {
-    recovered_list_.insert(seq_num);
-
-    // Remove old ones so we don't accumulate recovered packets.
-    auto it = recovered_list_.lower_bound(seq_num - kMaxPacketAge);
-    if (it != recovered_list_.begin())
-      recovered_list_.erase(recovered_list_.begin(), it);
-
-    // Do not send nack for packets recovered by FEC or RTX.
-    return {};
-  }
-
+  // Restored media advances the same sequence space as originals. A leading
+  // repair also proves that any earlier, unseen packets are missing.
   if (missing_changed)
     *missing_changed = seq_num != static_cast<uint16_t>(newest_seq_num_ + 1);
   AddPacketsToNack(newest_seq_num_ + 1, seq_num);
+  tail_.reset();
   newest_seq_num_ = seq_num;
 
-  // Are there any nacks that are waiting for this seq_num.
+  // More repairs from this block may follow synchronously. The timer will
+  // request any remaining holes after the normal reordering delay.
+  if (is_recovered) return {};
   return GetNackBatch(kSeqNumOnly);
+}
+
+void NackRequester::SetTailRequest(uint16_t last, Timestamp earliest,
+                                   Timestamp deadline) {
+  if (!initialized_ || last != newest_seq_num_ || !nack_list_.empty()) {
+    tail_.reset();
+    return;
+  }
+  const uint16_t next = last + 1;
+  if (!tail_) tail_.emplace(next, next, earliest);
+  tail_->created_at_time = earliest;
+  tail_deadline_ = deadline;
+}
+
+Timestamp NackRequester::TailNackTime(Timestamp now) const {
+  if (!tail_ || tail_->send_pending ||
+      tail_->tail_attempts >= kMaxTailNackAttempts)
+    return Timestamp::PlusInfinity();
+  auto at = tail_->created_at_time;
+  if (tail_->last_send_attempt_time.IsFinite()) {
+    const auto interval = std::max(TimeDelta::Millis(30), rtt_);
+    at = std::max(at, tail_->last_send_attempt_time + interval);
+  }
+  if (std::max(at, now) + rtt_ > tail_deadline_)
+    return Timestamp::PlusInfinity();
+  return at;
 }
 
 void NackRequester::OnNackBatchSent(
@@ -121,21 +147,16 @@ void NackRequester::OnNackBatchSent(
   const Timestamp sent_at = clock_->CurrentTime();
   for (uint16_t sequence_number : nack_batch) {
     auto it = nack_list_.find(sequence_number);
-    if (it == nack_list_.end() || !it->second.send_pending) {
-      continue;
-    }
-
-    it->second.send_pending = false;
-    it->second.last_send_attempt_time = sent_at;
-    if (!send_successful) {
-      continue;
-    }
-
-    ++it->second.retries;
-    it->second.sent_at_time = sent_at;
-    if (it->second.retries >= kMaxNackRetries) {
+    NackInfo* info = it == nack_list_.end() ? nullptr : &it->second;
+    if (tail_ && tail_->seq_num == sequence_number) info = &*tail_;
+    if (!info || !info->send_pending) continue;
+    info->send_pending = false;
+    info->last_send_attempt_time = sent_at;
+    if (!send_successful) continue;
+    ++info->retries;
+    info->sent_at_time = sent_at;
+    if (info->retries >= kMaxNackRetries && it != nack_list_.end())
       nack_list_.erase(it);
-    }
   }
 }
 
@@ -146,9 +167,12 @@ bool NackRequester::ConsumeKeyFrameRequest() {
 }
 
 void NackRequester::ClearUpTo(uint16_t seq_num) {
+  if (!initialized_ || AheadOrAt(seq_num, newest_seq_num_)) {
+    initialized_ = true;
+    newest_seq_num_ = seq_num;
+    tail_.reset();
+  }
   nack_list_.erase(nack_list_.begin(), nack_list_.upper_bound(seq_num));
-  recovered_list_.erase(recovered_list_.begin(),
-                        recovered_list_.upper_bound(seq_num));
 }
 
 std::optional<Timestamp> NackRequester::FirstMissingTime(
@@ -190,8 +214,13 @@ void NackRequester::AddPacketsToNack(uint16_t seq_num_start,
   }
 
   for (uint16_t seq_num = seq_num_start; seq_num != seq_num_end; ++seq_num) {
-    // Do not send nack for packets that are already recovered by FEC or RTX
-    if (recovered_list_.find(seq_num) != recovered_list_.end()) continue;
+    // An actual gap can be exposed while the speculative request is in
+    // flight. Keep its send state but date the gap from confirmation.
+    if (tail_ && seq_num == tail_->seq_num && tail_->tail_attempts) {
+      tail_->created_at_time = clock_->CurrentTime();
+      nack_list_.insert_or_assign(seq_num, *tail_);
+      continue;
+    }
     nack_list_.insert_or_assign(
         seq_num, NackInfo(seq_num, seq_num + WaitNumberOfPackets(0.5),
                           clock_->CurrentTime()));
@@ -204,7 +233,9 @@ TimeDelta NackRequester::SendNackDelay() const {
       std::clamp<int64_t>(rtt_ms / 4, 0, kMaxSendNackDelayMs));
 }
 
-Timestamp NackRequester::RetryAt(const NackInfo& info) const {
+Timestamp NackRequester::RetryAt(
+    const NackInfo& info, Timestamp now,
+    const std::optional<RetryDeadline>& limit) const {
   Timestamp at = info.created_at_time + SendNackDelay();
   if (info.last_send_attempt_time.IsFinite())
     at = std::max(at, info.last_send_attempt_time + kFailedSendRetryDelay);
@@ -212,44 +243,53 @@ Timestamp NackRequester::RetryAt(const NackInfo& info) const {
     const auto multiplier =
         video_recovery::NackRetryRttMultiplier(has_rtt_sample_, info.retries);
     at = std::max(at, info.sent_at_time + rtt_ * multiplier);
+    // Keep the hole blocking dependent frames while a reply is in flight.
+    // A first request or a gap outside a known frame keeps its usual timing.
+    if (limit && has_rtt_sample_ && AheadOrAt(info.seq_num, limit->first) &&
+        AheadOrAt(limit->last, info.seq_num) &&
+        std::max(at, now) + rtt_ > limit->deadline)
+      return Timestamp::PlusInfinity();
   }
   return at;
 }
 
-Timestamp NackRequester::NextNackTime() const {
-  Timestamp next = Timestamp::PlusInfinity();
+Timestamp NackRequester::NextNackTime(std::optional<RetryDeadline> limit) const {
+  const auto now = clock_->CurrentTime();
+  Timestamp next = TailNackTime(now);
   for (const auto& [seq, info] : nack_list_) {
-    if (!info.send_pending) next = std::min(next, RetryAt(info));
+    if (!info.send_pending) next = std::min(next, RetryAt(info, now, limit));
   }
   return next;
 }
 
-std::vector<uint16_t> NackRequester::GetNackBatch(NackFilterOptions options) {
+std::vector<uint16_t> NackRequester::GetNackBatch(
+    NackFilterOptions options, std::optional<RetryDeadline> limit) {
   // Called on worker_thread_.
 
-  bool consider_seq_num = options != kTimeOnly;
-  bool consider_timestamp = options != kSeqNumOnly;
+  const bool by_time = options == kTimeOnly;
   Timestamp now = clock_->CurrentTime();
   std::vector<uint16_t> nack_batch;
-  auto it = nack_list_.begin();
-  while (it != nack_list_.end()) {
-    if (it->second.send_pending) {
-      ++it;
+  if (by_time && now >= TailNackTime(now)) {
+    ++tail_->tail_attempts;
+    tail_->send_pending = true;
+    nack_batch.push_back(tail_->seq_num);
+  }
+  for (auto& [seq, info] : nack_list_) {
+    if (info.send_pending) continue;
+    if (!by_time && (info.sent_at_time.IsFinite() ||
+                     !AheadOrAt(newest_seq_num_, info.send_at_seq_num))) {
       continue;
     }
-    const bool first_by_sequence =
-        consider_seq_num && it->second.sent_at_time.IsInfinite() &&
-        AheadOrAt(newest_seq_num_, it->second.send_at_seq_num);
-    if ((consider_timestamp || first_by_sequence) &&
-        now >= RetryAt(it->second)) {
-      nack_batch.emplace_back(it->second.seq_num);
-      // Commit retry counters and send time only after the transport reports
-      // that the RTCP datagram was accepted.
-      it->second.send_pending = true;
-      ++it;
+    // Once an original packet clears the reordering threshold, request the
+    // gap immediately. Even a failed send must still respect the retry delay.
+    if ((by_time || info.last_send_attempt_time.IsFinite()) &&
+        now < RetryAt(info, now, limit)) {
       continue;
     }
-    ++it;
+    nack_batch.emplace_back(seq);
+    // Commit retry counters and send time only after the transport reports
+    // that the RTCP datagram was accepted.
+    info.send_pending = true;
   }
   return nack_batch;
 }

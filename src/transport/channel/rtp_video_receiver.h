@@ -48,7 +48,8 @@ class RtpVideoReceiver : public ThreadBase {
 
  public:
   void InsertRtpPacket(RtpPacket& rtp_packet);
-  void SetFecEnabled(bool enabled);
+  void SetFecEnabled(bool enabled, bool allow_span = false,
+                     bool allow_interleave = false, bool report_recovery = false);
 
   void SetSendDataFunc(std::function<int(const char*, size_t)> data_send_func);
 
@@ -101,7 +102,8 @@ class RtpVideoReceiver : public ThreadBase {
   void RequestKeyFrame();
 
  private:
-  void InsertMediaPacket(RtpPacket& packet, bool fec_recovered = false);
+  void InsertMediaPacket(RtpPacket& packet, NackRequester::PacketSource source,
+                         webrtc::Timestamp arrival);
   void ProcessH265RtpPacket(RtpPacket& packet);
   bool CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1);
 
@@ -112,10 +114,11 @@ class RtpVideoReceiver : public ThreadBase {
   bool PopCompleteFrame(uint16_t start_seq, uint16_t end_seq,
                         uint32_t packet_count, uint32_t timestamp);
   bool RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
-                                 RtpPacket* media_packet);
+                                 RtpPacket& media_packet, bool& fec_source);
   template <typename Packet>
   bool StoreFrameFragment(std::map<uint16_t, Packet>& fragments,
-                          const Packet& packet, bool is_keyframe);
+                          const Packet& packet, bool is_keyframe,
+                          bool is_start, bool is_end);
   bool GetFrameSequenceRange(uint32_t timestamp, const char* codec_name,
                              uint16_t* start_sequence_number,
                              uint16_t* end_sequence_number,
@@ -138,7 +141,7 @@ class RtpVideoReceiver : public ThreadBase {
     int64_t soft_fir_confirmation_delay_ms;
     int64_t hard_deadline_ms;
   };
-  FrameRecoveryTiming GetFrameRecoveryTiming();
+  FrameRecoveryTiming GetFrameRecoveryTiming() const;
   void MaybeLogRecoveryStats(bool force = false);
   void MaybeRetryKeyFrameRequest();
   bool IsReceivingKeyFrame();
@@ -157,7 +160,8 @@ class RtpVideoReceiver : public ThreadBase {
 
  private:
   void ProcessPendingNacks();
-  void ScheduleNextNackLocked();
+  void ScheduleNextNackLocked(std::optional<NackRequester::RetryDeadline> limit);
+  std::optional<NackRequester::RetryDeadline> UpdateNackTimingLocked();
   int SendRtcpRR(ReceiverReport& rtcp_rr);
 
   void SendCombinedRtcpPacket(
@@ -202,7 +206,16 @@ class RtpVideoReceiver : public ThreadBase {
     int64_t last_progress_time = 0;
     uint64_t request_generation = 0;
     std::optional<int64_t> admission_blocked_since_ms;
+    std::optional<uint16_t> first_sequence_number;
+    bool tail_received = false;
   };
+  struct FrameRecoveryState {
+    bool has_blocking_nacks;
+    int64_t recovery_start_ms;
+    int64_t deadline_ms;
+  };
+  FrameRecoveryState FrameRecoveryStateLocked(
+      const PendingFrame& frame, const FrameRecoveryTiming& timing) const;
   struct RtpTimestampLess {
     bool operator()(uint32_t lhs, uint32_t rhs) const {
       return lhs != rhs && webrtc::AheadOf(rhs, lhs);
@@ -223,6 +236,14 @@ class RtpVideoReceiver : public ThreadBase {
  private:
   std::mutex fec_mtx_;
   std::unique_ptr<RtpFecReceiver> fec_receiver_;
+  struct FecInterval {
+    uint64_t repairs = 0;
+    // Recovered before the original arrived. Reconcile at the RR boundary
+    // using the same extended sequence numbers as the wire loss counters.
+    std::map<uint32_t, int64_t> recovery_delay_ms;
+    bool overflow = false;
+  };
+  std::optional<FecInterval> fec_interval_;  // Guarded by receiver_stats_mtx_.
   std::unordered_map<uint64_t, uint16_t> fua_end_sequence_numbers_;
   std::unordered_map<uint64_t, uint16_t> fua_start_sequence_numbers_;
   H264FrameAssembler h264_frame_assembler_;
@@ -302,7 +323,7 @@ class RtpVideoReceiver : public ThreadBase {
   uint8_t fraction_lost_ = 0;
   int32_t cumulative_lost_ = 0;
   uint32_t jitter_ = 0;
-  uint16_t extended_high_seq_num_ = 0;
+  uint32_t extended_high_seq_num_ = 0;
   uint32_t last_sr_ = 0;
 
   int32_t cumulative_loss_ = 0;
@@ -310,7 +331,7 @@ class RtpVideoReceiver : public ThreadBase {
   int32_t cumulative_loss_rtcp_offset_ = 0;
   std::optional<Timestamp> last_receive_time_;
   int last_payload_type_frequency_ = 0;
-  uint16_t last_extended_high_seq_num_ = 0;
+  uint32_t last_extended_high_seq_num_ = 0;
   uint32_t jitter_q4_ = 0;
   uint32_t last_received_timestamp_ = 0;
   std::mutex receiver_stats_mtx_;

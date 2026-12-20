@@ -1311,6 +1311,9 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
       BuildLocalAbsoluteSendTimeExtmap({audio_abs_send_time_ext_id_,
                                         audio_abs_recv_time_ext_id_});
   video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
+                      kFecSpanSdpAttribute + "\r\n" +
+                      kFecInterleaveSdpAttribute + "\r\n" +
+                      kFecFeedbackSdpAttribute + "\r\n" +
                       "a=rtpmap:122 x-minirtc-rs/90000\r\n";
   audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
   std::string data_ssrc_lines;
@@ -1329,9 +1332,9 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
 
 int IceTransport::AppendLocalCapabilitiesToAnswer() {
   const std::string protocol = "UDP/TLS/RTP/SAVPF ";
+  const auto video_section = GetMediaSection(remote_sdp_, "video");
   const VideoTransportCapabilities remote_video_capabilities =
-      ParseVideoTransportCapabilities(GetMediaSection(remote_sdp_, "video"),
-                                      negotiated_video_pt_);
+      ParseVideoTransportCapabilities(video_section, negotiated_video_pt_);
 
   std::string negotiated_video_capability =
       protocol + std::to_string(negotiated_video_pt_);
@@ -1339,10 +1342,8 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
     negotiated_video_capability +=
         " " + std::to_string(rtp::VideoRtxPayloadType(negotiated_video_pt_));
   }
-  const bool fec_enabled =
-      remote_video_capabilities.rtx &&
-      SupportsRsFec(GetMediaSection(remote_sdp_, "video"));
-  if (fec_enabled) negotiated_video_capability += " 122";
+  const auto fec = NegotiateVideoFec(video_section, remote_video_capabilities.rtx);
+  if (fec.enabled) negotiated_video_capability += " 122";
   const std::string negotiated_audio_pt =
       protocol + std::to_string(negotiated_audio_pt_);
   const std::string negotiated_data_pt =
@@ -1359,9 +1360,16 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
   std::string audio_ssrc_lines =
       BuildLocalAbsoluteSendTimeExtmap({audio_abs_send_time_ext_id_,
                                         audio_abs_recv_time_ext_id_});
-  if (fec_enabled)
-    video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
-                        "a=rtpmap:122 x-minirtc-rs/90000\r\n";
+  if (fec.enabled) {
+    video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n";
+    if (fec.span)
+      video_ssrc_lines += std::string(kFecSpanSdpAttribute) + "\r\n";
+    if (fec.interleave)
+      video_ssrc_lines += std::string(kFecInterleaveSdpAttribute) + "\r\n";
+    if (fec.feedback)
+      video_ssrc_lines += std::string(kFecFeedbackSdpAttribute) + "\r\n";
+    video_ssrc_lines += "a=rtpmap:122 x-minirtc-rs/90000\r\n";
+  }
   audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
   std::string data_ssrc_lines;
   AppendLocalSenderSsrcAttributes(remote_video_capabilities.rtx,
@@ -1669,11 +1677,10 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
 
     if (ice_transport_controller_) {
       const auto video_section = GetMediaSection(remote_sdp, "video");
+      const auto video =
+          ParseVideoTransportCapabilities(video_section, negotiated_video_pt_);
       ice_transport_controller_->SetFecEnabled(
-          SupportsRsFec(video_section) &&
-              ParseVideoTransportCapabilities(video_section,
-                                              negotiated_video_pt_)
-                  .rtx,
+          NegotiateVideoFec(video_section, video.rtx),
           SupportsOpusFec(GetMediaSection(remote_sdp, "audio")));
     }
     if (ice_transport_controller_ && offer_peer_) {

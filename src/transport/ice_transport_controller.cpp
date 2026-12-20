@@ -171,7 +171,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   user_data_ = user_data;
   native_video_output_ = native_video_output;
 
-  if (video_fec_enabled_ && !video_codec_configured_) {
+  if (video_fec_.enabled && !video_codec_configured_) {
     target_bitrate_ = media_config_.init_bitrate;
     FecProtectionConfig initial;
     initial.source_ratio = fec_mode_.load() == FecMode::kOff ? 0 :
@@ -434,7 +434,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     for (auto& [channel_name, context] : stream_senders_) {
       if (context) {
         if (context->type == StreamType::kVideo) {
-          context->transceiver->SetFecEnabled(video_fec_enabled_);
+          context->transceiver->SetFecEnabled(video_fec_.enabled);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
               video_abs_send_time_ext_id_);
           std::static_pointer_cast<VideoChannelSend>(context->transceiver)
@@ -469,7 +469,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     for (auto& [_, context] : stream_receivers_) {
       if (context) {
         if (context->type == StreamType::kVideo) {
-          context->transceiver->SetFecEnabled(video_fec_enabled_);
+          std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
+              ->SetFecCapabilities(video_fec_);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
               video_abs_recv_time_ext_id_);
           context->transceiver->Initialize(video_codec_payload_type);
@@ -3839,8 +3840,19 @@ void IceTransportController::OnReceiverReport(
   // path. This gives NACK a transport RTT before it has to bootstrap from RTX.
   std::optional<int64_t> transport_rtt_ms;
   {
-    std::shared_lock lock(stream_senders_mutex_);
+    std::unique_lock lock(stream_senders_mutex_);
     for (const RtcpReportBlock& report_block : report_block_datas) {
+      const auto sender = std::find_if(
+          stream_senders_.begin(), stream_senders_.end(), [&](const auto& item) {
+            return item.second && item.second->ssrc == report_block.SourceSsrc();
+          });
+      // An RR can carry recovery results before the first SR/RTT exchange.
+      if (video_fec_.feedback && sender != stream_senders_.end() &&
+          sender->second->type == StreamType::kVideo) {
+        sender->second->fec_controller.OnRecoveryReport(
+            report_block.ProfileExtension(), report_block.ExtendedHighSeqNum(),
+            clock_->CurrentTimeMs());
+      }
       if (!report_block.HasRtt() || report_block.LastRtt() <= 0 ||
           report_block.LastRtt() > 2000) {
         continue;
@@ -3850,13 +3862,10 @@ void IceTransportController::OnReceiverReport(
           transport_rtt_ms.has_value()
               ? std::min(*transport_rtt_ms, report_block.LastRtt())
               : report_block.LastRtt();
-      for (const auto& [_, context] : stream_senders_) {
-        if (context && context->type == StreamType::kVideo &&
-            context->transceiver &&
-            context->ssrc.value_or(0) == report_block.SourceSsrc()) {
-          context->transceiver->OnRttUpdate(report_block.LastRtt());
-          break;
-        }
+      if (sender != stream_senders_.end() &&
+          sender->second->type == StreamType::kVideo &&
+          sender->second->transceiver) {
+        sender->second->transceiver->OnRttUpdate(report_block.LastRtt());
       }
     }
   }
@@ -4461,7 +4470,7 @@ void IceTransportController::UpdateFecProtection() {
   }
   const int64_t queue_ms = std::max(paced_sender_->ExpectedQueueTime().ms(),
                                     paced_sender_->OldestPacketWaitTime().ms());
-  const auto mode = video_fec_enabled_ ? fec_mode_.load() : FecMode::kOff;
+  const auto mode = video_fec_.enabled ? fec_mode_.load() : FecMode::kOff;
   const bool log = fec_log_ms_ < 0 || now_ms - fec_log_ms_ >= 5000;
   bool publish = false;
   int64_t media_total = 0, fec_total = 0;
@@ -4521,6 +4530,7 @@ void IceTransportController::UpdateFecProtection() {
       network.rtt_ms = rtt_ms;
       network.queue_ms = queue_ms;
       network.transport_bps = target_bitrate_;
+      network.rtx_available = video_rtx_enabled_ && rtx != 0;
       network.congested =
           is_congested_.load() || !media_transport_ready_.load();
       auto feedback = fec_feedback_snapshots_.find(ssrc);
@@ -4531,6 +4541,9 @@ void IceTransportController::UpdateFecProtection() {
       if (active) {
         c->fec_last_active_ms = now_ms;
         config = c->fec_controller.Update(mode, network);
+        config.span_window_ms = video_fec_.span && !config.keyframe_only
+                                    ? FecSpanWindowMs(rtt_ms) : 0;
+        config.interleave = video_fec_.interleave;
         config = AllocateFecBudget(config, share,
                                    network.feedback.payload_fraction,
                                    protection_fraction);

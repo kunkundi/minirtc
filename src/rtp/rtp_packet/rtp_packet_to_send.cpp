@@ -12,6 +12,8 @@
 
 #include <cstdint>
 
+#include "rtp_header_extension.h"
+
 namespace minirtc {
 namespace webrtc {
 
@@ -35,13 +37,12 @@ void RtpPacketToSend::set_packet_type(RtpPacketMediaType type) {
   packet_type_ = type;
 }
 
-bool RtpPacketToSend::BuildRtxPacket() {
+bool RtpPacketToSend::BuildRtxPacket(std::optional<uint8_t> fec_abs_send_time_id) {
   if (!retransmitted_sequence_number_.has_value()) {
     return false;
   }
 
   uint8_t version = Version();
-  uint8_t has_padding = HasPadding();
   uint8_t has_extension = HasExtension();
   uint8_t csrc_count = Csrcs().size();
   bool marker = Marker();
@@ -54,12 +55,8 @@ bool RtpPacketToSend::BuildRtxPacket() {
   const CopyOnWriteBuffer original_buffer = Buffer();
   const size_t original_header_size = HeaderSize();
 
-  if (!csrc_count) {
-  }
-
   rtp_packet_frame_.clear();
-  rtp_packet_frame_.push_back((version << 6) | (has_padding << 5) |
-                              (has_extension << 4) | csrc_count);
+  rtp_packet_frame_.push_back((version << 6) | (has_extension << 4) | csrc_count);
   rtp_packet_frame_.push_back((marker << 7) | payload_type);
   rtp_packet_frame_.push_back((sequence_number >> 8) & 0xFF);
   rtp_packet_frame_.push_back(sequence_number & 0xFF);
@@ -97,9 +94,12 @@ bool RtpPacketToSend::BuildRtxPacket() {
   rtp_packet_frame_.insert(rtp_packet_frame_.end(), Payload(),
                            Payload() + PayloadSize());
 
-  Build(rtp_packet_frame_.data(), rtp_packet_frame_.size());
-
-  return true;
+  uint32_t stamp;
+  if (fec_abs_send_time_id && !HasPadding() &&
+      GetAbsoluteSendTimestamp(*fec_abs_send_time_id, &stamp)) {
+    rtp::AppendRtxOriginalSendTime(rtp_packet_frame_, stamp);
+  }
+  return Build(rtp_packet_frame_.data(), rtp_packet_frame_.size());
 }
 
 }  // namespace webrtc

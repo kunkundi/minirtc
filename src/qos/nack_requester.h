@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <set>
 #include <vector>
 
 #include "api/clock/clock.h"
@@ -40,6 +39,7 @@ class NackRequester {
     Timestamp last_send_attempt_time;
     int retries;
     bool send_pending;
+    int tail_attempts = 0;
   };
 
  public:
@@ -47,11 +47,25 @@ class NackRequester {
   ~NackRequester();
 
  public:
-  std::vector<uint16_t> OnReceivedPacket(uint16_t seq_num, bool is_recovered,
+  enum class PacketSource { kOriginal, kRtx, kFec };
+  // Query before OnReceivedPacket removes the hole. A leading repair
+  // prevents a gap, an old sequence with no pending hole is a duplicate.
+  std::optional<int64_t> FecRecoveryDelayMs(uint16_t sequence) const;
+  std::vector<uint16_t> OnReceivedPacket(uint16_t seq_num, PacketSource source,
                                          bool* missing_changed = nullptr);
 
-  std::vector<uint16_t> ProcessNacks();
-  Timestamp NextNackTime() const;
+  struct RetryDeadline {
+    uint16_t first;
+    uint16_t last;
+    Timestamp deadline;
+  };
+  // A possible missing marker is not a confirmed gap. Only the frame
+  // assembler can tell whether probing the next sequence is appropriate.
+  void SetTailRequest(uint16_t last, Timestamp earliest, Timestamp deadline);
+  void CancelTailRequest() { tail_.reset(); }
+  std::vector<uint16_t> ProcessNacks(
+      std::optional<RetryDeadline> limit = std::nullopt);
+  Timestamp NextNackTime(std::optional<RetryDeadline> limit = std::nullopt) const;
   void OnNackBatchSent(const std::vector<uint16_t>& nack_batch,
                        bool send_successful);
   bool ConsumeKeyFrameRequest();
@@ -65,18 +79,22 @@ class NackRequester {
 
  private:
   void AddPacketsToNack(uint16_t seq_num_start, uint16_t seq_num_end);
-  std::vector<uint16_t> GetNackBatch(NackFilterOptions options);
+  std::vector<uint16_t> GetNackBatch(
+      NackFilterOptions options, std::optional<RetryDeadline> limit = std::nullopt);
   void UpdateReorderingStatistics(uint16_t seq_num);
   int WaitNumberOfPackets(float probability) const;
   // First-NACK delay, scaled by the measured RTT. Called with the requester
   // state consistent (same thread as the packet handlers).
   TimeDelta SendNackDelay() const;
-  Timestamp RetryAt(const NackInfo& info) const;
+  Timestamp RetryAt(const NackInfo& info, Timestamp now,
+                    const std::optional<RetryDeadline>& limit) const;
+  Timestamp TailNackTime(Timestamp now) const;
 
  private:
   std::shared_ptr<Clock> clock_;
   std::map<uint16_t, NackInfo, DescendingSeqNumComp<uint16_t>> nack_list_;
-  std::set<uint16_t, DescendingSeqNumComp<uint16_t>> recovered_list_;
+  std::optional<NackInfo> tail_;
+  Timestamp tail_deadline_ = Timestamp::PlusInfinity();
   Histogram reordering_histogram_;
   bool initialized_;
   TimeDelta rtt_;
