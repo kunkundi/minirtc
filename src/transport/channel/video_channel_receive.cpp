@@ -83,6 +83,12 @@ void VideoChannelReceive::Destroy() {
 }
 
 int VideoChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
+  if (!clock_) return -1;
+  return OnVideoPacket(data, size, webrtc::Timestamp::Micros(clock_->CurrentTimeUs()));
+}
+
+int VideoChannelReceive::OnVideoPacket(const char* data, size_t size,
+                                       webrtc::Timestamp arrival) {
   if (rtp_video_receiver_) {
     if (size < kFixedHeaderSize) {
       LOG_ERROR("Received RTP packet is too small, size={}", size);
@@ -92,7 +98,7 @@ int VideoChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
     if (!rtp_packet.Build((uint8_t*)data, (uint32_t)size)) {
       return -1;
     }
-    rtp_video_receiver_->InsertRtpPacket(rtp_packet);
+    rtp_video_receiver_->InsertRtpPacket(rtp_packet, arrival);
   }
 
   return 0;

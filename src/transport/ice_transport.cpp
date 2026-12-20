@@ -773,7 +773,7 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
 
   if (CheckIsVideoPacket(buffer, size)) {
     last_media_us_ = arrival_us;
-    ice_transport_controller_->OnReceiveVideoRtpPacket(buffer, size, ssrc);
+    ice_transport_controller_->OnReceiveVideoRtpPacket(buffer, size, ssrc, arrival_us);
   } else if (CheckIsAudioPacket(buffer, size)) {
     last_media_us_ = arrival_us;
     ice_transport_controller_->OnReceiveAudioRtpPacket(buffer, size, ssrc);

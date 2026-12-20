@@ -47,7 +47,10 @@ class RtpVideoReceiver : public ThreadBase {
   virtual ~RtpVideoReceiver();
 
  public:
-  void InsertRtpPacket(RtpPacket& rtp_packet);
+  void InsertRtpPacket(RtpPacket& packet) {
+    InsertRtpPacket(packet, clock_->CurrentTime());
+  }
+  void InsertRtpPacket(RtpPacket& packet, webrtc::Timestamp arrival);
   void SetFecEnabled(bool enabled, bool allow_span = false,
                      bool allow_interleave = false, bool report_recovery = false);
 

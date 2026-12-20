@@ -345,8 +345,8 @@ void RtpVideoReceiver::SetFecEnabled(bool enabled, bool allow_span,
   }
 }
 
-void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
-  const auto arrival = clock_->CurrentTime();
+void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet,
+                                       webrtc::Timestamp arrival) {
   // Count each received RTP packet before RTX restoration or FEC reconstruction.
   if (io_statistics_) {
     io_statistics_->UpdateVideoInboundBytes(static_cast<uint32_t>(packet.Size()));

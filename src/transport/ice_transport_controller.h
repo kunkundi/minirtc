@@ -156,7 +156,8 @@ class IceTransportController
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
 
-  int OnReceiveVideoRtpPacket(const char* data, size_t size, uint32_t ssrc);
+  int OnReceiveVideoRtpPacket(const char* data, size_t size, uint32_t ssrc,
+                              int64_t arrival_us);
   int OnReceiveAudioRtpPacket(const char* data, size_t size, uint32_t ssrc);
   int OnReceiveDataRtpPacket(const char* data, size_t size, uint32_t ssrc);
   int OnReceiveDataAckRtpPacket(const char* data, size_t size, uint32_t ssrc,
