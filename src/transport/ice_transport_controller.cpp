@@ -54,11 +54,9 @@ constexpr int kInputsWithoutDecodedOutput = 30;
 constexpr int64_t kDecodeStallRequestIntervalMs = 1000;
 
 webrtc::TimeDelta PacerBurstInterval(bool relay_path, bool host_direct_lan) {
-  if (relay_path) return webrtc::TimeDelta::Millis(5);
-  // A low LAN RTT can raise pacing to 100 Mbps even over Wi-Fi. Spread a
-  // large desktop keyframe across wakeups at that rate.
-  if (host_direct_lan) return webrtc::TimeDelta::Millis(2);
-  return webrtc::PacingController::kDefaultBurstInterval;
+  // Spread keyframes across 5 ms bursts on both public and relay paths.
+  // Direct LAN pacing can reach 100 Mbps even over Wi-Fi.
+  return webrtc::TimeDelta::Millis(!relay_path && host_direct_lan ? 2 : 5);
 }
 
 // Slice and sample QPs are less representative than whole-frame averages.
