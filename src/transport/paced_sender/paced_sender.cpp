@@ -397,7 +397,6 @@ PacedSender::GeneratePadding(webrtc::DataSize size) {
         static_cast<webrtc::RtpPacketToSend *>(packet.release()));
 
     rtp_packet_to_send->set_capture_time(padding_time);
-    rtp_packet_to_send->set_transport_sequence_number((transport_seq_)++);
     rtp_packet_to_send->set_packet_type(webrtc::RtpPacketMediaType::kPadding);
 
     to_send_rtp_packets.push_back(std::move(rtp_packet_to_send));
@@ -632,7 +631,6 @@ void PacedSender::EnqueuePacketOnQueue(
 
 void PacedSender::EnqueueReadyPacket(
     std::unique_ptr<webrtc::RtpPacketToSend> packet) {
-  packet->set_transport_sequence_number(transport_seq_++);
   size_t packet_size = packet->payload_size() + packet->padding_size();
   if (include_overhead_) {
     packet_size += packet->headers_size();
