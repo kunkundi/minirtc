@@ -32,6 +32,8 @@ class NackRequester {
     NackInfo(uint16_t seq_num, uint16_t send_at_seq_num,
              Timestamp created_at_time);
 
+    bool Expired(Timestamp at) const;
+
     uint16_t seq_num;
     uint16_t send_at_seq_num;
     Timestamp created_at_time;

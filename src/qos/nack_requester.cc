@@ -41,6 +41,10 @@ NackRequester::NackInfo::NackInfo(uint16_t seq_num, uint16_t send_at_seq_num,
       retries(0),
       send_pending(false) {}
 
+bool NackRequester::NackInfo::Expired(Timestamp at) const {
+  return at >= created_at_time + TimeDelta::Millis(video_recovery::kRtxLifetimeMs);
+}
+
 NackRequester::NackRequester(std::shared_ptr<Clock> clock)
     : clock_(clock),
       reordering_histogram_(kNumReorderingBuckets, kMaxReorderedPackets),
@@ -250,6 +254,8 @@ Timestamp NackRequester::RetryAt(
         std::max(at, now) + rtt_ > limit->deadline)
       return Timestamp::PlusInfinity();
   }
+  // Keep the gap visible to frame assembly after the repair window closes.
+  if (info.Expired(std::max(at, now))) return Timestamp::PlusInfinity();
   return at;
 }
 
@@ -275,7 +281,7 @@ std::vector<uint16_t> NackRequester::GetNackBatch(
     nack_batch.push_back(tail_->seq_num);
   }
   for (auto& [seq, info] : nack_list_) {
-    if (info.send_pending) continue;
+    if (info.send_pending || (!by_time && info.Expired(now))) continue;
     if (!by_time && (info.sent_at_time.IsFinite() ||
                      !AheadOrAt(newest_seq_num_, info.send_at_seq_num))) {
       continue;

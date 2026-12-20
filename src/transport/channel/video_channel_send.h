@@ -93,6 +93,7 @@ class VideoChannelSend : public MediaChannel {
 
  private:
   int32_t ReSendPacket(uint16_t packet_id);
+  void StoreForRetransmission(std::unique_ptr<webrtc::RtpPacketToSend> packet);
   void ProcessPendingNacks();
   void MaybeSendSenderReport(const webrtc::RtpPacketToSend& packet);
 

@@ -5,6 +5,7 @@
 #include <chrono>
 
 #include "log.h"
+#include "video_recovery_timing.h"
 
 namespace minirtc {
 namespace {
@@ -84,7 +85,7 @@ webrtc::Timestamp PacedSender::FecBudgets::TryConsume(
     const webrtc::RtpPacketToSend& packet, webrtc::Timestamp now) {
   const auto never = webrtc::Timestamp::PlusInfinity();
   const auto deadline = std::min(
-      packet.fec_deadline().value_or(never),
+      packet.repair_deadline().value_or(never),
       packet.capture_time() + webrtc::TimeDelta::Millis(150));
   if (now >= deadline) return never;
   if (!managed) return now;
@@ -328,11 +329,11 @@ void PacedSender::NotifyProbeAborted(int id, const char* reason) {
 }
 
 bool PacedSender::RtxExpired(const webrtc::RtpPacketToSend& packet) const {
-  // Desktop frame recovery finishes well before one second. Do not let
-  // repeated NACKs extend an obsolete frame's lifetime indefinitely.
+  if (auto deadline = packet.repair_deadline())
+    return clock_->CurrentTime() >= *deadline;
   return packet.capture_time().IsFinite() &&
          clock_->CurrentTime() - packet.capture_time() >=
-             webrtc::TimeDelta::Seconds(1);
+             webrtc::TimeDelta::Millis(video_recovery::kRtxLifetimeMs);
 }
 
 void PacedSender::DeferRtx(std::unique_ptr<webrtc::RtpPacketToSend> packet) {

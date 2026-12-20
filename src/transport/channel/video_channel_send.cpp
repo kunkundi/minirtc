@@ -5,6 +5,7 @@
 #include "common.h"
 #include "log.h"
 #include "rtc_base/network/sent_packet.h"
+#include "video_recovery_timing.h"
 
 // #define SAVE_RTP_SENT_STREAM
 namespace minirtc {
@@ -33,7 +34,8 @@ void VideoChannelSend::EnqueueRepairs(const std::shared_ptr<FecSendState>& state
     if (!repair->Build(bytes.data(), static_cast<uint32_t>(bytes.size()))) continue;
     repair->set_packet_type(webrtc::RtpPacketMediaType::kForwardErrorCorrection);
     repair->set_capture_time(webrtc::Timestamp::Micros(state->clock->CurrentTimeUs()));
-    repair->set_fec_deadline(webrtc::Timestamp::Millis(state->sender.RepairDeadlineMs()));
+    repair->set_repair_deadline(
+        webrtc::Timestamp::Millis(state->sender.RepairDeadlineMs()));
     repair->set_stream_name(state->channel);
     repair->set_allow_retransmission(false);
     repair->set_fec_protect_packet(false);
@@ -192,15 +194,30 @@ void VideoChannelSend::OnSentRtpPacket(
   if (!task_queue_history_ || history_shutdown_.load()) {
     return;
   }
-  task_queue_history_->PostTask([this, packet = std::move(packet)]() mutable {
-    if (packet->retransmitted_sequence_number()) {
-      rtp_packet_history_.MarkPacketAsSent(
-          packet->retransmitted_sequence_number().value());
-    } else if (packet->packet_type() == webrtc::RtpPacketMediaType::kVideo) {
-      rtp_packet_history_.PutRtpPacket(std::move(packet),
-                                       clock_->CurrentTime());
-    }
-  });
+  if (const auto seq = packet->retransmitted_sequence_number()) {
+    task_queue_history_->PostTask(
+        [this, seq] { rtp_packet_history_.MarkPacketAsSent(*seq); });
+  } else if (packet->packet_type() == webrtc::RtpPacketMediaType::kVideo) {
+    StoreForRetransmission(std::move(packet));
+  }
+}
+
+void VideoChannelSend::StoreForRetransmission(
+    std::unique_ptr<webrtc::RtpPacketToSend> packet) {
+  // A paced IDR can take longer than its repair window to serialize. Each
+  // fragment gets one window, independent of earlier RTX attempts.
+  const int64_t sent_us = clock_->CurrentTimeUs();
+  packet->set_repair_deadline(
+      webrtc::Timestamp::Micros(sent_us) +
+      webrtc::TimeDelta::Millis(video_recovery::kRtxLifetimeMs));
+  task_queue_history_->PostTask(
+      [this, sent_us, packet = std::move(packet)]() mutable {
+        // The pacer already supersedes older media on a new keyframe.
+        // Retire that history before rebuilding obsolete RTX on every NACK.
+        if (packet->is_key_frame() && packet->is_first_packet_of_frame())
+          rtp_packet_history_.Clear();
+        rtp_packet_history_.PutRtpPacket(std::move(packet), sent_us);
+      });
 }
 
 void VideoChannelSend::MaybeSendSenderReport(
@@ -259,13 +276,7 @@ void VideoChannelSend::OnRtpPacketSendFailed(
   // A failed original media packet still owns a valid media sequence number.
   // Retain it so a gap observed after transport recovery can be repaired.
   if (packet.packet_type() == webrtc::RtpPacketMediaType::kVideo) {
-    auto packet_copy =
-        std::make_unique<webrtc::RtpPacketToSend>(packet);
-    task_queue_history_->PostTask(
-        [this, packet = std::move(packet_copy)]() mutable {
-          rtp_packet_history_.PutRtpPacket(std::move(packet),
-                                           clock_->CurrentTime());
-        });
+    StoreForRetransmission(std::make_unique<webrtc::RtpPacketToSend>(packet));
   }
 }
 
@@ -453,6 +464,10 @@ int32_t VideoChannelSend::ReSendPacket(uint16_t packet_id) {
   std::unique_ptr<webrtc::RtpPacketToSend> packet =
       rtp_packet_history_.GetPacketAndMarkAsPending(
           packet_id, [&](const webrtc::RtpPacketToSend& stored_packet) {
+            if (const auto deadline = stored_packet.repair_deadline();
+                deadline && clock_->CurrentTimeUs() >= deadline->us()) {
+              return std::unique_ptr<webrtc::RtpPacketToSend>();
+            }
             packet_size = stored_packet.size();
             auto retransmit_packet =
                 std::make_unique<webrtc::RtpPacketToSend>(stored_packet);
