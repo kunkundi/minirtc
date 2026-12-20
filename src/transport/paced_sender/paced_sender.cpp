@@ -229,23 +229,25 @@ PacedSender::RtxDropReason PacedSender::VideoRtxDropReason(
              : RtxDropReason::kSuperseded;
 }
 
-void PacedSender::NotifyRtxDropped(const webrtc::RtpPacketToSend& packet,
-                                   RtxDropReason reason) {
-  if (packet.packet_type() != webrtc::RtpPacketMediaType::kRetransmission)
+void PacedSender::NotifyPacketDiscarded(const webrtc::RtpPacketToSend& packet,
+                                        RtxDropReason reason) {
+  if (packet.packet_type() == webrtc::RtpPacketMediaType::kRetransmission) {
+    ++rtx_dropped_;
+    rtx_drop_reasons_[static_cast<size_t>(reason)].fetch_add(
+        1, std::memory_order_relaxed);
+  } else if (packet.packet_type() != webrtc::RtpPacketMediaType::kVideo) {
+    if (packet.packet_type() == webrtc::RtpPacketMediaType::kForwardErrorCorrection)
+      ++fec_dropped_;
     return;
-  ++rtx_dropped_;
-  rtx_drop_reasons_[static_cast<size_t>(reason)].fetch_add(
-      1, std::memory_order_relaxed);
-  // Release the history entry's pending flag so a later NACK can retry.
+  }
+  // Release pending RTX or retire diagnostics for an unsent original.
   if (on_rtp_packet_dropped_func_) on_rtp_packet_dropped_func_(packet);
 }
 
 void PacedSender::OnPacketDiscarded(const webrtc::RtpPacketToSend& packet) {
   // The controller callback does not carry a discard cause. It can include
   // queue expiry, SSRC removal, pause, or a keyframe flush; keep it generic.
-  NotifyRtxDropped(packet, RtxDropReason::kQueueDiscard);
-  if (packet.packet_type() == webrtc::RtpPacketMediaType::kForwardErrorCorrection)
-    ++fec_dropped_;
+  NotifyPacketDiscarded(packet, RtxDropReason::kQueueDiscard);
 }
 
 void PacedSender::RegisterVideoSsrc(uint32_t media_ssrc, uint32_t rtx_ssrc,
@@ -289,7 +291,7 @@ void PacedSender::OnKeyframeEnqueued(uint32_t ssrc,
       continue;
     }
     deferred_rtx_bytes_ -= it->packet->size() + 64;
-    NotifyRtxDropped(*it->packet, RtxDropReason::kSuperseded);
+    NotifyPacketDiscarded(*it->packet, RtxDropReason::kSuperseded);
     it = deferred_rtx_.erase(it);
   }
   // FEC shares the RTX SSRC. Forget the old partial block so a delayed flush
@@ -338,7 +340,7 @@ void PacedSender::DeferRtx(std::unique_ptr<webrtc::RtpPacketToSend> packet) {
   const size_t limit = static_cast<size_t>(
       std::clamp<int64_t>(rtx_budget_bps_ / 40, 2400, 32768));
   if (deferred_rtx_bytes_ + bytes > limit) {
-    NotifyRtxDropped(*packet, RtxDropReason::kDeferredOverflow);
+    NotifyPacketDiscarded(*packet, RtxDropReason::kDeferredOverflow);
     return;
   }
   // Keep history pending while credit refills, so repeated NACKs cannot
@@ -375,7 +377,7 @@ void PacedSender::FlushDeferredRtx() {
     deferred_rtx_bytes_ -= bytes;
     it = deferred_rtx_.erase(it);
     if (reason)
-      NotifyRtxDropped(*ready, *reason);
+      NotifyPacketDiscarded(*ready, *reason);
     else
       EnqueueReadyPacket(std::move(ready));
   }
@@ -606,7 +608,7 @@ void PacedSender::EnqueuePacketOnQueue(
   // Also discard retransmissions posted late by the history queue, including
   // after a quick pause/resume. They still carry the old capture timestamp.
   if (ShouldDropVideoPacket(*packet)) {
-    NotifyRtxDropped(*packet, VideoRtxDropReason(*packet));
+    NotifyPacketDiscarded(*packet, VideoRtxDropReason(*packet));
     return;
   }
   if (packet->packet_type() == webrtc::RtpPacketMediaType::kRetransmission) {
@@ -616,7 +618,7 @@ void PacedSender::EnqueuePacketOnQueue(
     else if (RtxExpired(*packet)) reason = RtxDropReason::kExpired;
     else if (rtx_budget_bps_ == 0) reason = RtxDropReason::kBudget;
     if (reason) {
-      NotifyRtxDropped(*packet, *reason);
+      NotifyPacketDiscarded(*packet, *reason);
       return;
     }
   }
@@ -663,7 +665,7 @@ void PacedSender::RemovePacketsForSsrcOnQueue(uint32_t ssrc) {
       continue;
     }
     deferred_rtx_bytes_ -= it->packet->size() + 64;
-    NotifyRtxDropped(*it->packet, RtxDropReason::kQueueDiscard);
+    NotifyPacketDiscarded(*it->packet, RtxDropReason::kQueueDiscard);
     it = deferred_rtx_.erase(it);
   }
   pacing_controller_.RemovePacketsForSsrc(ssrc);
