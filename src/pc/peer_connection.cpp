@@ -168,6 +168,8 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
     starting_bitrates.relay_bps = StartingBitrates::Parse(
         reader.Get("bandwidth", "relay_start_bitrate_bps", ""),
         defaults.relay_bps);
+    connection_info_.experimental_svc = reader.GetBoolean(
+        "video encoding", "experimental_svc", connection_info_.experimental_svc);
     connection_info_.desktop_realtime_rate_control = !reader.GetBoolean(
         "video encoding", "disable_desktop_realtime_rate_control", false);
     cfg_signal_server_ip_ = reader.Get("signal server", "ip", "-1");
@@ -657,6 +659,22 @@ int PeerConnection::UpdateVideoBitrateLimit(const std::string& remote_id,
   auto it = peer_connection_map_.find(remote_id);
   if (it == peer_connection_map_.end() || !it->second) return -1;
   return it->second->UpdateVideoBitrateLimit(max_bitrate_bps);
+}
+
+int PeerConnection::VideoSourceFrameRateLimit(const std::string& remote_id) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  auto it = peer_connection_map_.find(remote_id);
+  if (it == peer_connection_map_.end() || !it->second) return 0;
+  return it->second->VideoSourceFrameRateLimit();
+}
+
+int PeerConnection::SetVideoLayerLimit(const std::string& remote_id,
+                                       const char* stream_id, int max_spatial_id,
+                                       int max_temporal_id) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  auto it = peer_connection_map_.find(remote_id);
+  if (it == peer_connection_map_.end() || !it->second) return -1;
+  return it->second->SetVideoLayerLimit(stream_id, max_spatial_id, max_temporal_id);
 }
 
 int PeerConnection::SetVideoSendPaused(const std::string& remote_id, bool paused) {

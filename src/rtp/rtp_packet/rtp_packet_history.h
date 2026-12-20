@@ -39,6 +39,7 @@ class RtpPacketHistory {
   void Clear() { packet_history_.clear(); }
   void PutRtpPacket(std::unique_ptr<webrtc::RtpPacketToSend> rtp_packet,
                     int64_t send_time);
+  void CullAcknowledgedPacket(const webrtc::VideoPacketAck& ack);
   void MarkPacketAsSent(uint16_t sequence_number);
   void MarkPacketAsAborted(uint16_t sequence_number);
 
@@ -76,7 +77,7 @@ class RtpPacketHistory {
     std::unique_ptr<webrtc::RtpPacketToSend> packet_;
 
     // True if the packet is currently in the pacer queue pending transmission.
-    bool pending_transmission_;
+    std::shared_ptr<std::atomic<bool>> pending_transmission_;
 
    private:
     webrtc::Timestamp send_time_ = webrtc::Timestamp::Zero();

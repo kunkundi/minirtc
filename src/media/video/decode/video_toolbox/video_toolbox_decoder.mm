@@ -590,6 +590,9 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
     if (impl->av1_) impl->decode_failed_.store(true);
     impl->RequestRecovery(Recovery::DecodeError);
     LOG_ERROR("Decode callback received error status: {}", status);
+    // The last frame before an idle interval may be the failed one.
+    // Report asynchronous failure without waiting for another Decode.
+    if (timestamps.on_decoded) timestamps.on_decoded(nullptr);
     return;
   }
 

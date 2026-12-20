@@ -61,7 +61,10 @@ class WindowsCaptureEncoder final : public MediaCodec {
 
   int Encode(const RawFrame& raw,
              std::function<int(const EncodedFrame&)> callback) override {
-    SelectSource(raw, raw.Width(), raw.Height());
+    // PrepareEncodeResolutionForFrame already saw the capture source. A
+    // CPU-scaled copy of that texture is not a switch to CPU capture, even
+    // when opening the hardware encoder took longer than the grace period.
+    if (raw.NativeFrame()) SelectSource(raw, raw.Width(), raw.Height());
     auto active = Active();
     if (!active) {
       if (!RestoreDefault(raw.Width(), raw.Height())) return -1;
@@ -126,6 +129,14 @@ class WindowsCaptureEncoder final : public MediaCodec {
   bool SupportsInputFrameRateUpdates() const override {
     auto active = Active();
     return active && active->SupportsInputFrameRateUpdates();
+  }
+  bool PrefersAdmissionFrameRate() const override {
+    auto active = Active();
+    return active && active->PrefersAdmissionFrameRate();
+  }
+  int DesktopDeltaFrameRate(int media_bps) const override {
+    auto active = Active();
+    return active ? active->DesktopDeltaFrameRate(media_bps) : 0;
   }
   bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override {
     auto active = Active();
@@ -193,12 +204,22 @@ class WindowsCaptureEncoder final : public MediaCodec {
     texture->GetDevice(&device);
     if (device.Get() == observed_device_.Get()) return;
     observed_device_ = device;  // Retry a failed probe only on a new capture device.
-    if (UsesCaptureAdapterMft(D3D11AdapterVendorId(device.Get()))) {
-      if (ActivateCaptureAdapter(device.Get(), w, h, true)) return;
-      auto feedback = D3D11CaptureFeedback::Find(device.Get());
-      if (feedback) feedback->RequestCpuFrames();
-      LOG_WARN("Capture-adapter MFT unavailable; using the default Windows encoder");
+    const UINT vendor = D3D11AdapterVendorId(device.Get());
+    const bool layered_hevc = codec_ == VideoCodecType::H265 &&
+                              config_.scalability_mode == ScalabilityMode::kL1T2;
+    // NVENC 13 handles layered HEVC directly on NVIDIA textures. Bind
+    // an MFT to this adapter only when the default path needs CPU input.
+    if (vendor == kNvidiaAdapterVendorId && layered_hevc) {
+      if (using_capture_adapter_) RestoreDefault(w, h);
+      if (SupportsNativeFrameInput(frame->type)) return;
+    } else if (!UsesCaptureAdapterMft(vendor)) {
+      if (using_capture_adapter_) RestoreDefault(w, h);
+      return;
     }
+    if (ActivateCaptureAdapter(device.Get(), w, h, true)) return;
+    auto feedback = D3D11CaptureFeedback::Find(device.Get());
+    if (feedback) feedback->RequestCpuFrames();
+    LOG_WARN("Capture-adapter MFT unavailable; using the default Windows encoder");
     if (using_capture_adapter_) RestoreDefault(w, h);
   }
 

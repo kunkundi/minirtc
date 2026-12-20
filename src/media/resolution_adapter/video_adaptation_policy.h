@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace minirtc {
 
@@ -24,10 +25,12 @@ public:
     bool capture_frame_rate_low = false;
     bool pacer_rejection_high = false;
     bool encode_queue_drop_high = false;
+    bool rate_control_drop_high = false;
 
     bool Any() const {
       return encoded_frame_rate_low || capture_frame_rate_low ||
-             pacer_rejection_high || encode_queue_drop_high;
+             pacer_rejection_high || encode_queue_drop_high ||
+             rate_control_drop_high;
     }
   };
 
@@ -50,35 +53,182 @@ public:
   static constexpr int kMeaningfulDownscaleAreaPercent = 80;
   static constexpr int kPacerRejectionThresholdPercent = 10;
   static constexpr int kEncodeQueueDropThresholdPercent = 5;
+  // A resize needs spare capacity. Apply the same loss tolerance before
+  // and during a trial, counting only explicit rate-control decisions.
+  static constexpr int kRateControlDropThresholdPercent = 10;
   static constexpr int kMinimumPacerAdmissionSamples = 15;
   static constexpr size_t kLowFrameRateWindowCount = 3;
   static constexpr size_t kLowFrameRateRequiredWindows = 2;
   static constexpr int kBalancedFrameRate = 30;
+  static constexpr int kBalancedMinimumFrameRate = 15;
 
-  static int MinimumFrameRate(int configured_frame_rate,
-                              bool balanced = false) {
-    if (balanced) return std::min(configured_frame_rate, kBalancedFrameRate);
-    return configured_frame_rate <= 30 ? configured_frame_rate * 5 / 6
-                                       : configured_frame_rate * 3 / 4;
+  // A probe or a temporary release of the pacing limit can raise the
+  // allocation for only a few frames. Bound the encoder's upward steps
+  // independently of feedback frequency. Always honor cuts immediately.
+  struct EncoderBudget {
+    int Apply(int64_t now_ms, int available_bps) {
+      if (available_bps <= 0 || applied_bps <= 0 || now_ms < last_ms ||
+          now_ms - last_ms > 1000) {
+        anchor_bps = std::max(0, available_bps);
+        start_ms = now_ms;
+      } else if (available_bps < anchor_bps || now_ms - start_ms >= 250) {
+        anchor_bps = std::min(available_bps, applied_bps);
+        start_ms = now_ms;
+      }
+      last_ms = now_ms;
+      const int64_t ceiling = int64_t(anchor_bps) + std::max(1, anchor_bps / 4);
+      applied_bps = static_cast<int>(std::min<int64_t>(ceiling, std::max(0, available_bps)));
+      return applied_bps;
+    }
+
+   private:
+    int64_t start_ms = -1;
+    int64_t last_ms = -1;
+    int anchor_bps = 0;
+    int applied_bps = 0;
+  };
+
+  // High-detail resizes are visible to the receiver even if they fail.
+  // Keep the lowest post-repair allocation over three seconds of healthy
+  // delivery. Buckets make the window independent of feedback frequency.
+  struct UpgradeWindow {
+    static constexpr int kBootstrapPixels = 1920 * 1080;
+    static constexpr int kWindowMs = 3000;
+    static constexpr int kBucketMs = 250;
+
+    void Observe(int64_t now_ms, int bps, double motion_cost) {
+      if (bps <= 0 || now_ms < last_ms || now_ms - last_ms > 500)
+        started_ms = -1;
+      if (bps <= 0) return;
+      const auto tick = now_ms / kBucketMs;
+      if (started_ms < 0) {
+        started_ms = now_ms;
+        samples.fill({bps, motion_cost});
+      } else {
+        // Advance even over a missed tick, without leaving stale buckets.
+        for (auto i = last_ms / kBucketMs + 1; i <= tick; ++i)
+          samples[i % samples.size()] = {bps, motion_cost};
+      }
+      last_ms = now_ms;
+      auto& current = samples[tick % samples.size()];
+      current.bps = std::min(current.bps, bps);
+      current.motion_cost = std::max(current.motion_cost, motion_cost);
+    }
+
+    int ConfirmedBps(int64_t now_ms) const {
+      if (started_ms < 0 || now_ms - started_ms < kWindowMs ||
+          now_ms < last_ms || now_ms - last_ms > 500) return 0;
+      int bps = samples.front().bps;
+      for (const auto& sample : samples) bps = std::min(bps, sample.bps);
+      return bps;
+    }
+
+    // Idle admission windows have no delta samples. Keep the recently
+    // measured cost of scrolling for the same period as the rate floor.
+    double MotionCost(double current) const {
+      if (started_ms < 0) return current;
+      for (const auto& sample : samples)
+        current = std::max(current, sample.motion_cost);
+      return current;
+    }
+
+   private:
+    struct Sample {
+      int bps;
+      double motion_cost;
+    };
+    int64_t started_ms = -1;
+    int64_t last_ms = -1;
+    std::array<Sample, kWindowMs / kBucketMs + 1> samples{};
+  };
+
+  // The ordinary cooldown only spaces out trials. After a rollback,
+  // require a sustained improvement before risking the same IDR again.
+  // Allow a materially smaller step and expire the estimate as content changes.
+  struct UpgradeFailure {
+    void Record(int64_t now_ms, int pixels, int64_t media_bps, bool encode_overload) {
+      failed_ms = now_ms;
+      failed_pixels = pixels;
+      required_bps = media_bps + media_bps / 4;
+      encoder_limited = encode_overload;
+    }
+
+    int Limit(int64_t now_ms, int confirmed_bps, int pixels) const {
+      if (failed_pixels <= 0 || required_bps <= 0 || now_ms < failed_ms ||
+          now_ms - failed_ms >= 30000) return pixels;
+      // Spare bandwidth cannot fix an overloaded encoder. After a network
+      // failure, price any larger retry at the failed rate per pixel plus
+      // headroom. A small recovery must not immediately unlock native 4K.
+      const int64_t ceiling = !encoder_limited && confirmed_bps >= required_bps
+          ? int64_t(failed_pixels) * confirmed_bps / required_bps
+          : int64_t(failed_pixels) * kMeaningfulDownscaleAreaPercent / 100;
+      return static_cast<int>(std::min<int64_t>(pixels, ceiling));
+    }
+
+   private:
+    int64_t failed_ms = -1;
+    int64_t required_bps = 0;
+    int failed_pixels = 0;
+    bool encoder_limited = false;
+  };
+
+  // QP thresholds use the codec's reported range, independent of any
+  // tighter per-session encoder limits. Motion is priced at 30 fps.
+  struct DesktopProfile {
+    float upgrade_qp;
+    float rollback_qp;
+    float resize_qp;
+    double motion_fraction;
+  };
+
+  // A busy high-detail screen can exhaust the entire cadence ladder while
+  // its pixel budget still assumes cheap motion. Permit one spatial step
+  // per episode, only after two complete windows of expensive motion.
+  struct CadenceRecovery {
+    static constexpr int kTargetFps = 20;
+    int pressure_windows = 0;
+    bool attempted = false;
+
+    bool Observe(int fps, int quality_limit, float qp, int encoded_fps,
+                 double delta_bits, int media_bps, const DesktopProfile& profile) {
+      // A pause can lift the admission cap to 60 while only a caret is
+      // changing. Re-arm only after real motion sustains balanced cadence,
+      // or every new scroll trades away another rung of text resolution.
+      if (fps >= kBalancedFrameRate && encoded_fps * 5 >= kBalancedFrameRate * 4 &&
+          delta_bits > 0 && qp >= 0 && qp <= profile.upgrade_qp)
+        attempted = false;
+      const bool pressured = !attempted && fps == kBalancedMinimumFrameRate &&
+          quality_limit == fps && qp > profile.rollback_qp &&
+          encoded_fps * 5 >= fps * 4 &&
+          media_bps > 0 && delta_bits * fps >= media_bps * 0.6;
+      pressure_windows = pressured ? std::min(2, pressure_windows + 1) : 0;
+      return pressure_windows >= 2;
+    }
+  };
+
+  // Step once per completed observation window. Zero means the ordinary
+  // bandwidth limit applies. Hold between the low and high QP thresholds.
+  static int QualityFrameRateLimit(int current_fps, int limit, float qp,
+                                   const DesktopProfile& profile, bool healthy_queues) {
+    if (qp < 0) return 0;
+    if (qp > profile.rollback_qp) {
+      if (current_fps > kBalancedFrameRate) return kBalancedFrameRate;
+      if (current_fps > 24) return 24;
+      if (current_fps > 20) return 20;
+      return kBalancedMinimumFrameRate;
+    }
+    if (limit && healthy_queues && current_fps >= limit && qp <= profile.upgrade_qp) {
+      if (limit < 20) return 20;
+      if (limit < 24) return 24;
+      if (limit < kBalancedFrameRate) return kBalancedFrameRate;
+      return 0;
+    }
+    return limit;
   }
 
-  static int UpgradeFrameRate(int configured_frame_rate,
-                              bool balanced = false) {
-    // Balanced mode trades output above 30 fps for spatial detail.
-    if (balanced) return std::min(configured_frame_rate, kBalancedFrameRate);
-    // Keep substantially more headroom than the downgrade floor before
-    // probing a higher spatial rung. A 60 fps stream that only just reaches
-    // 45 fps at the lower resolution is very likely to fall below the floor
-    // immediately after an upgrade.
-    return configured_frame_rate <= 30 ? configured_frame_rate * 14 / 15
-                                       : configured_frame_rate * 11 / 12;
-  }
-
-  static bool IsUpgradeFrameRateHealthy(int configured_frame_rate,
-                                        int measured_frame_rate,
-                                        bool balanced = false) {
-    return measured_frame_rate >=
-           UpgradeFrameRate(configured_frame_rate, balanced);
+  // Used for queue deadlines and diagnostics, not upgrade eligibility.
+  static int ReferenceFrameRate(int configured_frame_rate) {
+    return std::min(configured_frame_rate, kBalancedFrameRate);
   }
 
   static int FrameRateForWindow(uint64_t frames, int64_t duration_ms) {
@@ -86,26 +236,15 @@ public:
     return static_cast<int>((frames * 1000 + duration_ms / 2) / duration_ms);
   }
 
-  static int RequiredUpgradeFrameRate(int nominal_rate, bool balanced_screen,
-                                      uint64_t capture_frames,
-                                      int64_t duration_ms) {
-    const int capture_rate = FrameRateForWindow(capture_frames, duration_ms);
-    if (!balanced_screen || capture_rate <= 0 || capture_rate >= nominal_rate)
-      return nominal_rate;
-    // An on-demand desktop may supply fewer frames than the nominal floor.
-    // One captured frame can still be in flight at the window boundary.
-    return std::max(1, FrameRateForWindow(capture_frames - 1, duration_ms));
-  }
-
   static size_t CountLowFrameRateWindows(
       int configured_frame_rate,
       const std::array<int, kLowFrameRateWindowCount>& frame_rates,
-      size_t valid_window_count, bool balanced = false) {
+      size_t valid_window_count) {
     const size_t count =
         valid_window_count < frame_rates.size() ? valid_window_count
                                                  : frame_rates.size();
     const int minimum_frame_rate =
-        MinimumFrameRate(configured_frame_rate, balanced);
+        ReferenceFrameRate(configured_frame_rate);
     size_t low_window_count = 0;
     for (size_t i = 0; i < count; ++i) {
       if (frame_rates[i] < minimum_frame_rate) {
@@ -118,44 +257,19 @@ public:
   static bool IsEncodedFrameRatePersistentlyLow(
       int configured_frame_rate,
       const std::array<int, kLowFrameRateWindowCount>& frame_rates,
-      size_t valid_window_count, bool balanced = false) {
+      size_t valid_window_count) {
     return valid_window_count >= kLowFrameRateWindowCount &&
            CountLowFrameRateWindows(configured_frame_rate, frame_rates,
-                                    valid_window_count,
-                                    balanced) >= kLowFrameRateRequiredWindows;
-  }
-
-  static bool IsCaptureLimited(int configured_frame_rate,
-                               bool admission_metrics_ready,
-                               int capture_frame_rate, int encoded_frame_rate,
-                               bool balanced = false) {
-    // The independently sampled one-second windows can differ by 1-2 frames.
-    // If encoding keeps up with a slow source, reducing encoded dimensions
-    // cannot create the missing input frames.
-    constexpr int kFrameRateMeasurementTolerance = 2;
-    return admission_metrics_ready && capture_frame_rate > 0 &&
-           capture_frame_rate <
-               MinimumFrameRate(configured_frame_rate, balanced) &&
-           encoded_frame_rate + kFrameRateMeasurementTolerance >=
-               capture_frame_rate;
-  }
-
-  static bool ShouldDowngradeForFrameHealth(
-      bool sustained_low_encoded_frame_rate, bool capture_limited,
-      bool sustained_pacer_rejection, bool sustained_encode_queue_drop) {
-    // Low capture FPS alone cannot be fixed by scaling after capture. Keep
-    // responding to real queue/network pressure even when the source is slow.
-    return (sustained_low_encoded_frame_rate && !capture_limited) ||
-           sustained_pacer_rejection || sustained_encode_queue_drop;
+                                    valid_window_count) >= kLowFrameRateRequiredWindows;
   }
 
   static FrameHealthSignals EvaluateFrameHealth(
       int configured_frame_rate, bool encoded_frame_rate_persistently_low,
       bool admission_metrics_ready, int capture_frame_rate,
       uint64_t capture_samples, uint64_t pacer_rejected_samples,
-      uint64_t encode_queue_dropped_samples, bool balanced = false) {
+      uint64_t encode_queue_dropped_samples, uint64_t rate_control_drops) {
     const int minimum_frame_rate =
-        MinimumFrameRate(configured_frame_rate, balanced);
+        ReferenceFrameRate(configured_frame_rate);
     FrameHealthSignals signals;
     signals.encoded_frame_rate_low = encoded_frame_rate_persistently_low;
     signals.capture_frame_rate_low =
@@ -170,6 +284,11 @@ public:
         capture_samples >= kMinimumPacerAdmissionSamples &&
         encode_queue_dropped_samples * 100 >=
             capture_samples * kEncodeQueueDropThresholdPercent;
+    signals.rate_control_drop_high =
+        admission_metrics_ready &&
+        capture_samples >= kMinimumPacerAdmissionSamples &&
+        rate_control_drops * 100 >=
+            capture_samples * kRateControlDropThresholdPercent;
     return signals;
   }
 
@@ -186,9 +305,41 @@ public:
            rtt_ms <= kStaticContentMaxRttMs;
   }
 
+  // A caret or small animation can keep a quiet page above the 1-2 fps
+  // still-image threshold. Count two low-rate windows instead of waiting
+  // for another full motion window. A burst must fit 100 ms of media.
+  static bool CanProbeQuietDesktop(int previous_fps, int capture_fps, int encoded_fps,
+                                   int media_bps, int encoded_bps, size_t largest_delta) {
+    return previous_fps > 0 && previous_fps <= 10 &&
+           capture_fps > 2 && capture_fps <= 10 && encoded_fps == capture_fps &&
+           media_bps > 0 && encoded_bps > 0 && encoded_bps < media_bps / 4 &&
+           largest_delta > 0 && largest_delta <= static_cast<size_t>(media_bps / 80);
+  }
+
   static bool IsStaticContentNetworkCritical(float loss_rate, int64_t rtt_ms) {
     return loss_rate >= kStaticContentCriticalLossRate ||
            rtt_ms >= kStaticContentCriticalRttMs;
+  }
+
+  // The media budget already excludes FEC and measured retransmissions.
+  // Reserve headroom for further repairs before estimating how many small
+  // screen updates fit. Charging loss to a fixed fps ceiling throttles even
+  // a few changing digits that consume a tiny fraction of the media rate.
+  static int DeltaFrameBudget(int media_bps, double loss_rate,
+                              bool short_repairs = false) {
+    constexpr double kFullRateLoss = 0.02;
+    constexpr double kNoBoostLoss = 0.15;
+    if (media_bps <= 0 || !(loss_rate >= 0 && loss_rate < 1))
+      return 0;
+    if (loss_rate <= kFullRateLoss) return media_bps;
+    // With a drained pacer and isolated losses a fast RTX can finish before
+    // the next update. Keep room for a second round of repairs, then taper
+    // to zero as losses approach the limit of the protection budget.
+    const double fraction = short_repairs
+        ? std::min(1.0 - 2 * (loss_rate - kFullRateLoss), (0.20 - loss_rate) / 0.10)
+        : (kNoBoostLoss - loss_rate) / (kNoBoostLoss - kFullRateLoss);
+    if (fraction <= 0) return 0;
+    return static_cast<int>(media_bps * fraction);
   }
 
   static bool IsBandwidthMappingStable(int64_t now_ms,
@@ -207,6 +358,28 @@ public:
                                              int64_t target_area) {
     return current_area > 0 && target_area > 0 && target_area < current_area &&
            target_area * 100 <= current_area * kMeaningfulDownscaleAreaPercent;
+  }
+
+  // An integer reduction keeps scrolling glyphs on a repeating sampling
+  // grid. Prefer it only within the existing resize hysteresis, and only
+  // when it still makes a meaningful improvement over the current picture.
+  static std::pair<int, int> PreferIntegerScale(
+      int source_width, int source_height, int64_t current_pixels,
+      int width, int height, int64_t max_pixels) {
+    const int64_t proposed = int64_t(width) * height;
+    if (proposed <= current_pixels || proposed > max_pixels) return {width, height};
+    for (int divisor : {2, 3, 4}) {
+      if (source_width % (2 * divisor) || source_height % (2 * divisor))
+        continue;
+      const int w = source_width / divisor, h = source_height / divisor;
+      const int64_t pixels = int64_t(w) * h;
+      if (pixels <= max_pixels &&
+          IsMeaningfulBandwidthDownscale(pixels, current_pixels) &&
+          !IsMeaningfulBandwidthDownscale(std::max(pixels, proposed),
+                                          std::min(pixels, proposed)))
+        return {w, h};
+    }
+    return {width, height};
   }
 
   static bool ShouldApplyBandwidthResolutionDowngrade(

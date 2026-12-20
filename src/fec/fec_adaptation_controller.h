@@ -21,6 +21,7 @@ enum class FecDecision {
   kStartup,
   kHealthy,
   kLoss,
+  kBurstLoss,
   kCongested,
   kStale,
   kInsufficientSamples
@@ -71,6 +72,7 @@ struct FecNetworkSnapshot {
   int64_t now_ms = 0, rtt_ms = 0, queue_ms = 0;
   int64_t transport_bps = 0;
   bool congested = false;
+  bool rtx_available = false;
 };
 
 struct FecProtectionConfig {
@@ -83,6 +85,8 @@ struct FecProtectionConfig {
   int64_t recovery_window_ms = 150;
   bool keyframe_priority = false;
   FecDecision reason = FecDecision::kFixed;
+  // In hybrid mode source_ratio then applies only to keyframe blocks.
+  bool keyframe_only = false;
 };
 
 class FecAdaptationController {
@@ -107,6 +111,11 @@ FecProtectionConfig AllocateFecBudget(FecProtectionConfig config,
                                       int64_t available_bps,
                                       double payload_fraction,
                                       double measured_protection_fraction = 0);
+
+// Convert a payload ceiling to a wire budget using the same costs as above.
+int MaxWireBitrateForMedia(int media_bps, const FecProtectionConfig &config,
+                           double payload_fraction,
+                           double measured_protection_fraction);
 
 // A bounded time budget shared by all repair streams in one pacer. No refund
 // for failed/dropped sends: this avoids feedback-driven retransmission bursts.

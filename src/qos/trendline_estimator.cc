@@ -181,7 +181,7 @@ void TrendlineEstimator::UpdateTrendline(double recv_delta_ms,
       // We only use the cap to filter out overuse detections, not
       // to detect additional underuses.
       if (trend >= 0 && cap.has_value() && trend > cap.value()) {
-        trend = cap.value();
+        trend = std::max(0.0, *cap);
       }
     }
   }

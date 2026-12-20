@@ -70,12 +70,19 @@ bool SupportsOpusFec(const std::string& section) {
 }
 
 void RtpFecSender::Reset() {
-  pending_.clear();
+  ResetForKeyframe();
   source_scratch_.clear();
   repair_scratch_.clear();
+  rate_budget_ = FecRateBudget();
+}
+
+void RtpFecSender::ResetForKeyframe() {
+  // Retire the previous prediction chain, but keep the bounded wire credit
+  // accumulated between refreshes. Clearing it here can leave a short IDR
+  // entirely unprotected when delta FEC is disabled.
+  pending_.clear();
   credit_bytes_ = 0;
   last_packet_ms_ = -1;
-  rate_budget_ = FecRateBudget();
 }
 
 void RtpFecSender::SetProtection(const FecProtectionConfig& config, int64_t now_ms) {
@@ -86,7 +93,8 @@ void RtpFecSender::SetProtection(const FecProtectionConfig& config, int64_t now_
   next.recovery_window_ms = std::clamp<int64_t>(next.recovery_window_ms, 20, 150);
   if (config_.source_ratio > 0 && next.source_ratio < config_.source_ratio)
     credit_bytes_ *= next.source_ratio / config_.source_ratio;
-  if (!next.source_ratio || next.fec_bitrate_bps == 0) {
+  if (!next.source_ratio || next.fec_bitrate_bps == 0 ||
+      (next.keyframe_only && !keyframe_)) {
     pending_.clear();
     credit_bytes_ = 0;
   }
@@ -114,6 +122,12 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
   }
   ++stats_.source_packets;
   if (!config_.source_ratio || config_.fec_bitrate_bps == 0) return result;
+  if (config_.keyframe_only && !keyframe) {
+    ++stats_.delta_packets_skipped;
+    // No delta source credit or RS work. A keyframe with a missing marker
+    // can still have one final block to flush at this boundary.
+    return pending_.empty() ? FecSymbols{} : Flush(repair_ssrc, now_ms);
+  }
   if (last_packet_ms_ < 0 && config_.fec_bitrate_bps >= 0)
     rate_budget_.SetRate(config_.fec_bitrate_bps, now_ms);
   if (last_packet_ms_ >= 0 &&

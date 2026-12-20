@@ -22,6 +22,7 @@ struct NatMappingSample {
   std::string mapped_ip;
   uint16_t mapped_port;
   uint32_t sequence;
+  int64_t received_ms = 0;
 };
 
 struct NatMappingAnalysis {
@@ -31,22 +32,57 @@ struct NatMappingAnalysis {
   std::string port_pattern = "unknown";
   int port_step = 0;
   size_t samples = 0;
+  size_t stable_exits = 0;
+  size_t dependent_exits = 0;
+  size_t insufficient_exits = 0;
+
+  size_t exits() const {
+    return stable_exits + dependent_exits + insufficient_exits;
+  }
 };
 
+inline bool IsPublicIpv4ForPrediction(const std::string& ip);
+
 inline NatMappingAnalysis AnalyzeNatMappings(
-    std::vector<NatMappingSample> samples) {
+    std::vector<NatMappingSample> samples, int64_t now_ms, uint32_t max_age_ms) {
   NatMappingAnalysis result;
   std::set<std::pair<std::string, uint16_t>> endpoints;
   samples.erase(
       std::remove_if(
           samples.begin(), samples.end(),
           [&](const auto& s) {
-            return !s.server_port || !s.mapped_port || s.server_ip.empty() ||
+            return s.received_ms > now_ms || now_ms - s.received_ms > max_age_ms ||
+                   !s.server_port || !s.mapped_port || s.server_ip.empty() ||
                    s.mapped_ip.empty() ||
                    !endpoints.emplace(s.server_ip, s.server_port).second;
           }),
       samples.end());
   result.samples = samples.size();
+  // An exit is an observed public IPv4 address on this socket. Two ports
+  // on the same STUN server do not establish destination diversity.
+  struct Exit {
+    std::set<std::string> servers;
+    std::set<uint16_t> ports;
+  };
+  std::map<std::string, Exit> exits;
+  for (const auto& sample : samples) {
+    if (!IsPublicIpv4ForPrediction(sample.mapped_ip)) continue;
+    auto& exit = exits[sample.mapped_ip];
+    exit.servers.insert(sample.server_ip);
+    exit.ports.insert(sample.mapped_port);
+  }
+  for (const auto& entry : exits) {
+    if (entry.second.servers.size() < 2)
+      ++result.insufficient_exits;
+    else if (entry.second.ports.size() == 1)
+      ++result.stable_exits;
+    else
+      ++result.dependent_exits;
+  }
+  if (exits.size() > 1) {
+    result.mapping = "multi-exit-observed";
+    return result;  // Never infer a port sequence across different exits.
+  }
   if (samples.size() < 2) return result;
   std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) {
     return a.sequence < b.sequence;

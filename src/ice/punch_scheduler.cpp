@@ -17,18 +17,18 @@ PunchMapping ClassifyPunchMapping(const PunchMappingSnapshot& s, uint64_t gen,
     return PunchMapping::Unknown;
   std::set<std::string> servers;
   std::set<uint16_t> ports;
-  std::string ip;
+  bool multi_exit = false;
   for (const auto& sample : s.samples) {
     if (sample.socket != s.socket || sample.generation != gen ||
         sample.received_ms > now || now - sample.received_ms > age ||
         !IsPublicIpv4ForPrediction(sample.server_ip) || !sample.server_port ||
         !IsPublicIpv4ForPrediction(sample.mapped_ip) || !sample.mapped_port)
       return PunchMapping::Unknown;
-    if (!ip.empty() && ip != sample.mapped_ip) return PunchMapping::Unknown;
-    ip = sample.mapped_ip;
+    if (sample.mapped_ip != s.samples.front().mapped_ip) multi_exit = true;
     servers.insert(sample.server_ip);
     ports.insert(sample.mapped_port);
   }
+  if (multi_exit) return PunchMapping::MultiExitObserved;
   if (servers.size() < 2) return PunchMapping::Unknown;
   return ports.size() == 1 ? PunchMapping::StableObserved
                            : PunchMapping::DependentObserved;
@@ -48,7 +48,7 @@ std::optional<PunchMappingSnapshot> SelectPunchMapping(
             [&](const auto& sample) { return now - sample.received_ms > age; }),
         snapshot.samples.end());
     const auto mapping = ClassifyPunchMapping(snapshot, gen, now, age);
-    if (mapping == PunchMapping::Unknown) continue;
+    if (!IsSingleExitMapping(mapping)) continue;
     const bool same_ip = snapshot.local_ip == selected_ip;
     const int path =
         same_ip ? (snapshot.local_port == selected_port ? 0 : 1) : 2;
@@ -91,8 +91,8 @@ std::optional<Json> PunchHello(const PunchMappingSnapshot& s,
                                const PunchConfig& c, uint64_t gen, int64_t now,
                                int64_t remaining, bool retry) {
   if (!c.enabled() || !c.Validate() || remaining <= 0 || remaining > 30000 ||
-      ClassifyPunchMapping(s, gen, now, c.mapping_sample_max_age_ms) ==
-          PunchMapping::Unknown)
+      !IsSingleExitMapping(
+          ClassifyPunchMapping(s, gen, now, c.mapping_sample_max_age_ms)))
     return {};
   Json samples = Json::array();
   // At most three distinct destinations keep HELLO below the datagram cap.

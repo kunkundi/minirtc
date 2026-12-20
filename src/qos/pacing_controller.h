@@ -45,9 +45,12 @@ class PacingController {
   class PacketSender {
    public:
     virtual ~PacketSender() = default;
-    virtual void SendPacket(std::unique_ptr<RtpPacketToSend> packet,
-                            const PacedPacketInfo& cluster_info) = 0;
-    // Should be called after each call to SendPacket().
+    // Local policy drops can be skipped immediately. A transport failure
+    // needs a retry delay before attempting the next queued packet.
+    enum class SendResult { kSent, kDiscarded, kFailed };
+    virtual SendResult SendPacket(std::unique_ptr<RtpPacketToSend> packet,
+                                  const PacedPacketInfo& cluster_info) = 0;
+    // Called after successful submission only.
     virtual std::vector<std::unique_ptr<RtpPacketToSend>> FetchFec() = 0;
     virtual std::vector<std::unique_ptr<RtpPacketToSend>> GeneratePadding(
         DataSize size) = 0;
@@ -144,6 +147,7 @@ class PacingController {
 
   // Sets the pacing rates. Must be called once before packets can be sent.
   void SetPacingRates(DataRate pacing_rate, DataRate padding_rate);
+  void ResetPacingDebt();
   DataRate pacing_rate() const { return adjusted_media_rate_; }
 
   // Currently audio traffic is not accounted by pacer and passed through.
@@ -173,8 +177,12 @@ class PacingController {
   // values are used as lookup index).
   const std::array<int, kNumMediaTypes>& SizeInPacketsPerRtpPacketMediaType()
       const;
-  // Totals size of packets in the pacer queue.
+  // Packet and queue sizes use the same configured wire overhead.
+  DataSize PacketSize(const RtpPacketToSend& packet) const;
   DataSize QueueSizeData() const;
+  bool HasKeyframePackets(uint32_t ssrc) const {
+    return packet_queue_.HasKeyframePackets(ssrc);
+  }
 
   // Current buffer level, i.e. max of media and padding debt.
   DataSize CurrentBufferLevel() const;
@@ -220,7 +228,6 @@ class PacingController {
 
   // Updates the number of bytes that can be sent for the next time interval.
   void UpdateBudgetWithElapsedTime(TimeDelta delta);
-  void UpdateBudgetWithSentData(DataSize size);
   void UpdatePaddingBudgetWithSentData(DataSize size);
   void ClearProbingSendFailure(const char* trigger);
 
@@ -231,7 +238,7 @@ class PacingController {
       const PacedPacketInfo& pacing_info, Timestamp target_send_time,
       Timestamp now);
   void OnPacketSent(RtpPacketMediaType packet_type, DataSize packet_size,
-                    Timestamp send_time);
+                    Timestamp send_time, DataRate probe_rate = DataRate::Zero());
   void MaybeUpdateMediaRateDueToLongQueue(Timestamp now);
 
   Timestamp CurrentTime() const;
@@ -278,6 +285,7 @@ class PacingController {
 
   Timestamp last_process_time_;
   Timestamp last_send_time_;
+  Timestamp send_retry_at_ = Timestamp::MinusInfinity();
   std::optional<Timestamp> first_sent_packet_time_;
   bool seen_first_packet_;
 

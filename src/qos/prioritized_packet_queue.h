@@ -62,6 +62,7 @@ class PrioritizedPacketQueue {
   // Sum of all payload bytes in the queue, where the payload is calculated
   // as `packet->payload_size() + packet->padding_size()`.
   DataSize SizeInPayloadBytes() const;
+  DataSize SizeInHeaderBytes() const { return size_headers_; }
 
   // Convenience method for `SizeInPackets() == 0`.
   bool Empty() const;
@@ -170,6 +171,7 @@ class PrioritizedPacketQueue {
   std::array<int, kNumMediaTypes> size_packets_per_media_type_;
   // Sum of payload sizes for all packts stored in this queue.
   DataSize size_payload_;
+  DataSize size_headers_ = DataSize::Zero();
   // The last time queue/pause time sums were updated.
   Timestamp last_update_time_;
   bool paused_;

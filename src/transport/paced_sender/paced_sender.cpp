@@ -5,9 +5,13 @@
 #include <chrono>
 
 #include "log.h"
+#include "video_recovery_timing.h"
 
 namespace minirtc {
 namespace {
+
+constexpr int64_t kRtxDeferredLifetimeMs = 200;
+constexpr int64_t kRtxRetryIntervalMs = 10;
 
 webrtc::PacingController::Configuration LowLatencyPacingConfiguration(
     bool bounded_video_queue) {
@@ -43,7 +47,6 @@ PacedSender::PacedSender(std::shared_ptr<IceAgent> ice_agent,
       transport_ready_(false),
       is_shutdown_(false),
       packet_size_(/*alpha=*/0.95),
-      include_overhead_(false),
       disable_receiver_padding_probing_(disable_receiver_padding_probing),
       task_queue_pacer_(task_queue),
       last_send_time_(webrtc::Timestamp::Millis(0)),
@@ -76,6 +79,8 @@ void PacedSender::SetFecBudgets(const std::map<uint32_t, int64_t>& rates,
 }
 
 void PacedSender::SetRtxBudget(int64_t bps, uint64_t version) {
+  // Match the wire-credit bounds in FecRateBudget::SetRate.
+  bps = std::clamp<int64_t>(bps, 0, 1000000000);
   RunOrPost([this, bps, version] {
     if (version <= rtx_budget_version_) return;
     rtx_budget_version_ = version;
@@ -106,7 +111,7 @@ bool PacedSender::RunOrPost(AnyInvocable<void()> task) {
 }
 
 void PacedSender::SetOnSentPacketFunc(
-    std::function<void(std::unique_ptr<webrtc::RtpPacketToSend>,
+    std::function<bool(std::unique_ptr<webrtc::RtpPacketToSend>,
                        const webrtc::PacedPacketInfo&)>
         on_sent_packet_func) {
   RunOrPost([this, on_sent_packet_func = std::move(on_sent_packet_func)]()
@@ -162,23 +167,25 @@ PacedSender::RtxDropReason PacedSender::VideoRtxDropReason(
              : RtxDropReason::kSuperseded;
 }
 
-void PacedSender::NotifyRtxDropped(const webrtc::RtpPacketToSend& packet,
-                                   RtxDropReason reason) {
-  if (packet.packet_type() != webrtc::RtpPacketMediaType::kRetransmission)
+void PacedSender::NotifyPacketDiscarded(const webrtc::RtpPacketToSend& packet,
+                                        RtxDropReason reason) {
+  if (packet.packet_type() == webrtc::RtpPacketMediaType::kRetransmission) {
+    ++rtx_dropped_;
+    rtx_drop_reasons_[static_cast<size_t>(reason)].fetch_add(
+        1, std::memory_order_relaxed);
+  } else if (packet.packet_type() != webrtc::RtpPacketMediaType::kVideo) {
+    if (packet.packet_type() == webrtc::RtpPacketMediaType::kForwardErrorCorrection)
+      ++fec_dropped_;
     return;
-  ++rtx_dropped_;
-  rtx_drop_reasons_[static_cast<size_t>(reason)].fetch_add(
-      1, std::memory_order_relaxed);
-  // Release the history entry's pending flag so a later NACK can retry.
+  }
+  // Release pending RTX or retire diagnostics for an unsent original.
   if (on_rtp_packet_dropped_func_) on_rtp_packet_dropped_func_(packet);
 }
 
 void PacedSender::OnPacketDiscarded(const webrtc::RtpPacketToSend& packet) {
   // The controller callback does not carry a discard cause. It can include
   // queue expiry, SSRC removal, pause, or a keyframe flush; keep it generic.
-  NotifyRtxDropped(packet, RtxDropReason::kQueueDiscard);
-  if (packet.packet_type() == webrtc::RtpPacketMediaType::kForwardErrorCorrection)
-    ++fec_dropped_;
+  NotifyPacketDiscarded(packet, RtxDropReason::kQueueDiscard);
 }
 
 void PacedSender::RegisterVideoSsrc(uint32_t media_ssrc, uint32_t rtx_ssrc,
@@ -221,7 +228,7 @@ void PacedSender::OnKeyframeEnqueued(uint32_t ssrc,
       continue;
     }
     deferred_rtx_bytes_ -= it->packet->size() + 64;
-    NotifyRtxDropped(*it->packet, RtxDropReason::kSuperseded);
+    NotifyPacketDiscarded(*it->packet, RtxDropReason::kSuperseded);
     it = deferred_rtx_.erase(it);
   }
   // FEC shares the RTX SSRC. Forget the old partial block so a delayed flush
@@ -258,19 +265,23 @@ void PacedSender::NotifyProbeAborted(int id, const char* reason) {
 }
 
 bool PacedSender::RtxExpired(const webrtc::RtpPacketToSend& packet) const {
-  // Desktop frame recovery finishes well before one second. Do not let
-  // repeated NACKs extend an obsolete frame's lifetime indefinitely.
+  if (auto deadline = packet.repair_deadline())
+    return clock_->CurrentTime() >= *deadline;
   return packet.capture_time().IsFinite() &&
          clock_->CurrentTime() - packet.capture_time() >=
-             webrtc::TimeDelta::Seconds(1);
+             webrtc::TimeDelta::Millis(video_recovery::kRtxLifetimeMs);
 }
 
 void PacedSender::DeferRtx(std::unique_ptr<webrtc::RtpPacketToSend> packet) {
   const size_t bytes = packet->size() + 64;
+  // A single short Wi-Fi outage can require more than 32 KiB. Bound the
+  // backlog by one expiry interval of credit. The separate 100 ms burst
+  // limit and both wire-rate checks remain in force.
   const size_t limit = static_cast<size_t>(
-      std::clamp<int64_t>(rtx_budget_bps_ / 40, 2400, 32768));
+      std::clamp<int64_t>(rtx_budget_bps_ * kRtxDeferredLifetimeMs / 8000,
+                          2400, 128 * 1024));
   if (deferred_rtx_bytes_ + bytes > limit) {
-    NotifyRtxDropped(*packet, RtxDropReason::kDeferredOverflow);
+    NotifyPacketDiscarded(*packet, RtxDropReason::kDeferredOverflow);
     return;
   }
   // Keep history pending while credit refills, so repeated NACKs cannot
@@ -284,7 +295,8 @@ void PacedSender::DeferRtx(std::unique_ptr<webrtc::RtpPacketToSend> packet) {
         [](const DeferredRtx& item) { return !item.packet->is_key_frame(); });
   deferred_rtx_.insert(
       position, {std::move(packet),
-                 clock_->CurrentTime() + webrtc::TimeDelta::Millis(200)});
+                 clock_->CurrentTime() +
+                     webrtc::TimeDelta::Millis(kRtxDeferredLifetimeMs)});
 }
 
 void PacedSender::FlushDeferredRtx() {
@@ -294,6 +306,7 @@ void PacedSender::FlushDeferredRtx() {
     const size_t bytes = packet.size() + 64;
     std::optional<RtxDropReason> reason;
     if (!transport_ready_) reason = RtxDropReason::kNotReady;
+    else if (packet.rtx_cancelled()) reason = RtxDropReason::kSuperseded;
     else if (rtx_congested_) reason = RtxDropReason::kCongested;
     else if (rtx_budget_bps_ == 0) reason = RtxDropReason::kBudget;
     else if (ShouldDropVideoPacket(packet)) reason = VideoRtxDropReason(packet);
@@ -307,7 +320,7 @@ void PacedSender::FlushDeferredRtx() {
     deferred_rtx_bytes_ -= bytes;
     it = deferred_rtx_.erase(it);
     if (reason)
-      NotifyRtxDropped(*ready, *reason);
+      NotifyPacketDiscarded(*ready, *reason);
     else
       EnqueueReadyPacket(std::move(ready));
   }
@@ -316,7 +329,7 @@ void PacedSender::FlushDeferredRtx() {
 std::vector<std::unique_ptr<webrtc::RtpPacketToSend>>
 PacedSender::GeneratePadding(webrtc::DataSize size) {
   std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> to_send_rtp_packets;
-  if (is_shutdown_.load() || video_send_paused_ ||
+  if (is_shutdown_.load() || video_send_paused_ || !generat_padding_func_ ||
       clock_->CurrentTime() < probe_pause_until_ ||
       (disable_receiver_padding_probing_ && !has_local_video_)) {
     return to_send_rtp_packets;
@@ -329,7 +342,6 @@ PacedSender::GeneratePadding(webrtc::DataSize size) {
         static_cast<webrtc::RtpPacketToSend *>(packet.release()));
 
     rtp_packet_to_send->set_capture_time(padding_time);
-    rtp_packet_to_send->set_transport_sequence_number((transport_seq_)++);
     rtp_packet_to_send->set_packet_type(webrtc::RtpPacketMediaType::kPadding);
 
     to_send_rtp_packets.push_back(std::move(rtp_packet_to_send));
@@ -508,12 +520,54 @@ void PacedSender::SetPacingRates(webrtc::DataRate pacing_rate,
   });
 }
 
+void PacedSender::ApplyPacingConfig(std::optional<webrtc::PacerConfig> config,
+                                    webrtc::DataRate audio_reserve,
+                                    bool route_changed) {
+  RunOrPost([this, config, audio_reserve, route_changed] {
+    // Install the new limits and clear old debt before a single reschedule.
+    // The first ICE selection can precede the first controller rate update.
+    if (route_changed) {
+      pacing_controller_.ResetPacingDebt();
+      pacing_controller_.SetMaxBurstSize(webrtc::PacingController::kMaxBurstSize);
+      max_hold_back_window_ = kDefaultMaxHoldBackWindow;
+    }
+    if (config) {
+      if (config->max_burst_size)
+        pacing_controller_.SetMaxBurstSize(*config->max_burst_size);
+      if (config->max_hold_back_window)
+        max_hold_back_window_ = std::max(webrtc::TimeDelta::Zero(),
+                                         *config->max_hold_back_window);
+      // Audio bypasses pacing but still needs airtime during a large IDR.
+      const auto total = config->data_rate();
+      const auto reserve = std::min(total * 0.5, audio_reserve);
+      const auto padding = config->pad_rate();
+      pacing_controller_.SetPacingRates(total - reserve,
+                                        padding - std::min(padding, reserve));
+    }
+    MaybeScheduleProcessPackets();
+  });
+}
+
 bool PacedSender::EnqueuePackets(
     std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> packets) {
   if (packets.empty()) return false;
-  return RunOrPost([this, packets = std::move(packets)]() mutable {
-    EnqueuePacketsOnQueue(std::move(packets));
-  });
+  size_t bytes = 0;
+  for (const auto& packet : packets) {
+    if (packet->packet_type() == webrtc::RtpPacketMediaType::kVideo)
+      bytes += packet->size();
+  }
+  if (bytes) {
+    std::lock_guard lock(stats_mutex_);
+    posted_video_bytes_ += bytes;
+  }
+  if (RunOrPost([this, bytes, packets = std::move(packets)]() mutable {
+        for (auto& packet : packets) EnqueuePacketOnQueue(std::move(packet));
+        transferred_video_bytes_ += bytes;
+        MaybeScheduleProcessPackets();
+      })) return true;
+  std::lock_guard lock(stats_mutex_);
+  posted_video_bytes_ -= bytes;
+  return false;
 }
 
 void PacedSender::EnqueuePacket(
@@ -524,30 +578,23 @@ void PacedSender::EnqueuePacket(
   });
 }
 
-void PacedSender::EnqueuePacketsOnQueue(
-    std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> packets) {
-  for (auto& packet : packets) {
-    EnqueuePacketOnQueue(std::move(packet));
-  }
-  MaybeScheduleProcessPackets();
-}
-
 void PacedSender::EnqueuePacketOnQueue(
     std::unique_ptr<webrtc::RtpPacketToSend> packet) {
   // Also discard retransmissions posted late by the history queue, including
   // after a quick pause/resume. They still carry the old capture timestamp.
   if (ShouldDropVideoPacket(*packet)) {
-    NotifyRtxDropped(*packet, VideoRtxDropReason(*packet));
+    NotifyPacketDiscarded(*packet, VideoRtxDropReason(*packet));
     return;
   }
   if (packet->packet_type() == webrtc::RtpPacketMediaType::kRetransmission) {
     std::optional<RtxDropReason> reason;
     if (!transport_ready_) reason = RtxDropReason::kNotReady;
+    else if (packet->rtx_cancelled()) reason = RtxDropReason::kSuperseded;
     else if (rtx_congested_) reason = RtxDropReason::kCongested;
     else if (RtxExpired(*packet)) reason = RtxDropReason::kExpired;
     else if (rtx_budget_bps_ == 0) reason = RtxDropReason::kBudget;
     if (reason) {
-      NotifyRtxDropped(*packet, *reason);
+      NotifyPacketDiscarded(*packet, *reason);
       return;
     }
   }
@@ -562,12 +609,7 @@ void PacedSender::EnqueuePacketOnQueue(
 
 void PacedSender::EnqueueReadyPacket(
     std::unique_ptr<webrtc::RtpPacketToSend> packet) {
-  packet->set_transport_sequence_number(transport_seq_++);
-  size_t packet_size = packet->payload_size() + packet->padding_size();
-  if (include_overhead_) {
-    packet_size += packet->headers_size();
-  }
-  packet_size_.Apply(1, packet_size);
+  packet_size_.Apply(1, pacing_controller_.PacketSize(*packet).bytes());
   if (!has_local_video_ &&
       packet->packet_type() == webrtc::RtpPacketMediaType::kVideo) {
     has_local_video_ = true;
@@ -578,6 +620,22 @@ void PacedSender::EnqueueReadyPacket(
     }
   }
   pacing_controller_.EnqueuePacket(std::move(packet));
+}
+
+void PacedSender::AbandonVideoFrame(uint32_t ssrc,
+                                   webrtc::Timestamp capture_time) {
+  RunOrPost([this, ssrc, capture_time] {
+    const auto stream = video_streams_.find(ssrc);
+    if (stream == video_streams_.end() ||
+        stream->second.keyframe_capture_time > capture_time)
+      return;
+    // The controller has already blocked dependent deltas. Retire the FEC
+    // block and reject late history callbacks until the replacement arrives.
+    OnKeyframeEnqueued(ssrc, capture_time + webrtc::TimeDelta::Micros(1));
+    RemovePacketsForSsrcOnQueue(ssrc);
+    if (auto rtx = GetRtxSsrcForMedia(ssrc)) RemovePacketsForSsrcOnQueue(*rtx);
+    MaybeProcessPackets(webrtc::Timestamp::MinusInfinity());
+  });
 }
 
 void PacedSender::RemovePacketsForSsrc(uint32_t ssrc) {
@@ -594,7 +652,7 @@ void PacedSender::RemovePacketsForSsrcOnQueue(uint32_t ssrc) {
       continue;
     }
     deferred_rtx_bytes_ -= it->packet->size() + 64;
-    NotifyRtxDropped(*it->packet, RtxDropReason::kQueueDiscard);
+    NotifyPacketDiscarded(*it->packet, RtxDropReason::kQueueDiscard);
     it = deferred_rtx_.erase(it);
   }
   pacing_controller_.RemovePacketsForSsrc(ssrc);
@@ -609,7 +667,6 @@ void PacedSender::SetAccountForAudioPackets(bool account_for_audio) {
 
 void PacedSender::SetIncludeOverhead() {
   RunOrPost([this] {
-    include_overhead_ = true;
     pacing_controller_.SetIncludeOverhead();
     MaybeProcessPackets(webrtc::Timestamp::MinusInfinity());
   });
@@ -643,23 +700,24 @@ std::optional<webrtc::Timestamp> PacedSender::FirstSentPacketTime() const {
 }
 
 webrtc::TimeDelta PacedSender::OldestPacketWaitTime() const {
-  webrtc::Timestamp oldest_packet = GetStats().oldest_packet_enqueue_time;
-  if (oldest_packet.IsInfinite()) {
-    return webrtc::TimeDelta::Zero();
-  }
+  return GetVideoBacklog().oldest;
+}
 
-  // (webrtc:9716): The clock is not always monotonic.
-  webrtc::Timestamp current = clock_->CurrentTime();
-  if (current < oldest_packet) {
-    return webrtc::TimeDelta::Zero();
-  }
-
-  return current - oldest_packet;
+PacedSender::VideoBacklog PacedSender::GetVideoBacklog() const {
+  const auto stats = GetStats();
+  const auto oldest = stats.oldest_packet_enqueue_time;
+  const auto wait = oldest.IsFinite()
+      ? std::max(webrtc::TimeDelta::Zero(), clock_->CurrentTime() - oldest)
+      : webrtc::TimeDelta::Zero();
+  return {wait, stats.expected_queue_time, stats.keyframe_ssrc, stats.pacing_rate,
+          stats.delta_waiting ? stats.queue_size : webrtc::DataSize::Zero()};
 }
 
 void PacedSender::OnStatsUpdated(const Stats& stats) {
   std::lock_guard<std::mutex> lock(stats_mutex_);
   current_stats_ = stats;
+  posted_video_bytes_ -= transferred_video_bytes_;
+  transferred_video_bytes_ = 0;
 }
 
 void PacedSender::MaybeScheduleProcessPackets() {
@@ -729,8 +787,8 @@ void PacedSender::MaybeProcessPackets(
   UpdateStats();
 
   if (!deferred_rtx_.empty())
-    next_send_time =
-        std::min(next_send_time, now + webrtc::TimeDelta::Millis(10));
+    next_send_time = std::min(
+        next_send_time, now + webrtc::TimeDelta::Millis(kRtxRetryIntervalMs));
 
   // Do not hold back in probing.
   webrtc::TimeDelta hold_back_window = webrtc::TimeDelta::Zero();
@@ -773,16 +831,42 @@ void PacedSender::MaybeProcessPackets(
 void PacedSender::UpdateStats() {
   Stats new_stats;
   new_stats.expected_queue_time = pacing_controller_.ExpectedQueueTime();
+  new_stats.pacing_rate = pacing_controller_.pacing_rate();
   new_stats.first_sent_packet_time = pacing_controller_.FirstSentPacketTime();
   new_stats.oldest_packet_enqueue_time =
       pacing_controller_.OldestPacketEnqueueTime();
   new_stats.queue_size = pacing_controller_.QueueSizeData();
+  // The first delta can already be queued behind a large keyframe. Sample
+  // the media queues here rather than inferring their contents from the
+  // last encoder callback on another thread.
+  if (!new_stats.queue_size.IsZero()) {
+    for (const auto& stream : video_streams_) {
+      if (pacing_controller_.HasKeyframePackets(stream.first)) {
+        new_stats.keyframe_ssrc = stream.first;
+        break;
+      }
+    }
+  }
+  // A single refresh or a train of repairs/padding is not evidence of
+  // ongoing application demand. Sample the packet types with the byte count.
+  const auto& counts = pacing_controller_.SizeInPacketsPerRtpPacketMediaType();
+  new_stats.delta_waiting = !new_stats.keyframe_ssrc &&
+      counts[static_cast<size_t>(webrtc::RtpPacketMediaType::kVideo)] > 0;
   OnStatsUpdated(new_stats);
 }
 
 PacedSender::Stats PacedSender::GetStats() const {
   std::lock_guard<std::mutex> lock(stats_mutex_);
-  return current_stats_;
+  auto stats = current_stats_;
+  if (posted_video_bytes_ && stats.pacing_rate.IsFinite() &&
+      !stats.pacing_rate.IsZero()) {
+    // Include the RTP bytes while the batch waits for the pacer thread.
+    // Only the pacer knows the precise transport overhead after enqueue.
+    const auto posted = webrtc::DataSize::Bytes(posted_video_bytes_);
+    stats.queue_size += posted;
+    stats.expected_queue_time += posted / stats.pacing_rate;
+  }
+  return stats;
 }
 
 /*----------------------------------------------------------------------------*/

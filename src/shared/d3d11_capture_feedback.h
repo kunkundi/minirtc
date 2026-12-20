@@ -14,6 +14,7 @@ namespace minirtc {
 
 inline constexpr UINT kAmdAdapterVendorId = 0x1002;
 inline constexpr UINT kIntelAdapterVendorId = 0x8086;
+inline constexpr UINT kNvidiaAdapterVendorId = 0x10de;
 
 inline bool UsesCaptureAdapterMft(UINT vendor_id) {
   return vendor_id == kAmdAdapterVendorId || vendor_id == kIntelAdapterVendorId;

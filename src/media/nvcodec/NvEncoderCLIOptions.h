@@ -194,10 +194,8 @@ class NvEncoderInitParam {
        << std::endl
        << "\tbitdepth     : "
        << ((pParams->encodeGUID == NV_ENC_CODEC_H264_GUID)
-               ? 0
-               : pParams->encodeConfig->encodeCodecConfig.hevcConfig
-                     .pixelBitDepthMinus8) +
-              8
+               ? pParams->encodeConfig->encodeCodecConfig.h264Config.outputBitDepth
+               : pParams->encodeConfig->encodeCodecConfig.hevcConfig.outputBitDepth)
        << std::endl
        << "\trc           : "
        << ConvertValueToString(vRcMode, szRcModeNames,
@@ -372,7 +370,8 @@ class NvEncoderInitParam {
     if (IsCodecHEVC()) {
       if (eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ||
           eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT) {
-        config.encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 = 2;
+        auto &hevc = config.encodeCodecConfig.hevcConfig;
+        hevc.inputBitDepth = hevc.outputBitDepth = NV_ENC_BIT_DEPTH_10;
       }
     }
 
@@ -845,8 +844,10 @@ class NvEncoderInitParam {
          << std::endl
          << "    chromaFormatIDC: "
          << pConfig->encodeCodecConfig.hevcConfig.chromaFormatIDC << std::endl
-         << "    pixelBitDepthMinus8: "
-         << pConfig->encodeCodecConfig.hevcConfig.pixelBitDepthMinus8
+         << "    inputBitDepth: "
+         << pConfig->encodeCodecConfig.hevcConfig.inputBitDepth << std::endl
+         << "    outputBitDepth: "
+         << pConfig->encodeCodecConfig.hevcConfig.outputBitDepth
          << std::endl
          << "    idrPeriod: " << pConfig->encodeCodecConfig.hevcConfig.idrPeriod
          << std::endl

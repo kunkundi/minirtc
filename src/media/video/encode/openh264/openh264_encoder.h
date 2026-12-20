@@ -40,6 +40,12 @@ class OpenH264Encoder : public MediaCodec {
 
   int SetTargetFrameRate(int frame_rate) override;
 
+  bool SupportsInputFrameRateUpdates() const override {
+    return desktop_realtime_rate_control_;
+  }
+  bool PrefersAdmissionFrameRate() const override { return true; }
+  int SetInputFrameRate(int frame_rate) override;
+
   int GetResolution(int* width, int* height) const override {
     if (seq_ == 0) {
       return -1;
@@ -50,10 +56,13 @@ class OpenH264Encoder : public MediaCodec {
     return 0;
   }
 
-  std::string GetEncoderName() const override { return "OpenH264 (H.264)"; }
+  std::string GetEncoderName() const override {
+    return temporal_layers_ == 2 ? "OpenH264 (H.264 L1T2)" : "OpenH264 (H.264)";
+  }
 
  private:
   int InitEncoderParams(int width, int height);
+  int SetExpectedFrameRate(int frame_rate);
   int ResetEncodeResolution(unsigned int width, unsigned int height);
 
   int Release();
@@ -67,6 +76,7 @@ class OpenH264Encoder : public MediaCodec {
   int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   int max_payload_size_ = 1150;
   int max_fps_ = 30;
+  int expected_fps_ = 30;
   bool desktop_realtime_rate_control_ = false;
   MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentTypeScreenContent;
   MiniRtcVideoDegradationPreference video_degradation_preference_ =
@@ -89,7 +99,7 @@ class OpenH264Encoder : public MediaCodec {
   size_t yuv420p_frame_capacity_ = 0;
   bool got_output = false;
   bool is_keyframe = false;
-  int temporal_ = 1;
+  int temporal_layers_ = 1;
   uint8_t* encoded_frame_ = nullptr;
   size_t encoded_frame_capacity_ = 0;
   size_t encoded_frame_size_ = 0;

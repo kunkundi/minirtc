@@ -62,7 +62,8 @@ class IceTransport {
                            std::vector<int>& audio_payload_types,
                            StartingBitrates starting_bitrates = {},
                            bool disable_receiver_padding_probing = false,
-                           bool desktop_realtime_rate_control = true);
+                           bool desktop_realtime_rate_control = true,
+                           bool experimental_svc = false);
 
   void SetDirectPolicy(const DirectIcePolicy& policy,
                        std::function<void(MiniRtcDirectError)> error) {
@@ -109,6 +110,9 @@ class IceTransport {
 
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
+  int VideoSourceFrameRateLimit();
+  int SetVideoLayerLimit(const char* stream_id, int max_spatial_id,
+                         int max_temporal_id);
   int SetVideoSendPaused(bool paused);
   int SetAudioSendPaused(bool paused);
   int UpdateVideoResolution(int width, int height);
@@ -148,6 +152,7 @@ class IceTransport {
   std::vector<rtp::PAYLOAD_TYPE> GetNegotiatedCapabilities();
 
  private:
+  void SetLocalAv1SvcCapabilities();
   int AppendLocalCapabilitiesToOffer();
   int AppendLocalCapabilitiesToAnswer();
   void AppendLocalSenderSsrcAttributes(bool include_video_rtx,
@@ -193,7 +198,8 @@ class IceTransport {
   void OnReceiveBuffer(NiceAgent* agent, guint stream_id, guint component_id,
                        guint size, gchar* buffer, gpointer user_ptr);
 
-  void OnDtlsHandshakeDone(gpointer user_ptr);
+  int OnDtlsHandshakeDone(gpointer user_ptr);
+  void MaybeReportSecureReady();
 
   bool ParseRtcpPacket(const uint8_t* buffer, size_t size,
                        RtcpPacketInfo* rtcp_packet_info);
@@ -212,7 +218,7 @@ class IceTransport {
                             RtcpPacketInfo* rtcp_packet_info);
 
   bool HandleCongestionControlFeedback(const RtcpCommonHeader& rtcp_block,
-                                       RtcpPacketInfo* rtcp_packet_info);
+                                       webrtc::Timestamp receive_time);
 
   bool HandleNack(const RtcpCommonHeader& rtcp_block,
                   RtcpPacketInfo* rtcp_packet_info);
@@ -222,6 +228,9 @@ class IceTransport {
 
  private:
   bool hardware_acceleration_ = false;
+  bool experimental_svc_ = false;
+  bool send_av1_svc_ = false;
+  bool receive_av1_svc_ = false;
   StartingBitrates starting_bitrates_;
   bool disable_receiver_padding_probing_ = false;
   bool desktop_realtime_rate_control_ = true;
@@ -320,10 +329,10 @@ class IceTransport {
  private:
   rtp::PAYLOAD_TYPE prefered_video_payload_type_;
   bool remote_capabilities_got_ = false;
-  rtp::PAYLOAD_TYPE remote_prefered_audio_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   rtp::PAYLOAD_TYPE remote_prefered_data_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   rtp::PAYLOAD_TYPE negotiated_video_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   rtp::PAYLOAD_TYPE negotiated_audio_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
+  std::atomic<bool> audio_red_negotiated_{false};
   rtp::PAYLOAD_TYPE negotiated_data_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   std::optional<uint8_t> video_abs_send_time_ext_id_;
   std::optional<uint8_t> video_abs_recv_time_ext_id_;

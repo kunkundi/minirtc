@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include "minirtc_types.h"
+
 namespace minirtc {
 
 inline constexpr int kDefaultMaxNetworkBitrateBps = 20'000'000;
@@ -17,8 +19,8 @@ inline constexpr int kMaxScreenEncoderBitrateBps = 150'000'000;
 inline constexpr int kMaxEncoderOvershootPercent = 50;
 
 struct StartingBitrates {
-  int direct_bps = 2'500'000;
-  int relay_bps = 1'500'000;
+  int direct_bps = MiniRtcDefaultStartBitrateBps;
+  int relay_bps = MiniRtcDefaultStartBitrateBps;
 
   static bool IsValid(int bps) {
     return bps >= 300'000 && bps <= kDefaultMaxNetworkBitrateBps;

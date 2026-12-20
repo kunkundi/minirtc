@@ -448,10 +448,11 @@ int NvDecoder::ReconfigureDecoder(CUVIDEOFORMAT *pVideoFormat) {
   }
 
   if (!bDecodeResChange && !m_bReconfigExtPPChange) {
-    // if the coded_width/coded_height hasn't changed but display resolution has
-    // changed, then need to update width/height for correct output without
-    // cropping. Example : 1920x1080 vs 1920x1088
-    if (bDisplayRectChange) {
+    if (bDisplayRectChange && !(m_cropRect.r && m_cropRect.b) &&
+        !(m_resizeDim.w && m_resizeDim.h)) {
+      // The mapped CUDA surface keeps its coded size, but the packed output
+      // buffers are allocated for the visible width and height.
+      ResetOutputFrames();
       m_nWidth =
           pVideoFormat->display_area.right - pVideoFormat->display_area.left;
       m_nLumaHeight =
@@ -461,7 +462,7 @@ int NvDecoder::ReconfigureDecoder(CUVIDEOFORMAT *pVideoFormat) {
       m_nNumChromaPlanes = GetChromaPlaneCount(m_eOutputFormat);
     }
 
-    // no need for reconfigureDecoder(). Just return
+    m_videoFormat = *pVideoFormat;
     return 1;
   }
 
@@ -566,6 +567,11 @@ int NvDecoder::setReconfigParams(const Rect *pCropRect, const Dim *pResizeDim) {
     }
   }
 
+  ResetOutputFrames();
+  return 1;
+}
+
+void NvDecoder::ResetOutputFrames() {
   // A sequence callback can arrive after the parser has already queued a
   // displayable frame from the previous sequence. Discard its counters before
   // freeing the backing buffers so Decode() cannot return a stale pointer from
@@ -590,8 +596,6 @@ int NvDecoder::setReconfigParams(const Rect *pCropRect, const Dim *pResizeDim) {
     }
     m_frameGeneration.erase(pFrame);
   }
-
-  return 1;
 }
 
 /* Return value from HandlePictureDecode() are interpreted as:

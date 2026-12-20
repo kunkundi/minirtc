@@ -26,7 +26,8 @@ class DataChannelSend : public MediaChannel,
   DataChannelSend(TaskQueue& data_queue, const std::string& channel_name,
                   std::shared_ptr<IceAgent> ice_agent,
                   std::shared_ptr<IOStatistics> ice_io_statistics,
-                  bool use_reliable = false);
+                  bool use_reliable = false,
+                  std::shared_ptr<BulkPacer> bulk_pacer = nullptr);
   virtual ~DataChannelSend();
 
  public:
@@ -61,6 +62,7 @@ class DataChannelSend : public MediaChannel,
   int32_t recent_min_rtt_ = 0;
   uint32_t rtt_window_start_ = 0;
   bool bulk_startup_ = true;
+  bool bulk_paused_ = false;
   void UpdateBulkRateLocked(uint32_t now, unsigned delivered);
   void FlushBulkLocked(uint32_t now);
   std::shared_ptr<PacedSender> paced_sender_ = nullptr;

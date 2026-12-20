@@ -39,6 +39,9 @@ class RawFrame : public VideoFrame {
   RawFrame& operator=(RawFrame&&) noexcept = default;
   ~RawFrame() = default;
 
+  void SetDetailRepeat(bool repeat) { detail_repeat_ = repeat; }
+  bool IsDetailRepeat() const { return detail_repeat_; }
+
   int64_t CapturedTimestamp() const { return captured_timestamp_us_; }
 
   void SetCapturedTimestamp(int64_t captured_timestamp_us) {
@@ -90,6 +93,7 @@ class RawFrame : public VideoFrame {
   }
 
  private:
+  bool detail_repeat_ = false;
   int64_t captured_timestamp_us_ = 0;
   NativeVideoFrameRef native_frame_;
 };

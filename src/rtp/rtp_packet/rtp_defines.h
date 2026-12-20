@@ -23,6 +23,7 @@ typedef enum {
   H264_FEC_REPAIR = 98,
   AV1 = 99,
   H265 = 101,  // 100 is reserved for H.265 padding probes.
+  SECONDARY_RTX = 125,
   H265_RTX = 126,
   OPUS = 111,
   RS_FEC = 122,
@@ -48,7 +49,11 @@ typedef struct {
   uint8_t nal_unit_type : 5;
 } FU_HEADER;
 
-typedef enum { UNKNOWN = 0, NALU = 1, FU_A = 28, FU_B = 29 } NAL_UNIT_TYPE;
+typedef enum { UNKNOWN = 0, NALU = 1, IDR = 5, FU_A = 28, FU_B = 29 } NAL_UNIT_TYPE;
+
+// MiniRTC's native AV1 framing uses the low bit on continuation packets
+// as a recovery hint. The N bit still only marks the first packet.
+constexpr uint8_t kAv1KeyFrameContinuation = 0x01;
 
 const int kVideoPayloadTypeFrequency = 90000;
 const int kAudioPayloadTypeFrequency = 48000;

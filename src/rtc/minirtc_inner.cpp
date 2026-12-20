@@ -417,6 +417,31 @@ int MiniRtcUpdateVideoBitrateLimit(MiniRtcPeerPtr* peer_ptr,
       std::string(remote_id, remote_id_size), max_bitrate_bps);
 }
 
+int MiniRtcGetVideoSourceFrameRateLimit(MiniRtcPeerPtr* peer_ptr,
+                                       const char* remote_id, size_t remote_id_size) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !remote_id || !remote_id_size)
+    return 0;
+  return peer_ptr->peer_connection->VideoSourceFrameRateLimit(
+      std::string(remote_id, remote_id_size));
+}
+
+int MiniRtcSetExperimentalSvc(MiniRtcPeerPtr* peer, bool enabled) {
+  if (!peer || !peer->peer_connection) return -1;
+  peer->peer_connection->SetExperimentalSvc(enabled);
+  return 0;
+}
+
+int MiniRtcSetVideoLayerLimit(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
+                             size_t remote_id_size, const char* stream_id,
+                             int max_spatial_id, int max_temporal_id) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !remote_id || !remote_id_size ||
+      !stream_id || !*stream_id || max_spatial_id < 0 || max_spatial_id > 1 ||
+      max_temporal_id < 0 || max_temporal_id > 1) return -1;
+  return peer_ptr->peer_connection->SetVideoLayerLimit(
+      std::string(remote_id, remote_id_size), stream_id, max_spatial_id,
+      max_temporal_id);
+}
+
 int MiniRtcSetVideoSendPaused(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
                               size_t remote_id_size, bool paused) {
   if (!peer_ptr || !peer_ptr->peer_connection || !remote_id || !remote_id_size)

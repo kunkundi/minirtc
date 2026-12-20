@@ -66,7 +66,8 @@ using nice_cb_gathering_done_t = void (*)(NiceAgent* agent, guint stream_id,
 using nice_cb_recv_t = void (*)(NiceAgent* agent, guint stream_id,
                                 guint component_id, guint size, gchar* buffer,
                                 gpointer data);
-using nice_cb_dtls_done_t = void (*)(gpointer data);
+// Return zero on success or the SRTP setup error to fail this transport.
+using nice_cb_dtls_done_t = int (*)(gpointer data);
 
 typedef struct {
   void* user_ptr_1_;
@@ -228,6 +229,8 @@ class IceAgent {
   // hanging in CONNECTED forever, so the deadline fails it instead.
   static constexpr int64_t kDtlsHandshakeTimeoutMs = 20000;
   DtlsHandshakeTimer dtls_timer_;
+  gint64 dtls_rtt_us_ = 0;
+  std::atomic<bool> relay_retry_enabled_{false};
   void FailDtlsHandshake(
       MiniRtcDirectError error = MiniRtcDirectDtlsHandshakeFailed);
   std::atomic<bool> remote_standard_srtp_key_layout_{false};
@@ -294,6 +297,7 @@ class IceAgent {
 
   void GenerateDtlsCertificate(int days_valid = 365 * 30);
   std::string ComputeFingerprint(X509* cert);
+  bool CanRetryRelay() const;
   bool ShouldUseDtls() const;
 
   std::mutex dtls_mutex_;

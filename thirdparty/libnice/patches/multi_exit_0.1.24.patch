@@ -1,0 +1,171 @@
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -841,6 +841,110 @@
+   return pair;
+ }
+
++/* Compare only real UDP srflx candidates from the same remote socket.
++ * Never let an inferred port, another interface or a lower ICE priority
++ * displace the first pair. A missing related address is not a socket ID. */
++static gboolean
++priv_is_exit_pair (const CandidateCheckPair *p)
++{
++  const NiceCandidate *r = p->remote;
++  guint32 ip;
++
++  if (p->local->type != NICE_CANDIDATE_TYPE_HOST ||
++      p->local->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
++      ((NiceCandidateImpl *) p->local)->punch_internal ||
++      r->type != NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
++      r->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
++      g_str_has_prefix (r->foundation, "px-") ||
++      nice_address_ip_version (&r->addr) != 4 ||
++      !nice_address_get_port (&r->addr) || nice_address_is_private (&r->addr) ||
++      nice_address_ip_version (&r->base_addr) != 4 ||
++      !nice_address_get_port (&r->base_addr) ||
++      !r->base_addr.s.ip4.sin_addr.s_addr)
++    return FALSE;
++
++  /* Exclude shared, special-use, benchmark and non-unicast ranges too. */
++  ip = g_ntohl (r->addr.s.ip4.sin_addr.s_addr);
++  return (ip >> 24) != 0 && (ip >> 24) < 224 &&
++      (ip & 0xffc00000u) != 0x64400000u && /* 100.64/10 */
++      (ip & 0xffffff00u) != 0xc0000000u && /* 192.0.0/24 */
++      (ip & 0xfffe0000u) != 0xc6120000u;   /* 198.18/15 */
++}
++
++static gboolean
++priv_same_exit_group (const CandidateCheckPair *first, const CandidateCheckPair *p)
++{
++  return p->component_id == first->component_id && p->local == first->local &&
++      p->priority == first->priority && priv_is_exit_pair (p) &&
++      nice_address_equal (&first->remote->base_addr, &p->remote->base_addr);
++}
++
++static gboolean
++priv_is_ordinary_exit_slot (const CandidateCheckPair *p)
++{
++  return p->state == NICE_CHECK_WAITING && !p->direct_recheck &&
++      !p->nominated && !p->valid && !p->use_candidate_on_next_check &&
++      !p->mark_nominated_on_response_arrival && !p->stun_transactions &&
++      !p->discovered_pair && !p->succeeded_pair && !p->upgrade_events;
++}
++
++/* Count checks already started on each IP, not the number of ports it
++ * advertised. This also gives late trickle candidates a turn. Ties retain
++ * checklist order. No extra checks, unfreezing or per-session state. */
++static CandidateCheckPair *
++priv_interleave_exit_checks (NiceAgent *agent, NiceStream *stream,
++    NiceComponent *component, CandidateCheckPair *first, gboolean preferred)
++{
++  struct {
++    guint32 ip;
++    guint checked;
++    CandidateCheckPair *waiting;
++  } exits[32]; /* Eight STUN servers, at most four addresses per server. */
++  guint count = 0, n, best = 0;
++  GSList *i;
++
++  if (!component || preferred || agent->force_relay || agent->reliable ||
++      agent->compatibility != NICE_COMPATIBILITY_RFC5245 ||
++      agent->direct_peer_ip || agent->proxy_type != NICE_PROXY_TYPE_NONE ||
++      !priv_is_ordinary_exit_slot (first) || !priv_is_exit_pair (first))
++    return first;
++
++  for (i = stream->conncheck_list; i; i = i->next) {
++    CandidateCheckPair *p = i->data;
++    guint32 ip;
++
++    if (!priv_same_exit_group (first, p) || p->state == NICE_CHECK_FROZEN ||
++        p->direct_recheck)
++      continue;
++    ip = p->remote->addr.s.ip4.sin_addr.s_addr;
++    for (n = 0; n < count; n++)
++      if (exits[n].ip == ip)
++        break;
++    if (n == count) {
++      if (count == G_N_ELEMENTS (exits))
++        return first;
++      exits[n].ip = ip;
++      exits[n].checked = 0;
++      exits[n].waiting = NULL;
++      count++;
++    }
++    if (p->state != NICE_CHECK_WAITING)
++      exits[n].checked++;
++    else if (!exits[n].waiting && priv_is_ordinary_exit_slot (p))
++      exits[n].waiting = p;
++    if (p == first)
++      best = n;
++  }
++  for (n = 0; n < count; n++)
++    if (exits[n].waiting && exits[n].checked < exits[best].checked)
++      best = n;
++  if (count > 1 && exits[best].ip != first->remote->addr.s.ip4.sin_addr.s_addr) {
++    nice_debug ("Agent %p : interleaved UDP check across %u exits", agent, count);
++    return exits[best].waiting;
++  }
++  return first;
++}
++
+ static gboolean
+ priv_conn_check_ordinary_check (NiceAgent *agent, NiceStream *stream)
+ {
+@@ -871,4 +975,6 @@
+         component && !used && component->path_check_used);
++    pair = priv_interleave_exit_checks (agent, stream, component,
++        pair, component && !used && component->path_check_used);
+     stun_sent = priv_conn_check_initiate (agent, pair);
+     priv_print_conn_check_lists (agent, G_STRFUNC,
+         ", initiated an ordinary connection check");
+@@ -1079,6 +1185,7 @@
+   NiceStream *stream;
+   NiceComponent *component;
+   GSList *i;
++  CandidateCheckPair *first = NULL;
+   guint count = 0, pass;
+   gint64 now = g_get_monotonic_time ();
+
+@@ -1096,6 +1203,7 @@
+   /* Prefer previously responsive pairs and reflexive addresses over
+    * unrelated private host addresses. Never revive a guessed port. */
+   for (pass = 0; pass < 3 && count < 2; pass++) {
++    CandidateCheckPair *deferred = NULL;
+     for (i = stream->conncheck_list; i && count < 2; i = i->next) {
+       CandidateCheckPair *p = i->data;
+       NiceCandidateImpl *local = (NiceCandidateImpl *) p->local;
+@@ -1114,10 +1222,33 @@
+
+       rank = (p->upgrade_events || p->discovered_pair) ? 0 :
+           (p->remote->type == NICE_CANDIDATE_TYPE_HOST ? 2 : 1);
+-      if (rank != pass || !nice_interfaces_get_if_index_by_addr (&p->local->addr))
++      if (rank != pass)
+         continue;
++      /* Replace a duplicate second exit only within this rank, socket
++       * and priority. Keep it if no equally eligible alternative exists. */
++      if (deferred && (!priv_same_exit_group (first, p) ||
++          nice_address_equal_no_port (&first->remote->addr, &p->remote->addr)))
++        continue;
++      if (!nice_interfaces_get_if_index_by_addr (&p->local->addr))
++        continue;
++      if (!first)
++        first = p;
++      else if (!deferred && agent->proxy_type == NICE_PROXY_TYPE_NONE &&
++          !agent->direct_peer_ip && priv_is_exit_pair (first) &&
++          priv_same_exit_group (first, p) &&
++          nice_address_equal_no_port (&first->remote->addr, &p->remote->addr)) {
++        deferred = p;
++        continue;
++      }
++      if (deferred)
++        nice_debug ("Agent %p : rechecking a second UDP exit", agent);
+       priv_retry_direct_pair (agent, p);
+       p->direct_recheck = TRUE;
++      count++;
++    }
++    if (deferred && count < 2) {
++      priv_retry_direct_pair (agent, deferred);
++      deferred->direct_recheck = TRUE;
+       count++;
+     }
+   }

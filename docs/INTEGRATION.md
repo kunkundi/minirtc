@@ -69,7 +69,7 @@ AV1 发送端设置 `params.av1_encoding = true`，添加视频流后提交 NV12
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `MINIRTC_ENABLE_AOM` | `false` | 构建可选 libaom 后端，不改变工厂的默认选择 |
+| `MINIRTC_ENABLE_AOM` | `false` | 使用 libaom 发送 [AV1 双空间层视频](#video-layers)，接收端无需开启 |
 | `USE_CUDA` | `false` | 在支持的平台编入 NVIDIA 编解码后端 |
 | `CUDA_DIR` | 空，自动检测 | 优先显式配置，再检查 `CUDA_PATH` / `CUDA_HOME` 及常见安装路径 |
 | `MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES` | `false` | 是否允许从 VPN / TUN 等虚拟接口收集 ICE 候选 |
@@ -125,8 +125,8 @@ MiniRtcParams MakeParams(const char* login_identity,
   params.native_video_output = false;
   params.av1_encoding = false;
   params.turn_mode = MiniRtcTurnAutoUdpTcp;
-  params.direct_start_bitrate_bps = 2500000;
-  params.relay_start_bitrate_bps = 1500000;
+  params.direct_start_bitrate_bps = 300000;
+  params.relay_start_bitrate_bps = 300000;
   params.disable_receiver_padding_probing = true;
   params.enable_srtp = true;
   params.video_content_type = MiniRtcVideoContentTypeScreenContent;
@@ -145,7 +145,7 @@ MiniRtcParams MakeParams(const char* login_identity,
 
 `signal_server_ip` 支持主机名、IP、主机与路径，以及 `wss://` / `https://` URL。地址中显式指定的端口优先于 `signal_server_port`。可通过 `MiniRtcParseSignalServerAddress` 校验并拆分地址。示例端口 `9099` 由应用填写。
 
-`direct_start_bitrate_bps` 和 `relay_start_bitrate_bps` 设置本机原生媒体发送端的直连、中继起始带宽估计，单位为 bps，范围为 300000–20000000。字段为零或超出范围时分别使用 2500000 和 1500000；创建后的连接仍根据网络反馈调整带宽。`use_cfg_file=true` 时，`MiniRtcInit` 从 INI 的 `[bandwidth]` 节读取同名键，缺失或非法值使用默认值。扩展后的 `MiniRtcParams` 需要应用与库一起重新编译。
+`direct_start_bitrate_bps` 和 `relay_start_bitrate_bps` 设置本机原生媒体发送端的直连、中继起始带宽估计，单位为 bps，范围为 300000–20000000。字段为零或超出范围时均使用 300000 bps。连接后，发送端根据探测结果和网络反馈调整码率。`use_cfg_file=true` 时，`MiniRtcInit` 从 INI 的 `[bandwidth]` 节读取同名键，缺失或非法值使用默认值。扩展后的 `MiniRtcParams` 需要应用与库一起重新编译。
 
 `disable_receiver_padding_probing` 默认为 `false`，保留接收端填充探测。设为 `true` 时，每条原生连接在首个本地视频 RTP 包进入发送队列前不发送填充探测包；收到远端视频、发送音频或应用数据不会解除限制。本地视频开始发送后保留正常探测及静态画面时的 ALR 带宽恢复，视频暂停仍由暂停接口控制。该选项同时适用于直连和中继，不影响浏览器 WebRTC。INI 模式读取 `[bandwidth]` 下的同名布尔键，缺失或非法值为 `false`；创建连接后修改参数不影响已有连接。
 
@@ -233,6 +233,41 @@ int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
 
 `video_frame_rate` 初始配置支持 30、60、120 和 144 fps，其他值归一化为 60。会话中的 `MiniRtcUpdateVideoSettings` 还支持 15 fps。降级策略可选 `MaintainFrameRate`、`MaintainResolution`、`Balanced`。应用仍负责按合适的频率提交采集帧。
 
+<a id="video-layers"></a>
+
+### 原生连接的可伸缩视频编码（SVC）
+
+SVC 是实验性功能，默认关闭。关闭时，本端使用 `L1T1` 发送视频，也不声明 AV1 空间分层的收发能力。带宽自适应仍可调整码率、帧率和分辨率。
+
+如需测试，在创建 Peer 后、开始协商前调用 `MiniRtcSetExperimentalSvc(peer, true)`。传入 `false` 可关闭。设置只影响该 Peer 后续协商的原生连接，已有连接保持原设置。使用 INI 初始化 ID 连接时，可在 `[video encoding]` 中设置 `experimental_svc = true`，显式配置的值在初始化时优先。IP 直连使用上述 API。
+
+时域分层仅需发送端开启。AV1 空间分层需要双方开启，且发送端须编入 libaom。`MiniRtcSetVideoLayerLimit` 只限制已启用的层，不能开启 SVC。
+
+层号从 0 开始。每路视频使用一个 SSRC，同一采集时刻的所有空间层共用一个 RTP 时间戳。发送端在分配 RTP 序号和生成纠错包之前过滤时域增强帧。发送队列积压时可暂时只发 T0，队列恢复后再发 T1。关键帧始终属于 T0。
+
+| 模式 | 编码器 | 切层行为 |
+| --- | --- | --- |
+| `L1T2` | OpenH264、NVENC H.264 / H.265 / AV1、Android MediaCodec H.264 | 保持分辨率，T0 通常保留约一半帧率 |
+| `L1T2` | Windows Media Foundation、AMD AMF、macOS 11.3+ 低延迟 VideoToolbox 的 H.264 / H.265 | 支持时请求两个时域层。只过滤码流或编码器明确标识的非参考帧 |
+| `L1T2` | SVT-AV1 | 将低延迟编码的所有参考帧归入 T0，只有高层非参考帧归入 T1。默认构建即可使用 |
+| `L1T2` | Windows Media Foundation、AMD AMF、Android MediaCodec 的 AV1 | 请求两个时域层。仅当单帧码流明确不更新任何参考槽时，才允许过滤该帧。无法确认时保留原帧 |
+| `L2T2` | 启用 `MINIRTC_ENABLE_AOM` 的 libaom AV1 | S0 宽高约为输入的一半，S1 为完整尺寸。码率降低时暂停 S1，恢复时从当前 S0 的基础时域帧重建 S1 的参考关系，无需额外关键帧。输入短边小于 180 像素时使用 `L1T2` |
+
+[NVENC 13.0](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/) 分别查询 H.264、H.265 和 AV1 的时域 SVC 能力。开启 SVC 且设备支持至少两层时请求 L1T2。驱动拒绝该配置时，编码器会按单层重试。Windows 上直连 NVENC 无法启用 H.265 分层时，还会尝试 Media Foundation。仅在码流中检测到可独立丢弃的帧后，统计中的 `video_encoder` 才会标出 NVENC 的 L1T2 模式。
+
+部分 Intel AV1 驱动在调整码率时会额外产生关键帧，也可能在接受新码率后异步报错。Media Foundation 编码器会按当前码率重新打开并重试该帧。若启动即报错或同一会话再次报错，重试时不再请求分层。
+
+AV1 双空间层按方向协商。发送方声明 `a=x-minirtc-av1-svc-send:L2T2`，接收方声明 `a=x-minirtc-av1-svc-recv:L2T2`。该方向协商成功后用 dav1d 解码，应用应按每帧实际宽高显示。旧版对端保留单一分辨率，发送端仍可过滤 SVT-AV1 的非参考帧。浏览器连接不使用这些私有属性。
+
+连接建立后，调用 `MiniRtcSetVideoLayerLimit` 限制发往指定对端的一路视频。最后两个参数依次是最高空间层和最高时域层，均可取 0 或 1。将 `display` 换成注册的发送流 ID。
+
+```c
+// 只允许基础层。使用 (0, 1) 可在低分辨率下保留两个时域层。
+int result = MiniRtcSetVideoLayerLimit(peer, remote_id, remote_id_size, "display", 0, 0);
+```
+
+传入 `(1, 1)` 恢复默认的自动选择。返回 0 表示已记录上限，后续帧仍受编码器能力和可用码率约束。单层编码器继续发送基础层。参数无效、对端或发送流不存在、传输方式不支持时返回 -1。
+
 <a id="video-bitrate"></a>
 
 ### 估算视频码率
@@ -249,7 +284,9 @@ MiniRtcVideoBitrateEstimate EstimateScreenVideo(void) {
 }
 ```
 
-结果单位为 bit/s。`recommended_bps` 是建议视频载荷码率，`maximum_bps` 是该内容的码率上限。屏幕共享按帧率缩放，最高按 144 fps 估算。相机视频使用 `MiniRtcVideoContentTypeRealtimeVideo`，按分辨率估算，`maximum_bps` 为 0 表示由传输层分配带宽。两个字段同时为 0 表示参数无效。
+结果单位为 bit/s。`recommended_bps` 是建议视频载荷码率，`maximum_bps` 是该内容的码率上限。屏幕共享按像素总数和帧率连续估算，最低按 320×180 的像素数计算，最高按 144 fps 计算。相机视频使用 `MiniRtcVideoContentTypeRealtimeVideo`，按分辨率估算，`maximum_bps` 为 0 表示由传输层分配带宽。两个字段同时为 0 表示参数无效。
+
+同样是 60 fps，1080p 的建议值和上限分别为 17 和 20 Mbps，4K（3840×2160）为 50 和 64 Mbps。其他尺寸按实际像素数计算。原生连接的平衡模式还会按流统计近期增量帧的大小，结合编码器量化参数（QP）和队列状态调整可用分辨率。此反馈只影响运行时选择，不改变查询结果。
 
 从旧版 `screen_bitrate.h` 迁移时，改为包含 `<minirtc.h>` 并链接新版 MiniRTC。查询仅返回视频载荷估值，不测量带宽。应用调用 `MiniRtcUpdateVideoBitrateLimit` 设置每个远端的总视频预算时，需自行考虑多路视频、协议和重传冗余开销。
 

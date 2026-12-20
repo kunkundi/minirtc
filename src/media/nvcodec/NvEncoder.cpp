@@ -63,17 +63,6 @@ NvEncoder::NvEncoder(NV_ENC_DEVICE_TYPE eDeviceType, void *pDevice,
 }
 
 void NvEncoder::LoadNvEncApi() {
-  uint32_t version = 0;
-  uint32_t currentVersion =
-      (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
-  NVENC_API_CALL(NvEncodeAPIGetMaxSupportedVersion_ld(&version));
-  if (currentVersion > version) {
-    NVENC_THROW_ERROR(
-        "Current Driver Version does not support this NvEncodeAPI version, "
-        "please upgrade driver",
-        NV_ENC_ERR_INVALID_VERSION);
-  }
-
   m_nvenc = {NV_ENCODE_API_FUNCTION_LIST_VER};
   NVENC_API_CALL(NvEncodeAPICreateInstance_ld(&m_nvenc));
 }
@@ -126,30 +115,21 @@ void NvEncoder::CreateDefaultEncoderParams(
   }
 #endif
 
-  NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER,
-                                       {NV_ENC_CONFIG_VER}};
-  m_nvenc.nvEncGetEncodePresetConfig(m_hEncoder, codecGuid, presetGuid,
-                                     &presetConfig);
-  memcpy(pIntializeParams->encodeConfig, &presetConfig.presetCfg,
-         sizeof(NV_ENC_CONFIG));
-  pIntializeParams->encodeConfig->frameIntervalP = 1;
-  pIntializeParams->encodeConfig->gopLength = NVENC_INFINITE_GOPLENGTH;
-
-  pIntializeParams->encodeConfig->rcParams.rateControlMode =
-      NV_ENC_PARAMS_RC_CONSTQP;
-
   if (!m_bMotionEstimationOnly) {
     pIntializeParams->tuningInfo = tuningInfo;
-    NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER,
-                                         {NV_ENC_CONFIG_VER}};
-    m_nvenc.nvEncGetEncodePresetConfigEx(m_hEncoder, codecGuid, presetGuid,
-                                         tuningInfo, &presetConfig);
-    memcpy(pIntializeParams->encodeConfig, &presetConfig.presetCfg,
-           sizeof(NV_ENC_CONFIG));
+    // NVENC 13 inserted a reserved word ahead of presetCfg. Initialize
+    // both versions by name and leave the reserved fields zeroed.
+    NV_ENC_PRESET_CONFIG presetConfig{};
+    presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+    presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+    NVENC_API_CALL(m_nvenc.nvEncGetEncodePresetConfigEx(
+        m_hEncoder, codecGuid, presetGuid, tuningInfo, &presetConfig));
+    *pEncodeConfig = presetConfig.presetCfg;
   } else {
-    m_encodeConfig.version = NV_ENC_CONFIG_VER;
-    m_encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
-    m_encodeConfig.rcParams.constQP = {28, 31, 25};
+    pEncodeConfig->frameIntervalP = 1;
+    pEncodeConfig->gopLength = NVENC_INFINITE_GOPLENGTH;
+    pEncodeConfig->rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
+    pEncodeConfig->rcParams.constQP = {28, 31, 25};
   }
 
   if (pIntializeParams->encodeGUID == NV_ENC_CODEC_H264_GUID) {
@@ -161,12 +141,12 @@ void NvEncoder::CreateDefaultEncoderParams(
     pIntializeParams->encodeConfig->encodeCodecConfig.h264Config.idrPeriod =
         pIntializeParams->encodeConfig->gopLength;
   } else if (pIntializeParams->encodeGUID == NV_ENC_CODEC_HEVC_GUID) {
-    pIntializeParams->encodeConfig->encodeCodecConfig.hevcConfig
-        .pixelBitDepthMinus8 =
+    auto &hevc = pEncodeConfig->encodeCodecConfig.hevcConfig;
+    hevc.inputBitDepth = hevc.outputBitDepth =
         (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ||
          m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT)
-            ? 2
-            : 0;
+            ? NV_ENC_BIT_DEPTH_10
+            : NV_ENC_BIT_DEPTH_8;
     if (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444 ||
         m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT) {
       pIntializeParams->encodeConfig->encodeCodecConfig.hevcConfig
@@ -228,8 +208,9 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS *pEncoderParams) {
          m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT)
             ? true
             : false;
-    if (yuv10BitFormat && pEncoderParams->encodeConfig->encodeCodecConfig
-                                  .hevcConfig.pixelBitDepthMinus8 != 2) {
+    if (yuv10BitFormat && pEncoderParams->encodeConfig &&
+        pEncoderParams->encodeConfig->encodeCodecConfig.hevcConfig.inputBitDepth !=
+            NV_ENC_BIT_DEPTH_10) {
       NVENC_THROW_ERROR("Invalid PixelBitdepth", NV_ENC_ERR_INVALID_PARAM);
     }
 
@@ -249,13 +230,14 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS *pEncoderParams) {
            sizeof(m_encodeConfig));
     m_encodeConfig.version = NV_ENC_CONFIG_VER;
   } else {
-    NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER,
-                                         {NV_ENC_CONFIG_VER}};
     if (!m_bMotionEstimationOnly) {
-      m_nvenc.nvEncGetEncodePresetConfigEx(
+      NV_ENC_PRESET_CONFIG presetConfig{};
+      presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+      presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+      NVENC_API_CALL(m_nvenc.nvEncGetEncodePresetConfigEx(
           m_hEncoder, pEncoderParams->encodeGUID, pEncoderParams->presetGUID,
-          pEncoderParams->tuningInfo, &presetConfig);
-      memcpy(&m_encodeConfig, &presetConfig.presetCfg, sizeof(NV_ENC_CONFIG));
+          pEncoderParams->tuningInfo, &presetConfig));
+      m_encodeConfig = presetConfig.presetCfg;
     } else {
       m_encodeConfig.version = NV_ENC_CONFIG_VER;
       m_encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
@@ -264,8 +246,13 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS *pEncoderParams) {
   }
   m_initializeParams.encodeConfig = &m_encodeConfig;
 
-  NVENC_API_CALL(
-      m_nvenc.nvEncInitializeEncoder(m_hEncoder, &m_initializeParams));
+  const NVENCSTATUS status =
+      m_nvenc.nvEncInitializeEncoder(m_hEncoder, &m_initializeParams);
+  if (status != NV_ENC_SUCCESS) {
+    const char *reason = m_nvenc.nvEncGetLastErrorString(m_hEncoder);
+    NVENC_THROW_ERROR(reason && *reason ? reason : "nvEncInitializeEncoder failed",
+                      status);
+  }
 
   m_bEncoderInitialized = true;
   m_nWidth = m_initializeParams.encodeWidth;

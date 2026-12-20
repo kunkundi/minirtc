@@ -31,6 +31,9 @@ class AudioChannelSend : public MediaChannel {
                   std::shared_ptr<PacedSender> packet_sender) override;
   void Destroy() override;
   void SetSendPaused(bool paused) override;
+  void SetRedDistance(int slots) {
+    if (rtp_audio_sender_) rtp_audio_sender_->SetRedDistance(slots);
+  }
 
   void SetAbsoluteSendTimeExtensionId(
       std::optional<uint8_t> extension_id) override;

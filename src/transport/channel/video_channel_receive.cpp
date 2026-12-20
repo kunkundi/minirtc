@@ -23,11 +23,13 @@ VideoChannelReceive::VideoChannelReceive(
 
 VideoChannelReceive::~VideoChannelReceive() {}
 
-void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
+void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type,
+                                     rtp::PAYLOAD_TYPE rtx_pt,
+                                     std::shared_ptr<VideoFeedback> feedback) {
   rtp_video_receiver_ =
-      std::make_unique<RtpVideoReceiver>(clock_, ice_io_statistics_);
+      std::make_unique<RtpVideoReceiver>(clock_, ice_io_statistics_, std::move(feedback));
   rtp_video_receiver_->SetLogContext(channel_name_);
-  rtp_video_receiver_->SetMediaConfig(ssrc_, rtx_ssrc_, payload_type);
+  rtp_video_receiver_->SetMediaConfig(ssrc_, rtx_ssrc_, payload_type, rtx_pt);
   rtp_video_receiver_->SetFecEnabled(fec_enabled_);
   rtp_video_receiver_->SetAbsoluteSendTimeExtensionId(
       abs_send_time_ext_id_);
@@ -37,25 +39,20 @@ void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
       });
   rtp_video_receiver_->SetFrameAdmissionFunc(frame_admission_);
 
-  rtp_video_receiver_->SetSendDataFunc([this](const char* data,
-                                              size_t size) -> int {
-    if (!ice_agent_) {
-      LOG_ERROR("ice_agent_ is nullptr");
-      return -1;
-    }
-
-    auto ice_state = ice_agent_->GetIceState();
-
-    if (ICE_STATE_NULLPTR == ice_state || ICE_STATE_DESTROYED == ice_state) {
-      LOG_ERROR("Ice is not connected, state = [{}]", (int)ice_state);
-      return -2;
-    }
-
-    ice_io_statistics_->UpdateVideoOutboundBytes((uint32_t)size);
-    return ice_agent_->Send(data, size);
-  });
-
+  rtp_video_receiver_->SetSendDataFunc(RtcpSendFunction());
   rtp_video_receiver_->Start();
+}
+
+std::function<int(const char*, size_t)> VideoChannelReceive::RtcpSendFunction() const {
+  // A connection-level callback must outlive individual screen receivers.
+  return [agent = ice_agent_, stats = ice_io_statistics_](const char* data, size_t size) {
+    if (!agent) return -1;
+    const auto state = agent->GetIceState();
+    if (state == ICE_STATE_NULLPTR || state == ICE_STATE_DESTROYED) return -2;
+    const int result = agent->Send(data, size);
+    if (result >= 0 && stats) stats->UpdateVideoOutboundBytes(uint32_t(size));
+    return result;
+  };
 }
 
 void VideoChannelReceive::SetAbsoluteSendTimeExtensionId(
@@ -82,6 +79,12 @@ void VideoChannelReceive::Destroy() {
 }
 
 int VideoChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
+  if (!clock_) return -1;
+  return OnVideoPacket(data, size, webrtc::Timestamp::Micros(clock_->CurrentTimeUs()));
+}
+
+int VideoChannelReceive::OnVideoPacket(const char* data, size_t size,
+                                       webrtc::Timestamp arrival) {
   if (rtp_video_receiver_) {
     if (size < kFixedHeaderSize) {
       LOG_ERROR("Received RTP packet is too small, size={}", size);
@@ -91,7 +94,7 @@ int VideoChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
     if (!rtp_packet.Build((uint8_t*)data, (uint32_t)size)) {
       return -1;
     }
-    rtp_video_receiver_->InsertRtpPacket(rtp_packet);
+    rtp_video_receiver_->InsertRtpPacket(rtp_packet, arrival);
   }
 
   return 0;
