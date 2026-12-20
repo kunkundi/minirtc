@@ -39,6 +39,8 @@ class RtcpReportBlock {
     extended_high_seq_num_ = ext_highest_seq_num;
   }
   void SetJitter(uint32_t jitter) { jitter_ = jitter; }
+  // Optional single-source RR trailer. Not part of the 24-byte block.
+  void SetProfileExtension(uint32_t word) { profile_extension_ = word; }
   void SetLastSr(uint32_t last_sr) { last_sr_ = last_sr; }
   void SetDelayLastSr(uint32_t delay_last_sr) {
     delay_since_last_sr_ = delay_last_sr;
@@ -58,6 +60,7 @@ class RtcpReportBlock {
   int32_t CumulativeLost() const { return cumulative_lost_; }
   uint32_t ExtendedHighSeqNum() const { return extended_high_seq_num_; }
   uint32_t Jitter() const { return jitter_; }
+  uint32_t ProfileExtension() const { return profile_extension_; }
   uint32_t LastSr() const { return last_sr_; }
   uint32_t DelaySinceLastSr() const { return delay_since_last_sr_; }
   bool HasRtt() const { return num_rtts_ != 0; }
@@ -70,6 +73,7 @@ class RtcpReportBlock {
   int32_t cumulative_lost_;  // Signed 24-bit value
   uint32_t extended_high_seq_num_;  // 32 bits
   uint32_t jitter_;                 // 32 bits
+  uint32_t profile_extension_ = 0;
   uint32_t last_sr_;                // 32 bits
   uint32_t delay_since_last_sr_;    // 32 bits, units of 1/65536 seconds
 

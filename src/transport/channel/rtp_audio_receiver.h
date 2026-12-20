@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 
 #include "clock/system_clock.h"
 #include "io_statistics.h"
@@ -23,7 +24,8 @@ class RtpAudioReceiver {
  public:
   RtpAudioReceiver();
   RtpAudioReceiver(uint32_t remote_ssrc, std::shared_ptr<SystemClock> clock,
-                   std::shared_ptr<IOStatistics> io_statistics);
+                   std::shared_ptr<IOStatistics> io_statistics,
+                   bool red_enabled = false);
   ~RtpAudioReceiver();
 
  public:
@@ -32,7 +34,7 @@ class RtpAudioReceiver {
   void SetSendDataFunc(std::function<int(const char*, size_t)> data_send_func);
 
   void SetOnReceiveData(
-      std::function<void(const char*, size_t, uint16_t, uint32_t)>
+      std::function<void(const char*, size_t, uint16_t, uint32_t, int)>
           on_receive_data) {
     on_receive_data_ = on_receive_data;
   }
@@ -42,13 +44,12 @@ class RtpAudioReceiver {
   void OnSenderReport(const SenderReport& sender_report);
 
  private:
-  bool CheckIsTimeSendRR();
-  int SendRtcpRR(ReceiverReport& rtcp_rr);
+  void UpdateReceiverReport(uint16_t sequence, uint32_t timestamp,
+                            int64_t now_us);
 
  private:
-  std::function<void(const char*, size_t, uint16_t, uint32_t)>
+  std::function<void(const char*, size_t, uint16_t, uint32_t, int)>
       on_receive_data_ = nullptr;
-  uint32_t last_complete_frame_ts_ = 0;
 
  private:
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;
@@ -58,15 +59,21 @@ class RtpAudioReceiver {
   uint32_t last_recv_bytes_ = 0;
   uint32_t total_rtp_payload_recv_ = 0;
   uint32_t total_rtp_packets_recv_ = 0;
-  uint32_t last_send_rtcp_rr_packet_ts_ = 0;
   std::function<int(const char*, size_t)> data_send_func_ = nullptr;
 
   uint32_t ssrc_ = 0;
   uint32_t remote_ssrc_ = 0;
 
+  const bool red_enabled_ = false;
+  std::mutex report_mutex_;
+  uint64_t received_mask_ = 0;
+  uint64_t highest_ = 0, reported_highest_ = 0;
+  int64_t lost_ = 0, reported_lost_ = 0;
+  int64_t last_arrival_us_ = 0, last_report_us_ = 0;
+  uint32_t last_timestamp_ = 0;
+  double jitter_ = 0;
   uint32_t last_sr_ = 0;
   uint32_t last_sender_report_arrival_ntp_ = 0;
-  uint32_t last_delay_ = 0;
 };
 }  // namespace minirtc
 

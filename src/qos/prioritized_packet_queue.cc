@@ -191,6 +191,7 @@ void PrioritizedPacketQueue::Push(Timestamp enqueue_time,
   ++size_packets_;
   ++size_packets_per_media_type_[static_cast<size_t>(packet_type)];
   size_payload_ += queued_packed.PacketSize();
+  size_headers_ += DataSize::Bytes(queued_packed.packet->headers_size());
 
   if (stream_queue->EnqueuePacket(std::move(queued_packed), prio_level)) {
     // Number packets at `prio_level` for this steam is now non-zero.
@@ -387,6 +388,7 @@ void PrioritizedPacketQueue::DequeuePacketInternal(QueuedPacket& packet) {
   RtpPacketMediaType packet_type = packet.packet->packet_type().value();
   --size_packets_per_media_type_[static_cast<size_t>(packet_type)];
   size_payload_ -= packet.PacketSize();
+  size_headers_ -= DataSize::Bytes(packet.packet->headers_size());
 
   // Calculate the total amount of time spent by this packet in the queue
   // while in a non-paused state. Note that the `pause_time_sum_ms_` was

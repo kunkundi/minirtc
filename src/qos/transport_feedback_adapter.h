@@ -45,7 +45,9 @@ struct PacketFeedback {
   // The network route that this packet is associated with.
   rtc::NetworkRoute network_route;
 
+  bool in_flight = false;
   bool reported_lost = false;
+  std::optional<int64_t> video_transport_sequence;
   uint32_t ssrc = 0;
   uint16_t rtp_sequence_number = 0;
 };
@@ -82,16 +84,22 @@ class TransportFeedbackAdapter {
   bool RemovePacket(const RtpPacketToSend& packet);
 
   std::optional<SentPacket> ProcessSentPacket(
-      const rtc::SentPacket& sent_packet);
+      const rtc::SentPacket& sent_packet, Timestamp send_time);
+  std::optional<SentPacket> ProcessSentPacket(const rtc::SentPacket& packet) {
+    return ProcessSentPacket(packet, Timestamp::Millis(packet.send_time_ms));
+  }
 
+  using VideoAcks = std::map<uint32_t, std::vector<VideoPacketAck>>;
   std::optional<TransportPacketsFeedback> ProcessCongestionControlFeedback(
       const rtcp::CongestionControlFeedback& feedback,
-      Timestamp feedback_receive_time);
+      Timestamp feedback_receive_time, VideoAcks* video_acks = nullptr);
 
   // Each call denotes a newly selected ICE pair, including direct -> direct.
   uint64_t SetNetworkRoute(const rtc::NetworkRoute& network_route);
 
   DataSize GetOutstandingData() const;
+  // A lost RTCP report must not hold the send window closed indefinitely.
+  void ExpireInFlight(Timestamp now, TimeDelta rtt);
 
   void CommitFecSend(int64_t id) { fec_feedback_.Commit(id); }
   void RemoveFecSend(int64_t id) { fec_feedback_.Remove(id); }
@@ -135,9 +143,12 @@ class TransportFeedbackAdapter {
   Timestamp last_untracked_send_time_ = Timestamp::MinusInfinity();
   RtpSequenceNumberUnwrapper seq_num_unwrapper_;
 
-  // Sequence numbers are never negative, using -1 as it always < a real
-  // sequence number.
-  int64_t last_ack_seq_num_ = -1;
+  void ReleaseInFlight(PacketFeedback& packet);
+  struct OutstandingSend {
+    Timestamp sent_at;
+    int64_t sequence;
+  };
+  std::deque<OutstandingSend> outstanding_sends_;
   InFlightBytesTracker in_flight_;
   rtc::NetworkRoute network_route_;
   uint64_t route_id_ = 0;

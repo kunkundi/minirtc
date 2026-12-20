@@ -34,7 +34,8 @@ class RobustThroughputEstimator : public AcknowledgedBitrateEstimatorInterface {
 
   std::optional<DataRate> bitrate() const override;
 
-  std::optional<DataRate> PeekRate() const override { return bitrate(); }
+  // Short delivery sample for a rapidly growing queue, if available.
+  std::optional<DataRate> PeekRate() const override;
   void SetAlr(bool /*in_alr*/) override {}
   void SetAlrEndedTime(Timestamp /*alr_ended_time*/) override {}
 

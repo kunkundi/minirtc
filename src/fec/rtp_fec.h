@@ -7,6 +7,7 @@
 #ifndef _RTP_FEC_H_
 #define _RTP_FEC_H_
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -25,8 +26,32 @@ constexpr size_t kFecMaxSources = 16;
 constexpr size_t kFecMaxRepairs = 4;
 constexpr size_t kFecHeaderSize = 16;
 constexpr char kFecSdpAttribute[] = "a=x-minirtc-fec:rs-v1 122";
+// Optional rs-v1 extension, used only when both endpoints advertise it. A
+// block may then protect consecutive packets of several small frames; its
+// repairs carry kFecSpanFlag in header byte 14. Receivers without the
+// extension reject such repairs, so senders keep per-frame blocks for them.
+constexpr char kFecSpanSdpAttribute[] = "a=x-minirtc-fec-span:1";
+// Optional rs-v1 extension: a single frame is split into `stride` RS lanes
+// (sources base + i*stride) so a burst of consecutive losses is spread over
+// several independent codes. Version 2 headers carry the stride in byte 15.
+// Receivers without the extension reject them, so senders negotiate first.
+constexpr char kFecInterleaveSdpAttribute[] = "a=x-minirtc-fec-interleave:1";
+constexpr uint8_t kFecSpanFlag = 1;
+constexpr uint8_t kFecInterleaveFlag = 2;
+constexpr size_t kFecMaxStride = 4;
+constexpr size_t kFecMaxInterleaveSources = kFecMaxSources * kFecMaxStride;
+constexpr int64_t kFecInterleaveBlockWindowMs = 50;
+constexpr int64_t kFecFrameBlockWindowMs = 20;
+constexpr int64_t kFecMaxSpanMs = 50;
+
+// A short RTX exchange is preferable to waiting for the next frame.
+constexpr int64_t FecSpanWindowMs(int64_t rtt_ms) {
+  return rtt_ms <= 75 ? 0 : std::min(kFecMaxSpanMs, rtt_ms / 3);
+}
 
 bool SupportsRsFec(const std::string& media_section);
+bool SupportsRsFecSpan(const std::string& media_section);
+bool SupportsRsFecInterleave(const std::string& media_section);
 bool SupportsOpusFec(const std::string& media_section);
 
 struct FecTransportStats {
@@ -37,6 +62,7 @@ struct FecTransportStats {
   uint64_t rejected_packets = 0;
   uint64_t budget_skips = 0;
   uint64_t codec_errors = 0;
+  uint64_t delta_packets_skipped = 0;
 };
 
 // Call after final sequence/extension assignment, before SRTP. A single sender
@@ -48,13 +74,26 @@ class RtpFecSender {
   void SetProtection(const FecProtectionConfig& config, int64_t now_ms);
   FecSymbols FlushExpired(uint32_t repair_ssrc, int64_t now_ms);
   int64_t PendingSinceMs() const { return pending_.empty() ? -1 : first_ms_; }
+  // How long the pending block may stay open after its first packet.
+  int64_t BlockWindowMs() const {
+    const auto& config = pending_.empty() ? config_ : block_config_;
+    if (config.span_window_ms > 0 && (pending_.empty() || !keyframe_))
+      return config.span_window_ms;
+    if (config.interleave)
+      return std::min(kFecInterleaveBlockWindowMs,
+                      std::max<int64_t>(kFecFrameBlockWindowMs,
+                                        config.recovery_window_ms / 3));
+    return kFecFrameBlockWindowMs;
+  }
   int64_t RepairDeadlineMs() const { return repair_deadline_ms_; }
   void Reset();
+  void ResetForKeyframe();
   const FecTransportStats& Stats() const { return stats_; }
 
  private:
   FecSymbols Flush(uint32_t repair_ssrc, int64_t now_ms);
   FecSymbols pending_;
+  size_t max_source_size_ = 0;
   FecSymbols source_scratch_, repair_scratch_;
   int64_t first_ms_ = 0;
   double credit_bytes_ = 0;
@@ -71,7 +110,8 @@ class RtpFecSender {
 // Restored packets bypass SRTP replay checking but must still pass RTP parsing.
 class RtpFecReceiver {
  public:
-  RtpFecReceiver(uint32_t media_ssrc, uint32_t repair_ssrc, uint8_t media_pt);
+  RtpFecReceiver(uint32_t media_ssrc, uint32_t repair_ssrc, uint8_t media_pt,
+                 bool allow_span = true, bool allow_interleave = false);
   ~RtpFecReceiver();
   FecSymbols AddPacket(const uint8_t* packet, size_t size, int64_t now_ms);
   void Expire(int64_t now_ms);
@@ -91,6 +131,8 @@ class RtpFecReceiver {
   uint32_t media_ssrc_;
   uint32_t repair_ssrc_;
   uint8_t media_pt_;
+  const bool allow_span_;
+  const bool allow_interleave_;
   std::map<uint16_t, Source> sources_;
   std::map<Key, std::unique_ptr<Block>> blocks_;
   FecTransportStats stats_;

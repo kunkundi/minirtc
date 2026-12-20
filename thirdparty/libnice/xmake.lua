@@ -34,6 +34,9 @@ package("libnice")
         "b10d6ccb0213a5a908b1d2bf8ba07fbee1ffc37cdc30586c29324d0a0f9355d3")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "ice_startup_0.1.24.patch"),
         "d9f505276e2e9c396b9f20809e23630ccfbb22df3d0a7a3186e6446529452975")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "relay_retry_0.1.24.patch"),
+        "4afbe1a6639ca00f482d7aceecca54e5a8ab2e022a170a8aea20c8d72074237f")
+    add_configs("relay_retry_revision", {description = "Bounded relay renomination and ICE RTT", default = "4afbe1a6639c", type = "string", readonly = true})
     add_configs("ice_startup_revision", {description = "Staged TURN gathering and early ICE checks", default = "d9f505276e2e", type = "string", readonly = true})
     add_configs("reconnect_path_revision", {description = "Direct ICE path hints", default = "b10d6ccb0213", type = "string", readonly = true})
     add_configs("direct_recheck_revision", {description = "Bounded direct ICE rechecks", default = "ca0dac76c65e", type = "string", readonly = true})
@@ -50,6 +53,14 @@ package("libnice")
         add_patches("0.1.24", path.join(os.scriptdir(), "patches", "desktop_wired_preference_0.1.24.patch"),
             "d1db779e29c029209720905a21f1c397b1cd14455fa1f846a9eea416773d1b18")
         add_configs("desktop_wired_preference", {description = "Prefer Ethernet for direct ICE candidates", default = true, type = "boolean", readonly = true})
+    end
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "multi_exit_0.1.24.patch"),
+        "2f72f0df29463b613df0df8f802c9855fedf975cdc4852ed98b02e16db1ffc03")
+    add_configs("multi_exit_revision", {description = "Interleave ICE checks across observed exits", default = "2f72f0df2946", type = "string", readonly = true})
+    if is_plat("macosx", "iphoneos") then
+        add_patches("0.1.24", path.join(os.scriptdir(), "patches", "apple_sockaddr_length_0.1.24.patch"),
+            "66a3e346b893efda9e22fb56c5bf7563c60f67f28284b1065f664da8ee6bc27c")
+        add_configs("apple_sockaddr_length_revision", {description = "Initialize IPv4 and IPv6 socket address lengths on Apple platforms", default = "66a3e346b893", type = "string", readonly = true})
     end
     if is_plat("macosx") then
         add_frameworks("SystemConfiguration", "CoreFoundation")

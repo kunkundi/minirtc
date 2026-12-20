@@ -20,6 +20,7 @@
 #include "av1_temporal_unit.h"
 #include "d3d11_capture_feedback.h"
 #include "encoder_input_timing.h"
+#include "encoder_temporal_layers.h"
 #include "h264_bitstream_parser.h"
 #include "wmf/wmf_utils.h"
 
@@ -167,7 +168,11 @@ class AmfVideoEncoder final : public MediaCodec {
     return resolution_limits_;
   }
 
-  std::string GetEncoderName() const override { return properties_.name; }
+  std::string GetEncoderName() const override {
+    if (!temporal_layers_.Active()) return properties_.name;
+    if (codec_ == VideoCodecType::AV1) return "AMD AMF (AV1 L1T2)";
+    return codec_ == VideoCodecType::H264 ? "AMD AMF (H.264 L1T2)" : "AMD AMF (H.265 L1T2)";
+  }
 
   bool HasPersistentHevcTimeout() const override {
     // The capture-adapter selector can still try WMF. Only the final HEVC
@@ -222,6 +227,9 @@ class AmfVideoEncoder final : public MediaCodec {
       if (!raw.Buffer() || !GetNv12FrameSize(raw.Width(), raw.Height(), &bytes) || raw.Size() < bytes)
         return -1;
     }
+    if (raw.IsDetailRepeat() &&
+        (force_idr_ || frame_number_ % config_.key_frame_interval == 0 ||
+         !component_ || size_ != std::make_pair(width, height))) return 0;
     if (!EnsureConfigured(width, height)) return -1;
     amf::AMFSurfacePtr surface;
     if (!FillSurface(raw, surface)) {
@@ -229,7 +237,9 @@ class AmfVideoEncoder final : public MediaCodec {
       if (!raw.NativeFrame()) return FailEncoder("CPU frame upload failed");
       return -1;
     }
-    const auto timing = sample_clock_.Next(raw.CapturedTimestamp(), clock_->CurrentTimeUs(), frame_rate_);
+    const auto timing = sample_clock_.Next(raw.CapturedTimestamp(), clock_->CurrentTimeUs(),
+                                           raw.IsDetailRepeat() ? std::min(frame_rate_, 15)
+                                                                : frame_rate_);
     surface->SetPts(timing.time_100ns);
     surface->SetDuration(timing.duration_100ns);
     const bool key_requested = force_idr_ || frame_number_ % config_.key_frame_interval == 0;
@@ -251,7 +261,9 @@ class AmfVideoEncoder final : public MediaCodec {
     if (!buffer || !buffer->GetNative() || !buffer->GetSize()) return FailEncoder("empty bitstream");
     const auto* bytes = static_cast<const uint8_t*>(buffer->GetNative());
     bool key_frame = false;
-    if (!ValidateBitstream(bytes, buffer->GetSize(), key_frame) || (key_requested && !key_frame))
+    bool av1_disposable = false;
+    if (!ValidateBitstream(bytes, buffer->GetSize(), key_frame, av1_disposable) ||
+        (key_requested && !key_frame))
       return FailEncoder("invalid bitstream or missing keyframe");
     EncodedFrame encoded(bytes, buffer->GetSize(), raw.Width(), raw.Height());
     encoded.SetEncodedWidth(raw.Width());
@@ -259,6 +271,7 @@ class AmfVideoEncoder final : public MediaCodec {
     encoded.SetCapturedTimestamp(raw.CapturedTimestamp());
     encoded.SetEncodedTimestamp(clock_->CurrentTimeUs());
     encoded.SetFrameType(key_frame ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta);
+    temporal_layers_.Annotate(encoded, av1_disposable);
     if (codec_ == VideoCodecType::H264) {
       h264_parser_.ParseBitstream(bytes, buffer->GetSize());
       if (const auto qp = h264_parser_.GetLastSliceQp()) encoded.SetQp(*qp, 0, 51, false);
@@ -336,6 +349,13 @@ class AmfVideoEncoder final : public MediaCodec {
   }
 
   bool Configure(int width, int height, bool fit_initial_size = false) {
+    temporal_layers_.Reset(codec_, config_.scalability_mode);
+    if (config_.scalability_mode == ScalabilityMode::kL1T2 &&
+        ConfigureComponent(width, height, fit_initial_size, true)) return true;
+    return ConfigureComponent(width, height, fit_initial_size, false);
+  }
+
+  bool ConfigureComponent(int width, int height, bool fit_initial_size, bool layers) {
     if (!context_ || width < 2 || height < 2 || config_.key_frame_interval <= 0 ||
         config_.max_frame_rate <= 0 || config_.max_frame_rate > 240) return false;
     ResetComponent();
@@ -391,6 +411,20 @@ class AmfVideoEncoder final : public MediaCodec {
                        amf_int64(AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_NO_RESTRICTIONS))) return false;
       if (config_.av1_level.number && !SetProperty(component, AMF_VIDEO_ENCODER_AV1_LEVEL,
                                                  amf_int64(config_.av1_level.Index()))) return false;
+    }
+    if (layers) {
+      // AMF separates the static layer ceiling from the active count.
+      const wchar_t* maximum = AMF_VIDEO_ENCODER_MAX_NUM_TEMPORAL_LAYERS;
+      const wchar_t* count = AMF_VIDEO_ENCODER_NUM_TEMPORAL_ENHANCMENT_LAYERS;
+      if (codec_ == VideoCodecType::H265) {
+        maximum = AMF_VIDEO_ENCODER_HEVC_MAX_NUM_TEMPORAL_LAYERS;
+        count = AMF_VIDEO_ENCODER_HEVC_NUM_TEMPORAL_LAYERS;
+      } else if (codec_ == VideoCodecType::AV1) {
+        maximum = AMF_VIDEO_ENCODER_AV1_MAX_NUM_TEMPORAL_LAYERS;
+        count = AMF_VIDEO_ENCODER_AV1_NUM_TEMPORAL_LAYERS;
+      }
+      if (component->SetProperty(maximum, amf_int64(2)) != AMF_OK ||
+          component->SetProperty(count, amf_int64(2)) != AMF_OK) return false;
     }
     result = component->Init(amf::AMF_SURFACE_NV12, width, height);
     if (result != AMF_OK) {
@@ -516,12 +550,13 @@ class AmfVideoEncoder final : public MediaCodec {
            (codec_ != VideoCodecType::H264 || surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true) == AMF_OK);
   }
 
-  bool ValidateBitstream(const uint8_t* bytes, size_t size, bool& key) {
+  bool ValidateBitstream(const uint8_t* bytes, size_t size, bool& key, bool& av1_disposable) {
     if (codec_ == VideoCodecType::AV1) {
       Av1TemporalUnit unit;
       if (!ReadAv1TemporalUnit(bytes, size, av1_sequence_, unit) || !unit.has_picture ||
           !config_.av1_level.Allows(av1_sequence_.level_index, av1_sequence_.high_tier)) return false;
       key = unit.key_frame;
+      av1_disposable = unit.disposable;
       return !key || unit.has_sequence;
     }
     const bool hevc = codec_ == VideoCodecType::H265;
@@ -566,6 +601,7 @@ class AmfVideoEncoder final : public MediaCodec {
   std::pair<int, int> size_;
   Av1Sequence av1_sequence_;
   H264BitstreamParser h264_parser_;
+  EncoderTemporalLayers temporal_layers_;
   EncoderSampleClock sample_clock_;
   std::atomic<unsigned> consecutive_failures_{0};
   uint64_t frame_number_ = 0;

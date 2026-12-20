@@ -113,19 +113,20 @@ int64_t TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_sen
   feedback.sent.size = DataSize::Bytes(packet_to_send.size() + overhead_bytes);
   feedback.sent.audio =
       packet_to_send.packet_type() == RtpPacketMediaType::kAudio;
+  feedback.sent.probe_padding =
+      packet_to_send.packet_type() == RtpPacketMediaType::kPadding &&
+      pacing_info.probe_cluster_id != PacedPacketInfo::kNotAProbe;
   feedback.network_route = network_route_;
   feedback.sent.pacing_info = pacing_info;
   feedback.ssrc = packet_to_send.Ssrc();
   feedback.rtp_sequence_number = packet_to_send.SequenceNumber();
+  if (packet_to_send.packet_type() == RtpPacketMediaType::kVideo)
+    feedback.video_transport_sequence = packet_to_send.transport_sequence_number();
 
   while (!history_.empty() &&
          creation_time - history_.begin()->second.creation_time >
              kSendTimeHistoryWindow) {
-    // TODO(sprang): Warn if erasing (too many) old items?
-    if (history_.begin()->second.sent.sequence_number > last_ack_seq_num_ &&
-        history_.begin()->second.sent.route_id == route_id_)
-      in_flight_.RemoveInFlightPacketBytes(history_.begin()->second);
-
+    ReleaseInFlight(history_.begin()->second);
     const PacketFeedback& packet = history_.begin()->second;
     rtp_to_transport_sequence_number_.erase(
         {packet.ssrc, packet.rtp_sequence_number});
@@ -135,6 +136,8 @@ int64_t TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_sen
   // again. e.g, audio retransmission.
   // A new send reusing the same RTP key must not be classified as duplicate
   // feedback for the previous send.
+  // A previous cycle of this 16-bit RTP key can still be retained as lost.
+  RemovePacket(packet_to_send);
   recently_acknowledged_packets_.erase(
       {feedback.ssrc, feedback.rtp_sequence_number});
   rtp_to_transport_sequence_number_.emplace(
@@ -148,9 +151,11 @@ int64_t TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_sen
     kind = FecPacketKind::kRepair;
   else if (packet_to_send.packet_type() == RtpPacketMediaType::kRetransmission)
     kind = FecPacketKind::kRtx;
+  // The per-stream feedback windows use SystemClock::CurrentTimeMs(),
+  // which truncates. Timestamp::ms() can put a sample 1 ms in the future.
   fec_feedback_.Register(feedback.sent.sequence_number, feedback.ssrc, kind,
                          packet_to_send.size() + overhead_bytes,
-                         packet_to_send.payload_size(), creation_time.ms());
+                         packet_to_send.payload_size(), creation_time.us() / 1000);
   return feedback.sent.sequence_number;
 }
 
@@ -165,11 +170,7 @@ bool TransportFeedbackAdapter::RemovePacket(
 
   auto history_it = history_.find(mapping_it->second);
   if (history_it != history_.end()) {
-    if (history_it->second.sent.send_time.IsFinite() &&
-        history_it->second.sent.sequence_number > last_ack_seq_num_ &&
-        history_it->second.sent.route_id == route_id_) {
-      in_flight_.RemoveInFlightPacketBytes(history_it->second);
-    }
+    ReleaseInFlight(history_it->second);
     history_.erase(history_it);
   }
   rtp_to_transport_sequence_number_.erase(mapping_it);
@@ -177,8 +178,7 @@ bool TransportFeedbackAdapter::RemovePacket(
 }
 
 std::optional<SentPacket> TransportFeedbackAdapter::ProcessSentPacket(
-    const rtc::SentPacket& sent_packet) {
-  auto send_time = Timestamp::Millis(sent_packet.send_time_ms);
+    const rtc::SentPacket& sent_packet, Timestamp send_time) {
   // TODO(srte): Only use one way to indicate that packet feedback is used.
   if (sent_packet.info.included_in_feedback || sent_packet.packet_id != -1) {
     int64_t unwrapped_seq_num =
@@ -199,8 +199,11 @@ std::optional<SentPacket> TransportFeedbackAdapter::ProcessSentPacket(
         pending_untracked_size_ = DataSize::Zero();
       }
       if (!packet_retransmit) {
-        if (it->second.sent.sequence_number > last_ack_seq_num_)
+        if (it->second.sent.route_id == route_id_) {
+          it->second.in_flight = true;
           in_flight_.AddInFlightPacketBytes(it->second);
+          outstanding_sends_.push_back({send_time, unwrapped_seq_num});
+        }
         it->second.sent.data_in_flight = GetOutstandingData();
         return it->second.sent;
       }
@@ -219,7 +222,7 @@ std::optional<SentPacket> TransportFeedbackAdapter::ProcessSentPacket(
 std::optional<TransportPacketsFeedback>
 TransportFeedbackAdapter::ProcessCongestionControlFeedback(
     const rtcp::CongestionControlFeedback& feedback,
-    Timestamp feedback_receive_time) {
+    Timestamp feedback_receive_time, VideoAcks* video_acks) {
   PruneRecentlyAcknowledgedPackets(feedback_receive_time);
   if (feedback.packets().empty()) {
     LOG_DEBUG("Empty congestion control feedback packet received.");
@@ -244,13 +247,14 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
   int ignored_packets = 0;
   int failed_lookups = 0;
   int duplicate_feedbacks = 0;
+  bool has_received_packet = false;
   bool supports_ecn = true;
   std::vector<PacketResult> packet_result_vector;
   for (const rtcp::CongestionControlFeedback::PacketInfo& packet_info :
        feedback.packets()) {
     const SsrcAndRtpSequencenumber key = {packet_info.ssrc,
                                          packet_info.sequence_number};
-    const bool received = packet_info.arrival_time_offset.IsFinite();
+    const bool received = packet_info.received;
     std::optional<PacketFeedback> packet_feedback =
         RetrievePacketFeedback(key, received);
     if (!packet_feedback) {
@@ -270,13 +274,29 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
     }
     if (!received && packet_feedback->reported_lost) continue;
     fec_feedback_.Feedback(packet_feedback->sent.sequence_number, received,
-                            feedback_receive_time.ms());
+                            feedback_receive_time.us() / 1000);
     PacketResult result;
     result.sent_packet = packet_feedback->sent;
     result.previously_reported_lost = packet_feedback->reported_lost;
-    if (packet_info.arrival_time_offset.IsFinite()) {
-      result.receive_time = report_offset - packet_info.arrival_time_offset;
-      result.arrival_time_offset = packet_info.arrival_time_offset;
+    if (received) {
+      if (video_acks && packet_feedback->video_transport_sequence) {
+        (*video_acks)[key.ssrc].push_back(
+            {key.rtp_sequence_number, *packet_feedback->video_transport_sequence});
+      }
+      // Keep the ACK even when its timestamp is unusable. An invalid ATO
+      // must not enter delay, throughput or probe samples. Fragments can
+      // share a report timestamp and reordered reports have no interval.
+      const auto ato = packet_info.arrival_time_offset;
+      const auto elapsed = feedback_receive_time - packet_feedback->sent.send_time;
+      const bool valid = ato.IsFinite() && ato >= TimeDelta::Zero() &&
+                         elapsed >= TimeDelta::Zero() &&
+                         ato <= elapsed + TimeDelta::Millis(2) &&
+                         (feedback_delta <= TimeDelta::Zero() ||
+                          ato <= feedback_delta + TimeDelta::Millis(10));
+      result.receive_time = valid ? report_offset - std::min(ato, elapsed)
+                                  : Timestamp::MinusInfinity();
+      result.arrival_time_offset = valid ? ato : TimeDelta::MinusInfinity();
+      has_received_packet = true;
       supports_ecn &= packet_info.ecn != EcnMarking::kNotEct;
     }
     result.ecn = packet_info.ecn;
@@ -305,7 +325,8 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
                      rhs.sent_packet.sequence_number;
             });
   return ToTransportFeedback(std::move(packet_result_vector),
-                             feedback_receive_time, supports_ecn);
+                             feedback_receive_time,
+                             has_received_packet && supports_ecn);
 }
 
 std::optional<TransportPacketsFeedback>
@@ -331,8 +352,34 @@ uint64_t TransportFeedbackAdapter::SetNetworkRoute(
   ++route_id_;
   fec_feedback_.Reset();
   in_flight_ = InFlightBytesTracker();
+  outstanding_sends_.clear();
   pending_untracked_size_ = DataSize::Zero();
   return route_id_;
+}
+
+void TransportFeedbackAdapter::ReleaseInFlight(PacketFeedback& packet) {
+  if (!packet.in_flight) return;
+  packet.in_flight = false;
+  if (packet.sent.route_id == route_id_)
+    in_flight_.RemoveInFlightPacketBytes(packet);
+}
+
+void TransportFeedbackAdapter::ExpireInFlight(Timestamp now, TimeDelta rtt) {
+  // Include the maximum CCFB interval. Keep send history for late feedback,
+  // without generating synthetic loss samples or acknowledgments.
+  const auto timeout = rtt.IsFinite()
+      ? std::clamp(rtt * 3 + TimeDelta::Millis(250), TimeDelta::Millis(500),
+                   TimeDelta::Seconds(8))
+      : TimeDelta::Seconds(2);
+  while (!outstanding_sends_.empty()) {
+    const auto& oldest = outstanding_sends_.front();
+    auto it = history_.find(oldest.sequence);
+    if (it != history_.end() && it->second.in_flight) {
+      if (now - oldest.sent_at < timeout) break;
+      ReleaseInFlight(it->second);
+    }
+    outstanding_sends_.pop_front();
+  }
 }
 
 DataSize TransportFeedbackAdapter::GetOutstandingData() const {
@@ -381,17 +428,6 @@ std::optional<PacketFeedback> TransportFeedbackAdapter::RetrievePacketFeedback(
 
 std::optional<PacketFeedback> TransportFeedbackAdapter::RetrievePacketFeedback(
     int64_t transport_seq_num, bool received) {
-  if (transport_seq_num > last_ack_seq_num_) {
-    // Starts at history_.begin() if last_ack_seq_num_ < 0, since any
-    // valid sequence number is >= 0.
-    for (auto it = history_.upper_bound(last_ack_seq_num_);
-         it != history_.upper_bound(transport_seq_num); ++it) {
-      if (it->second.sent.route_id == route_id_)
-        in_flight_.RemoveInFlightPacketBytes(it->second);
-    }
-    last_ack_seq_num_ = transport_seq_num;
-  }
-
   auto it = history_.find(transport_seq_num);
   if (it == history_.end()) {
     LOG_WARN(
@@ -409,6 +445,9 @@ std::optional<PacketFeedback> TransportFeedbackAdapter::RetrievePacketFeedback(
     return std::nullopt;
   }
 
+  // RFC 8888 reports RTP ranges per SSRC. No other packet, even with a
+  // lower transport sequence, is implicitly acknowledged by this report.
+  ReleaseInFlight(it->second);
   PacketFeedback packet_feedback = it->second;
   if (!received) it->second.reported_lost = true;
   if (received) {

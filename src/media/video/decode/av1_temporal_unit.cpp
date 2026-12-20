@@ -21,10 +21,39 @@ bool ReadSequence(const uint8_t* data, size_t size, Av1Sequence& sequence) {
   sequence.width = header.max_width;
   sequence.height = header.max_height;
   sequence.reduced_header = header.reduced_still_picture_header;
+  if (!sequence.reduced_header && !header.decoder_model_info_present &&
+      !header.frame_id_numbers_present) {
+    sequence.order_hint_bits = header.order_hint ? header.order_hint_n_bits : 0;
+    sequence.screen_content_tools = header.screen_content_tools;
+    sequence.adaptive_integer_mv = header.force_integer_mv == DAV1D_ADAPTIVE;
+  }
   sequence.obu.assign(data, data + size);
   sequence.high_tier = op.tier;
   sequence.chroma_position = header.chr;
   return true;
+}
+
+// AV1 5.9.2. A temporal ID on its own does not guarantee that this
+// picture can be skipped independently. Only accept a displayed inter
+// frame that updates none of the eight reference slots.
+bool IsNonReferenceInter(const Av1Sequence& sequence, const uint8_t* data,
+                         size_t size) {
+  if (sequence.order_hint_bits < 0 || sequence.order_hint_bits > 8 ||
+      size < 4 || (data[0] & 0xf0) != 0x30) return false;
+  const bool error_resilient = (data[0] & 0x08) != 0;
+  int offset = 6;  // through disable_cdf_update
+  bool screen_tools = sequence.screen_content_tools != 0;
+  if (sequence.screen_content_tools == DAV1D_ADAPTIVE) {
+    screen_tools = (data[0] & 0x02) != 0;
+    ++offset;
+  }
+  if (screen_tools && sequence.adaptive_integer_mv) ++offset;
+  offset += 1 + sequence.order_hint_bits;  // frame_size_override_flag, order_hint
+  if (!error_resilient) offset += 3;       // primary_ref_frame
+  // The last bit of refresh_frame_flags is at most bit 27.
+  const uint32_t prefix = (uint32_t(data[0]) << 24) | (uint32_t(data[1]) << 16) |
+                          (uint32_t(data[2]) << 8) | data[3];
+  return ((prefix >> (24 - offset)) & 0xff) == 0;
 }
 }  // namespace
 
@@ -41,12 +70,15 @@ bool ReadAv1TemporalUnit(const uint8_t* data, size_t size, Av1Sequence& sequence
   unit = {};
   if (!data || !size) return false;
   Av1Sequence replacement;
+  bool single_picture = true;
+  bool has_tiles = false;
   for (size_t offset = 0; offset < size;) {
     const size_t start = offset;
     const uint8_t header = data[offset++];
     if ((header & 0x83) != 0x02) return false;
     if (header & 0x04) {
       if (offset == size || (data[offset++] & 7)) return false;
+      if (data[offset - 1] & 0x18) single_picture = false;  // spatial layer
     }
     uint64_t length = 0;
     for (int i = 0;; ++i) {
@@ -72,10 +104,18 @@ bool ReadAv1TemporalUnit(const uint8_t* data, size_t size, Av1Sequence& sequence
       // show_existing_frame=0, frame_type=KEY_FRAME, show_frame=1.
       unit.key_frame = active.reduced_header || (data[offset] & 0xf0) == 0x10;
       unit.has_picture = true;
+      unit.disposable = IsNonReferenceInter(active, data + offset, length);
+      has_tiles = type == 6;
+    } else if (type == 4 && unit.has_picture && length) {
+      has_tiles = true;
+    } else if (type != 2 && type != 15) {
+      // Preserve additional pictures, metadata and unrecognized OBUs.
+      single_picture = false;
     }
     offset = end;
   }
   if (unit.sequence_changed) sequence = std::move(replacement);
+  unit.disposable &= single_picture && has_tiles && !unit.has_sequence;
   return true;
 }
 }  // namespace minirtc

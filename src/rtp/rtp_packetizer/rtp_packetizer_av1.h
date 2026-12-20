@@ -23,21 +23,20 @@ class RtpPacketizerAv1 : public RtpPacketizer {
 
   std::vector<std::unique_ptr<RtpPacket>> BuildPadding(
       uint32_t payload_size, uint32_t rtp_timestamp,
-      bool use_rtp_packet_to_send) override {
-    return std::vector<std::unique_ptr<RtpPacket>>{};
-  };
+      bool use_rtp_packet_to_send) override;
 
   void SetIsKeyFrame(bool is_key_frame) override {
     current_frame_is_key_frame_ = is_key_frame;
   }
 
  private:
-  void SetAv1AggrHeader(int z, int y, int w, int n) {
+  void SetAv1AggrHeader(int z, int y, int w) {
     av1_aggr_header_ = 0;
     if (z) av1_aggr_header_ |= (1 << 7);
     if (y) av1_aggr_header_ |= (1 << 6);
     if (w) av1_aggr_header_ |= w << 4;
-    if (n) av1_aggr_header_ |= (1 << 3);
+    if (current_frame_is_key_frame_)
+      av1_aggr_header_ |= z ? rtp::kAv1KeyFrameContinuation : (1 << 3);
   }
 
  private:

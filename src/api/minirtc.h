@@ -42,9 +42,10 @@ extern "C" {
  * @brief Configure process-wide logging, including before the first MiniRtcCreatePeer.
  *
  * A callback receives diagnostics on the asynchronous logging worker and owns
- * filtering/storage. It replaces the default console/rotating-file outputs.
- * A null callback selects default outputs; MiniRtcLogOff disables logging.
- * Default file output uses the log directory selected at peer creation.
+ * filtering/storage. It replaces the default outputs. A null callback restores
+ * the defaults. MiniRtcLogOff disables logging.
+ * By default, logs go to a rotating file in the directory selected at peer
+ * creation and to the attached debugger on Windows or the console elsewhere.
  *
  * Calls are serialized. Replacement waits for the previous callback to finish,
  * so its user_data may be released after this function returns successfully.
@@ -308,6 +309,43 @@ MINIRTC_API int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char*
 MINIRTC_API int MiniRtcUpdateVideoBitrateLimit(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, int max_bitrate_bps);
 
+/** Advisory capture limit in FPS for this peer's active desktop streams.
+ * Zero means keep the requested rate (including unknown peers and WebRTC).
+ * For a shared source, take the highest effective request across all viewers.
+ */
+MINIRTC_API int MiniRtcGetVideoSourceFrameRateLimit(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size);
+
+/** Opt in to scalable video coding for future native connections.
+ * Off by default. The sender stays on L1T1 even under network loss.
+ * Pass true to request L1T2 and allow AV1 spatial negotiation. Spatial
+ * layering requires both peers to opt in. Call before initialization
+ * or between negotiations. INI peers can set [video encoding] experimental_svc.
+ * Active sessions retain their settings. Returns -1 for an invalid peer.
+ */
+MINIRTC_API int MiniRtcSetExperimentalSvc(MiniRtcPeerPtr* peer, bool enabled);
+
+/** Enable adaptive video smoothing on an active native connection.
+ * Off by default. For INI-based peers, set [video decoding] playout_smoothing.
+ * When enabled, holds early frames for at most 50 ms before decoding.
+ * Sending mouse or keyboard data temporarily bypasses the delay.
+ * Returns -1 for an invalid peer, remote ID or unsupported transport.
+ */
+MINIRTC_API int MiniRtcSetVideoPlayoutSmoothing(
+    MiniRtcPeerPtr* peer, const char* remote_id, size_t remote_id_size, bool enabled);
+
+/** Limit the outgoing spatial and temporal layers of one native video stream.
+ * Each maximum ID is 0 (base only) or 1 (allow both, the default). The
+ * encoder and network can select fewer layers. Single-layer encoders keep
+ * sending their base layer. Limits apply to subsequent frames, without
+ * changing the codec or forcing a keyframe. The stream ID is NUL-terminated.
+ * Returns 0 when recorded, -1 for invalid IDs, unknown streams or peers,
+ * or transports without layer control.
+ */
+MINIRTC_API int MiniRtcSetVideoLayerLimit(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
+    const char* stream_id, int max_spatial_id, int max_temporal_id);
+
 /** Bound outgoing video for one peer to a physical-pixel viewport. Preserves
  * aspect ratio and never upscales; quality/network adaptation may send less.
  * width/height must both be 0 (restore source size), or both in [2, 16384].
@@ -318,6 +356,27 @@ MINIRTC_API int MiniRtcUpdateVideoBitrateLimit(
  */
 MINIRTC_API int MiniRtcUpdateVideoResolution(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, int width, int height);
+
+/** Set both outgoing video minimums for one connected peer.
+ * Pass 0 (default) to remove the floor, or [2, 16384] physical pixels.
+ * Odd values round up to even. Applies to each display independently,
+ * including startup and recovery. The floor takes priority over adaptive
+ * resizing and the quality preset. It cannot enlarge the source or override
+ * viewport, encoder or negotiated receiver limits.
+ *
+ * min_quality is a best-effort target. Off (default) keeps normal adaptation.
+ * Low, Medium and High favor detail by reducing FPS under bitrate or codec-
+ * specific quantizer pressure. Frames can still be sent below the target.
+ * Neither minimum reserves bandwidth or changes the desktop mode.
+ * Returns 0 on success, -1 for invalid parameters or an unavailable peer.
+ */
+MINIRTC_API int MiniRtcUpdateVideoMinimums(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
+    int min_short_edge, MiniRtcVideoQualityFloor min_quality);
+
+/** Update only the short edge, preserving the current encoding quality floor. */
+MINIRTC_API int MiniRtcUpdateVideoMinShortEdge(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, int min_short_edge);
 
 /** Pause/resume all outgoing video channels for one peer. New frames and stale
  * encoder output are discarded while paused; queued video, RTX/FEC, probing

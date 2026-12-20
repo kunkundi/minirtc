@@ -122,8 +122,18 @@ class PeerConnection {
   int RequestVideoKeyFrame(const char* stream_id);
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(const std::string& remote_id, int max_bitrate_bps);
+  int SetVideoPlayoutSmoothing(const std::string& remote_id, bool enabled);
+  void SetExperimentalSvc(bool enabled) {
+    std::lock_guard lock(connection_info_mutex_);
+    connection_info_.experimental_svc = enabled;
+  }
+  int VideoSourceFrameRateLimit(const std::string& remote_id);
+  int SetVideoLayerLimit(const std::string& remote_id, const char* stream_id,
+                         int max_spatial_id, int max_temporal_id);
   int SetVideoSendPaused(const std::string& remote_id, bool paused);
   int SetAudioSendPaused(const std::string& remote_id, bool paused);
+  int UpdateVideoMinimums(const std::string& remote_id, int min_short_edge,
+                          std::optional<MiniRtcVideoQualityFloor> min_quality);
   int UpdateVideoResolution(const std::string& remote_id, int width, int height);
   int UpdateVideoSettings(const std::string& remote_id, MiniRtcVideoQuality quality,
                           int frame_rate,

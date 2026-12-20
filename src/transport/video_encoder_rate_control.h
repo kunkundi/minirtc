@@ -21,7 +21,8 @@ namespace minirtc {
 class VideoEncoderRateControl {
  public:
   int SetRates(int media_bitrate_bps, int min_bitrate_bps,
-               double cwnd_reduce_ratio, int64_t now_ms = -1) {
+               double cwnd_reduce_ratio, int64_t now_ms = -1,
+               int encoder_ceiling_bps = 0) {
     target_bitrate_bps_ = std::max(0, media_bitrate_bps);
     cwnd_drop_interval_ = 0;
     const int min_bitrate = std::max(0, min_bitrate_bps);
@@ -47,6 +48,10 @@ class VideoEncoderRateControl {
             ? std::max(1, static_cast<int>(target_bitrate_bps_ /
                                            encoder_utilization_))
             : 0;
+    // Projected pacer pressure caps only the encoder. Keep the frame
+    // dropper's budget and take the tightest cut instead of stacking cuts.
+    if (encoder_ceiling_bps > 0)
+      encoder_target_bps_ = std::min(encoder_target_bps_, encoder_ceiling_bps);
     return encoder_target_bps_;
   }
 
@@ -60,7 +65,9 @@ class VideoEncoderRateControl {
     bitrate_adjuster_.OnEncoderInput(now_ms);
   }
 
-  bool DropFrame(int64_t now_us, int max_frame_rate, bool keyframe_pending) {
+  bool DropFrame(int64_t now_us, int max_frame_rate, bool keyframe_pending,
+                 bool allow_refresh_recovery = false,
+                 bool allow_delta_recovery = false) {
     if (last_capture_us_ < 0 || now_us < last_capture_us_ ||
         now_us - last_capture_us_ > 1000000) {
       Reset();
@@ -82,9 +89,16 @@ class VideoEncoderRateControl {
     frame_dropper_.SetRates(target_bitrate_bps_ / 1000.0, input_fps);
     frame_dropper_.Leak(input_fps);
     if (frame_dropper_.DropFrame() && !keyframe_pending) {
-      ++rate_dropped_frames_;
-      bitrate_adjuster_.OnFrameOpportunity(now_us / 1000, true);
-      return true;
+      const int64_t now_ms = now_us / 1000;
+      const bool resume = allow_refresh_recovery && cwnd_drop_interval_ == 0 &&
+          (bitrate_adjuster_.CanResumeAfterRefresh(now_ms, target_bitrate_bps_) ||
+           (allow_delta_recovery &&
+            bitrate_adjuster_.CanResumeAfterDelta(now_ms, target_bitrate_bps_)));
+      if (!resume) {
+        ++rate_dropped_frames_;
+        bitrate_adjuster_.OnFrameOpportunity(now_ms, true);
+        return true;
+      }
     }
     bitrate_adjuster_.OnFrameOpportunity(now_us / 1000, false);
     return false;
@@ -106,6 +120,12 @@ class VideoEncoderRateControl {
 
   int target_bitrate_bps() const { return target_bitrate_bps_; }
   int encoder_target_bps() const { return encoder_target_bps_; }
+  size_t RecentDeltaBytes(int64_t now_ms) const {
+    return bitrate_adjuster_.RecentDeltaBytes(now_ms);
+  }
+  double MeanDeltaBits(int64_t now_ms) const {
+    return bitrate_adjuster_.MeanDeltaBits(now_ms);
+  }
   int DeltaFrameRateForBudget(int64_t now_ms, int media_bps) const {
     return bitrate_adjuster_.DeltaFrameRateForBudget(now_ms, media_bps);
   }

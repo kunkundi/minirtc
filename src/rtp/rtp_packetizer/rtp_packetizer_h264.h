@@ -19,6 +19,10 @@ class RtpPacketizerH264 : public RtpPacketizer {
 
   virtual ~RtpPacketizerH264();
 
+  void SetIsKeyFrame(bool is_key_frame) override {
+    current_frame_is_key_frame_ = is_key_frame;
+  }
+
   std::vector<std::unique_ptr<RtpPacket>> Build(
       uint8_t* payload, uint32_t payload_size, uint32_t rtp_timestamp,
       bool use_rtp_packet_to_send) override;
@@ -42,6 +46,7 @@ class RtpPacketizerH264 : public RtpPacketizer {
 
  private:
   std::mutex packetizer_mutex_;
+  bool current_frame_is_key_frame_ = false;
   uint8_t version_;
   bool has_padding_;
   bool has_extension_;

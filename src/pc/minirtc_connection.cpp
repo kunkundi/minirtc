@@ -148,6 +148,20 @@ int MiniRtcConnection::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return ice_transport_ ? ice_transport_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
 }
 
+int MiniRtcConnection::SetVideoPlayoutSmoothing(bool enabled) {
+  return ice_transport_ ? ice_transport_->SetVideoPlayoutSmoothing(enabled) : -1;
+}
+
+int MiniRtcConnection::VideoSourceFrameRateLimit() {
+  return ice_transport_ ? ice_transport_->VideoSourceFrameRateLimit() : 0;
+}
+
+int MiniRtcConnection::SetVideoLayerLimit(const char* stream_id, int max_spatial_id,
+                                          int max_temporal_id) {
+  return ice_transport_ ? ice_transport_->SetVideoLayerLimit(
+      stream_id, max_spatial_id, max_temporal_id) : -1;
+}
+
 int MiniRtcConnection::SetVideoSendPaused(bool paused) {
   return ice_transport_ ? ice_transport_->SetVideoSendPaused(paused) : -1;
 }
@@ -158,6 +172,13 @@ int MiniRtcConnection::SetAudioSendPaused(bool paused) {
 
 int MiniRtcConnection::UpdateVideoResolution(int width, int height) {
   return ice_transport_ ? ice_transport_->UpdateVideoResolution(width, height) : -1;
+}
+
+int MiniRtcConnection::UpdateVideoMinimums(
+    int min_short_edge, std::optional<MiniRtcVideoQualityFloor> min_quality) {
+  return ice_transport_
+             ? ice_transport_->UpdateVideoMinimums(min_short_edge, min_quality)
+             : -1;
 }
 
 int MiniRtcConnection::UpdateVideoSettings(
@@ -277,7 +298,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           info_.video_frame_rate, info_.video_degradation_preference,
           preferred_video_pt_,
           video_payload_types_, audio_payload_types_, info_.starting_bitrates,
-          info_.disable_receiver_padding_probing, info_.desktop_realtime_rate_control);
+          info_.disable_receiver_padding_probing, info_.desktop_realtime_rate_control,
+          info_.experimental_svc);
 
       ice_transport_->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
                                        callbacks_.on_receive_audio_buffer,
@@ -299,6 +321,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         break;
       }
 
+      ice_transport_->SetVideoPlayoutSmoothing(info_.video_playout_smoothing);
       for (auto& stream_id : media_stream_ids_.video) {
         ice_transport_->AddVideoStream(stream_id);
       }
@@ -346,7 +369,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           info_.video_frame_rate, info_.video_degradation_preference,
           preferred_video_pt_,
           video_payload_types_, audio_payload_types_, info_.starting_bitrates,
-          info_.disable_receiver_padding_probing, info_.desktop_realtime_rate_control);
+          info_.disable_receiver_padding_probing, info_.desktop_realtime_rate_control,
+          info_.experimental_svc);
 
       ice_transport_->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
                                        callbacks_.on_receive_audio_buffer,
@@ -369,6 +393,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       }
       ice_transport_->SetTransmissionId(transmission_id);
 
+      ice_transport_->SetVideoPlayoutSmoothing(info_.video_playout_smoothing);
       for (auto& stream_id : media_stream_ids_.video) {
         ice_transport_->AddVideoStream(stream_id);
       }

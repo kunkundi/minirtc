@@ -7,6 +7,7 @@
 #include <sstream>
 #include <vector>
 
+#include "common.h"
 #include "log.h"
 #include "native_video_frame.h"
 #include "nlohmann/json.hpp"
@@ -15,8 +16,13 @@
 
 namespace minirtc {
 
-Stream::Stream(std::shared_ptr<::rtc::Track> track, uint32_t ssrc)
-    : track_(std::move(track)), ssrc_(ssrc) {}
+Stream::Stream(std::shared_ptr<::rtc::Track> track, uint32_t ssrc, uint32_t rtx_ssrc)
+    : track_(std::move(track)), ssrc_(ssrc), rtx_ssrc_(rtx_ssrc) {}
+
+Stream::~Stream() {
+  SSRCManager::Instance().DeleteSsrc(ssrc_);
+  if (rtx_ssrc_) SSRCManager::Instance().DeleteSsrc(rtx_ssrc_);
+}
 
 DataChannelTransport::DataChannelTransport(
     std::shared_ptr<SystemClock> clock,
@@ -67,31 +73,41 @@ void DataChannelTransport::SetVideoConfig(
   video_frame_rate_limit_ = media_config_.max_frame_rate;
   media_config_.video_content_type = video_content_type;
   media_config_.desktop_realtime_rate_control = desktop_realtime_rate_control;
-  media_config_.video_degradation_preference = video_degradation_preference;
+  (void)video_degradation_preference;
+  media_config_.video_degradation_preference =
+      MiniRtcVideoDegradationPreferenceBalanced;
   media_config_.max_bitrate = video_content_type == MiniRtcVideoContentTypeScreenContent
       ? kMaxScreenEncoderBitrateBps : kDefaultMaxEncoderBitrateBps;
   media_config_.init_bitrate = media_config_.average_bitrate =
       media_handler_->Budget().video_bps;
   media_config_.min_bitrate = 16000;
   media_config_.audio_fec_enabled = true;
-  // Quality priority lets large desktop updates drain while capture is paused.
-  media_handler_->SetFrameDeadline(
-      video_degradation_preference ==
-              MiniRtcVideoDegradationPreferenceMaintainResolution
-          ? 1000
-          : 250);
-  resolution_adapter_ = std::make_unique<ResolutionAdapter>(
-      video_quality, media_config_.max_frame_rate, video_content_type,
-      video_degradation_preference);
+  media_handler_->SetFrameDeadline(250);
+}
+
+int DataChannelTransport::UpdateVideoMinimums(
+    int min_short_edge, std::optional<MiniRtcVideoQualityFloor> min_quality) {
+  if (shutdown_) return -1;
+  std::unique_lock lock(video_streams_mutex_);
+  if (min_quality && *min_quality != video_min_quality_) {
+    video_min_quality_ = *min_quality;
+    for (auto& [id, stream] : video_streams_)
+      if (stream) stream->ResetQualityFeedback(video_min_quality_);
+  }
+  if (video_min_short_edge_ == min_short_edge) return 0;
+  video_min_short_edge_ = min_short_edge;
+  lock.unlock();
+  RequestAllVideoKeyFrames();
+  return 0;
 }
 
 int DataChannelTransport::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {
   if (quality < MiniRtcVideoQualityLow || quality > MiniRtcVideoQualityHigh ||
-      !minirtc::IsLiveVideoFrameRate(frame_rate) ||
-      preference > MiniRtcVideoDegradationPreferenceBalanced)
+      !minirtc::IsLiveVideoFrameRate(frame_rate))
     return -1;
+  preference = MiniRtcVideoDegradationPreferenceBalanced;
   std::future<int> result;
   {
     std::lock_guard settings_lock(video_settings_mutex_);
@@ -139,13 +155,11 @@ int DataChannelTransport::UpdateVideoSettings(
           if (self->shutdown_) return -1;
           self->media_config_ = config;
           self->video_quality_ = quality;
-          self->media_handler_->SetFrameDeadline(
-              preference == MiniRtcVideoDegradationPreferenceMaintainResolution
-                  ? 1000
-                  : 250);
+          self->media_handler_->SetFrameDeadline(250);
           for (auto& [stream, codec] : encoders) {
             stream->codec_.swap(codec);
             stream->applied_bitrate_ = stream->requested_frame_rate_ = 0;
+            stream->ResetQualityFeedback(self->video_min_quality_);
             stream->network_frame_rate_ = 0;
             stream->adapted_frame_rate_ = frame_rate;
             stream->adapted_width_ = stream->adapted_height_ = 0;
@@ -288,8 +302,23 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     stream->video_encode_pending_ = false;
     auto self = weak_self.lock();
     if (!self) return -1;
-    // A settings transaction may replace the encoder after frame admission.
-    if (codec != stream->codec_) return 0;
+    // Renegotiation may replace the encoder and its limits after admission.
+    // Keep a matching snapshot alive without locking during the encode.
+    std::shared_ptr<ResolutionAdapter> active_adapter;
+    WebVideoLimits limits;
+    int min_short_edge;
+    MiniRtcVideoQualityFloor min_quality;
+    std::shared_ptr<Stream::QualityFeedback> feedback;
+    {
+      std::shared_lock lock(self->video_streams_mutex_);
+      if (codec != stream->codec_ || !stream->resolution_adapter_) return 0;
+      active_adapter = stream->resolution_adapter_;
+      limits = stream->video_limits_;
+      min_short_edge = self->video_min_short_edge_;
+      min_quality = self->video_min_quality_;
+      feedback = stream->quality_feedback_;
+    }
+    auto& adapter = *active_adapter;
 
     auto track_ptr = weak_track.lock();
     if (!track_ptr || track_ptr->isClosed()) {
@@ -297,23 +326,31 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     }
 
     auto budget = self->media_handler_->Budget(stream->ssrc_);
-    budget.video_bps = std::min(budget.video_bps, stream->video_limits_.max_bitrate);
+    budget.video_bps = std::min(budget.video_bps, limits.max_bitrate);
     const auto now_ms = self->clock_->CurrentTimeMs();
     const bool keep_resolution =
         self->media_config_.video_degradation_preference ==
         MiniRtcVideoDegradationPreferenceMaintainResolution;
-    const int fps_limit = stream->video_limits_.FrameRate(
+    const int fps_limit = limits.FrameRate(
         std::min(self->media_config_.max_frame_rate, budget.max_fps),
         raw_frame.Width(), raw_frame.Height(), keep_resolution);
     const auto preference = self->media_config_.video_degradation_preference;
-    self->resolution_adapter_->SetPreferences(self->video_quality_, fps_limit, preference);
-    // Price the largest frame this stream can display at its cadence floor.
-    const auto budget_size = stream->video_limits_.Resolution(
+    adapter.SetPreferences(self->video_quality_, fps_limit, preference);
+    // Price the current picture, bounded by any new receiver limits.
+    const auto budget_size = limits.Resolution(
         raw_frame.Width(), raw_frame.Height(), 1, codec->GetEncoderResolutionLimits(),
-        self->resolution_adapter_->GetMaxPixelsForQuality());
-    const int network_fps = self->resolution_adapter_->FrameRateForBudget(
-        budget.video_bps, budget_size.first, budget_size.second,
-        stream->network_frame_rate_);
+        min_short_edge ? kMaxVideoPixels : adapter.GetMaxPixelsForQuality());
+    int network_fps = adapter.FrameRateForBudget(
+        budget.video_bps,
+        stream->adapted_width_ > 0 ? std::min(stream->adapted_width_, budget_size.first)
+                                   : budget_size.first,
+        stream->adapted_height_ > 0 ? std::min(stream->adapted_height_, budget_size.second)
+                                    : budget_size.second,
+        stream->network_frame_rate_, 0, min_quality);
+    if (feedback) {
+      std::lock_guard lock(feedback->mutex);
+      network_fps = feedback->cadence.Apply(network_fps);
+    }
     stream->network_frame_rate_ = network_fps;
     const int effective_fps = keep_resolution
         ? std::min(network_fps, std::max(1, static_cast<int>(fps_limit * budget.decode_scale)))
@@ -323,19 +360,23 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
       // Optional encoder hint: unsupported/failed settings must not be retried
       // on every frame. Admission still enforces FPS, regardless of support.
       stream->requested_frame_rate_ = effective_fps;
-      codec->SetTargetFrameRate(effective_fps);
+      if (codec->SetTargetFrameRate(effective_fps) != 0 &&
+          codec->SupportsInputFrameRateUpdates())
+        codec->SetInputFrameRate(effective_fps);
     }
     // Estimate bandwidth for the frames admitted to this stream.
     // Keep the negotiated preference intact. MaintainResolution already maps
     // to the source dimensions, bounded by the selected quality tier.
-    self->resolution_adapter_->SetPreferences(
-        self->video_quality_, effective_fps, preference);
-    const auto [source_width, source_height] = stream->video_limits_.Resolution(
+    adapter.SetPreferences(self->video_quality_, effective_fps, preference);
+    // Apply the preset in the adapter. Only the negotiated and hardware
+    // limits may constrain an explicit minimum.
+    const auto [source_width, source_height] = limits.Resolution(
         raw_frame.Width(), raw_frame.Height(), effective_fps,
         codec->GetEncoderResolutionLimits(),
-        self->resolution_adapter_->GetMaxPixelsForQuality());
+        min_short_edge ? kMaxVideoPixels : adapter.GetMaxPixelsForQuality());
+    const auto floor = VideoShortEdgeFloor(source_width, source_height, min_short_edge);
     int target_width = source_width, target_height = source_height;
-    self->resolution_adapter_->GetResolution(
+    adapter.GetResolution(
         std::max(16000,
                  static_cast<int>(budget.video_bps * budget.decode_scale)),
         source_width, source_height, &target_width, &target_height);
@@ -345,13 +386,13 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     const bool keyframe_recovery = keep_resolution && budget.keyframe_scale < 1;
     if (keyframe_recovery) {
       int floor_width = 0, floor_height = 0;
-      self->resolution_adapter_->GetStartupResolution(
+      adapter.GetStartupResolution(
           source_width, source_height, &floor_width, &floor_height);
       const int64_t floor_pixels = int64_t(floor_width) * floor_height;
       const int64_t desired = std::max(floor_pixels, static_cast<int64_t>(
           target_width * int64_t(target_height) * budget.keyframe_scale));
       while (int64_t(target_width) * target_height > desired) {
-        const auto next = self->resolution_adapter_->GetNextLowerResolution(
+        const auto next = adapter.GetNextLowerResolution(
             target_width, target_height, source_width, source_height);
         if (next.first <= 0 || next.second <= 0 ||
             int64_t(next.first) * next.second >= int64_t(target_width) * target_height)
@@ -372,13 +413,39 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
       // desktop needs 180p. Start with readable pixels; bounded keyframe/queue
       // recovery can still reduce them immediately on genuinely weak links.
       if (!keep_resolution)
-        self->resolution_adapter_->GetStartupResolution(
+        adapter.GetStartupResolution(
             source_width, source_height, &target_width, &target_height);
       stream->source_started_ms_ = now_ms;
+      stream->upgrade_window_ = {};
+      stream->encoder_budget_ = {};
       stream->downscale_since_ms_ = -1;
     }
     const int64_t current_pixels =
         int64_t(stream->adapted_width_) * stream->adapted_height_;
+    if (adapter.IsHighDetailBalancedDesktop()) {
+      const VideoAdaptationPolicy::NetworkHealth network{budget.loss_ratio,
+                                                        budget.queueing_delay_ms};
+      const bool healthy = budget.decode_scale >= 0.95 && budget.keyframe_scale >= 1 &&
+          budget.feedback_age_ms <= 1500 && network.Healthy();
+      stream->upgrade_window_.Observe(now_ms, healthy ? budget.video_bps : 0, 0);
+      // Limit only upward transitions. A single bad report must not shrink
+      // the current desktop or bypass the normal downgrade hysteresis.
+      if (current_pixels && !new_source &&
+          int64_t(target_width) * target_height > current_pixels) {
+        const int confirmed = stream->upgrade_window_.ConfirmedBps(now_ms);
+        const int ceiling = adapter.MaxUpgradePixels(
+            confirmed, 0, WebMediaHandler::KeyframeBudgetBytes(confirmed));
+        std::tie(target_width, target_height) = FitVideoResolution(
+            source_width, source_height, target_width, target_height, {},
+            std::max(ceiling, static_cast<int>(current_pixels)));
+      }
+    }
+    // A raised floor must also correct an existing stream immediately, even
+    // if the difference is smaller than the normal upgrade hysteresis.
+    if (target_width < floor.first || target_height < floor.second)
+      std::tie(target_width, target_height) = floor;
+    const bool below_floor = stream->adapted_width_ < floor.first ||
+                             stream->adapted_height_ < floor.second;
     const int64_t desired_pixels = int64_t(target_width) * target_height;
     const bool downscale = desired_pixels < current_pixels * 0.75;
     const bool upscale = desired_pixels > current_pixels * 1.35;
@@ -392,7 +459,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
         stream->downscale_since_ms_ >= 0 &&
         now_ms - stream->downscale_since_ms_ >= 2000;
     if (target_width > 0 && target_height > 0 &&
-        (new_source || !current_pixels ||
+        (new_source || !current_pixels || below_floor ||
          (downscale &&
           (pipeline_pressure || bandwidth_downscale || keyframe_recovery) &&
           now_ms - stream->last_resize_ms_ >= 1000) ||
@@ -421,7 +488,9 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
       return -1;
     }
     budget.video_bps = std::min(budget.video_bps,
-        self->resolution_adapter_->MaxMediaBitrate(encode_width, encode_height));
+        adapter.MaxMediaBitrate(encode_width, encode_height));
+    if (adapter.IsBalancedDesktop())
+      budget.video_bps = stream->encoder_budget_.Apply(now_ms, budget.video_bps);
     if (stream->applied_bitrate_ != budget.video_bps &&
         codec->SetTargetBitrate(budget.video_bps) == 0) {
       stream->applied_bitrate_ = budget.video_bps;
@@ -444,7 +513,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     }
     if (scale) {
       RawFrame scaled;
-      if (self->resolution_adapter_->ResolutionDowngrade(
+      if (adapter.ResolutionDowngrade(
               raw_frame, encode_width, encode_height, scaled) != 0) {
         if (should_force_i_frame) self->RequestVideoKeyFrame(stream_id);
         return -1;
@@ -461,10 +530,15 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
 
     const int encoded = codec->Encode(
         std::move(raw_frame),
-        [weak_self, track_shared,
-         stream_id](const EncodedFrame& encoded_frame) -> int {
+        [weak_self, track_shared, stream_id, feedback, active_adapter,
+         min_quality, effective_fps](const EncodedFrame& encoded_frame) -> int {
           auto self_track = weak_self.lock();
           if (!self_track) return -1;
+          if (feedback) {
+            std::lock_guard lock(feedback->mutex);
+            active_adapter->ObserveQuality(feedback->cadence, min_quality, encoded_frame,
+                                           self_track->clock_->CurrentTimeMs(), effective_fps);
+          }
 
           if (!track_shared || !track_shared->isOpen()) {
             LOG_WARN("[{}] Track closed, drop encoded frame size {}", stream_id,
@@ -814,15 +888,23 @@ void DataChannelTransport::ConfigureVideoFromAnswer(
       else
         packetizer =
             std::make_shared<::rtc::H264RtpPacketizer>(separator, config, 1150);
+      const auto feedback = WebVideoFeedback::Negotiate(
+          offer, remote, pt, stream.rtx_ssrc_);
       media_handler_->RegisterStream(
-          stream.ssrc_, std::make_shared<::rtc::RtcpSrReporter>(config));
+          stream.ssrc_, std::make_shared<::rtc::RtcpSrReporter>(config), feedback);
       packetizer->addToChain(media_handler_);
       stream.track_->setMediaHandler(packetizer);
       stream.video_codec_type_ = type;
+      // Each browser track can negotiate a different codec on the same connection.
+      stream.resolution_adapter_ = std::make_shared<ResolutionAdapter>(
+          video_quality_, media_config_.max_frame_rate, media_config_.video_content_type,
+          media_config_.video_degradation_preference, type);
       stream.video_limits_ = *limits;
+      stream.ResetQualityFeedback(video_min_quality_);
       stream.codec_ = std::move(encoder);
-      LOG_INFO("Web video [{}] negotiated {} (PT {}) using {}", remote.mid(),
-               accepted->format, pt, stream.codec_->GetEncoderName());
+      LOG_INFO("Web video [{}] negotiated {} (PT {}) using {}, RTX PT={} AST={}",
+               remote.mid(), accepted->format, pt, stream.codec_->GetEncoderName(),
+               feedback.rtx_pt, feedback.abs_send_time);
       break;
     }
     if (!stream.codec_)

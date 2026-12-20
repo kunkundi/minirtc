@@ -11,7 +11,7 @@ option_end()
 option("MINIRTC_ENABLE_AOM")
     set_default(false)
     set_showmenu(true)
-    set_description("Build the optional libaom codec backends (AV1 software fallback uses SVT-AV1 and dav1d)")
+    set_description("Build libaom and enable AV1 SVC sending for compatible native peers")
 option_end()
 
 option("AMD_AMF_SDK_DIR")
@@ -117,6 +117,7 @@ else
 end
 
 if is_config("MINIRTC_ENABLE_AOM", true) then
+    add_defines("MINIRTC_ENABLE_AOM=1")
     add_requires("aom 3.9.0", {system = false, configs = {shared = false}})
     add_packages("aom")
 end
@@ -222,9 +223,6 @@ target("ice")
     set_kind("object")
     add_deps("log", "common", "ws")
     add_files("src/ice/*.cpp")
-    if is_plat("windows") then
-        add_syslinks("iphlpapi", {public = true})
-    end
     add_includedirs("src/ws", "src/ice", "src/api", {public = true})
     
 target("ws")
@@ -474,6 +472,18 @@ target("turn_policy_test")
     add_files("tests/ice/turn_policy_test.cpp")
     add_includedirs("src/api", "src/ice")
     add_packages("nlohmann_json")
+
+-- Direct desktop probing regression coverage (CrossDesk #1184 / #1192).
+target("probe_controller_recovery_test")
+    set_kind("binary")
+    set_default(false)
+    add_deps("log")
+    add_files("tests/qos/probe_controller_recovery_test.cpp",
+              "src/qos/probe_controller.cc",
+              "src/qos/packet_loss_tracker.cc",
+              "src/common/api/units/*.cc")
+    add_includedirs("src/common", "src/qos", "src/api", "src/common/api",
+                    "src/media/resolution_adapter")
 
 target("turn_relay_probe")
     set_kind("binary")

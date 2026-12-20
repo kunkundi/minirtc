@@ -37,6 +37,8 @@ class DataChannelConnection : public ConnectionInterface {
                      const char* stream_id) override;
   int RequestVideoKeyFrame(const char* stream_id) override;
   int RequestAllVideoKeyFrames() override;
+  int UpdateVideoMinimums(int min_short_edge,
+                          std::optional<MiniRtcVideoQualityFloor> min_quality) override;
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference) override;
   int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,

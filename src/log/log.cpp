@@ -3,6 +3,9 @@
 
 #include <spdlog/async.h>
 #include <spdlog/sinks/dist_sink.h>
+#ifdef _WIN32
+#include <spdlog/sinks/msvc_sink.h>
+#endif
 
 #include <filesystem>
 
@@ -58,7 +61,14 @@ std::vector<spdlog::sink_ptr> Outputs(const std::string& directory,
                                     MiniRtcOnLog callback, void* user_data) {
   if (level == MiniRtcLogOff) return {};
   if (callback) return {std::make_shared<CallbackSink>(callback, user_data)};
-  return {std::make_shared<spdlog::sinks::stdout_color_sink_mt>(),
+  // A blocked WriteConsole would stall file output and hold spdlog's
+  // console lock across unrelated loggers in the host process.
+#ifdef _WIN32
+  using DiagnosticSink = spdlog::sinks::msvc_sink_mt;
+#else
+  using DiagnosticSink = spdlog::sinks::stdout_color_sink_mt;
+#endif
+  return {std::make_shared<DiagnosticSink>(),
           std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
               directory + "/minirtc.log", 5 * 1024 * 1024, 3)};
 }

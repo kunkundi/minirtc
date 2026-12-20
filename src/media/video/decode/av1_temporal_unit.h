@@ -23,6 +23,11 @@ struct Av1Sequence {
   int width = 0;
   int height = 0;
   bool reduced_header = false;
+  // A negative bit count disables non-reference detection for sequences
+  // with timing models or frame IDs that the low-delay encoder does not use.
+  int order_hint_bits = -1;
+  int screen_content_tools = 0;
+  bool adaptive_integer_mv = false;
 };
 
 struct Av1TemporalUnit {
@@ -30,6 +35,7 @@ struct Av1TemporalUnit {
   bool sequence_changed = false;
   bool has_picture = false;
   bool key_frame = false;
+  bool disposable = false;
 };
 
 // Retain the sequence for subsequent frames. Only commit it after validating

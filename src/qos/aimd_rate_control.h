@@ -56,6 +56,7 @@ class AimdRateControl {
   DataRate Update(const RateControlInput& input, Timestamp at_time);
   void SetInApplicationLimitedRegion(bool in_alr);
   void SetEstimate(DataRate bitrate, Timestamp at_time);
+  void SetProbeEstimate(DataRate bitrate, Timestamp at_time);
 
   // Returns the increase rate when used bandwidth is near the link capacity.
   double GetNearMaxIncreaseRateBpsPerSecond() const;

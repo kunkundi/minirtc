@@ -37,9 +37,15 @@ class MiniRtcConnection : public ConnectionInterface {
   int RequestVideoKeyFrame(const char* stream_id) override;
   int RequestAllVideoKeyFrames() override;
   int UpdateVideoBitrateLimit(int max_bitrate_bps) override;
+  int SetVideoPlayoutSmoothing(bool enabled) override;
+  int VideoSourceFrameRateLimit() override;
+  int SetVideoLayerLimit(const char* stream_id, int max_spatial_id,
+                         int max_temporal_id) override;
   int SetVideoSendPaused(bool paused) override;
   int SetAudioSendPaused(bool paused) override;
   int UpdateVideoResolution(int width, int height) override;
+  int UpdateVideoMinimums(int min_short_edge,
+                          std::optional<MiniRtcVideoQualityFloor> min_quality) override;
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference) override;
   int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,

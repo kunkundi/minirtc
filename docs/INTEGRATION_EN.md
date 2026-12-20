@@ -69,7 +69,7 @@ The repository includes a `harmony` Xmake target path, dependency recipes, and a
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `MINIRTC_ENABLE_AOM` | `false` | Build optional libaom backends; this does not change codec-factory selection |
+| `MINIRTC_ENABLE_AOM` | `false` | Enable libaom for [two-spatial-layer AV1 sending](#video-layers). Receivers can leave it off. |
 | `USE_CUDA` | `false` | Compile NVIDIA codec backends on supported platforms |
 | `CUDA_DIR` | Empty; auto-detected | Explicit configuration takes priority, followed by `CUDA_PATH` / `CUDA_HOME` and common installation paths |
 | `MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES` | `false` | Allow ICE candidate gathering from VPN / TUN and other virtual interfaces |
@@ -125,8 +125,8 @@ MiniRtcParams MakeParams(const char* login_identity,
   params.native_video_output = false;
   params.av1_encoding = false;
   params.turn_mode = MiniRtcTurnAutoUdpTcp;
-  params.direct_start_bitrate_bps = 2500000;
-  params.relay_start_bitrate_bps = 1500000;
+  params.direct_start_bitrate_bps = 300000;
+  params.relay_start_bitrate_bps = 300000;
   params.disable_receiver_padding_probing = true;
   params.enable_srtp = true;
   params.video_content_type = MiniRtcVideoContentTypeScreenContent;
@@ -145,7 +145,7 @@ MiniRtcParams MakeParams(const char* login_identity,
 
 `signal_server_ip` accepts a hostname, an IP address, a host/path, or a `wss://` / `https://` URL. An explicit port in the address takes precedence over `signal_server_port`. Use `MiniRtcParseSignalServerAddress` to validate and split the address. The example port `9099` is supplied by the application.
 
-`direct_start_bitrate_bps` and `relay_start_bitrate_bps` set the local native media sender's initial bandwidth estimates for direct and relay paths, in bps, within 300000–20000000. Zero or out-of-range values use 2500000 and 1500000 respectively; network feedback continues to adjust bandwidth after connection. With `use_cfg_file=true`, `MiniRtcInit` reads the same keys from the INI's `[bandwidth]` section, using defaults for missing or invalid values. Rebuild the application and library together for the extended `MiniRtcParams` structure.
+`direct_start_bitrate_bps` and `relay_start_bitrate_bps` set the local native media sender's initial bandwidth estimates for direct and relay paths, in bps, within 300000–20000000. Both estimates default to 300000 bps for zero or out-of-range values. The sender uses probe results and network feedback to adjust the rate after connection. With `use_cfg_file=true`, `MiniRtcInit` reads the same keys from the INI's `[bandwidth]` section, using defaults for missing or invalid values. Rebuild the application and library together for the extended `MiniRtcParams` structure.
 
 `disable_receiver_padding_probing` defaults to `false`, preserving receiver-side padding probes. With `true`, each native connection suppresses padding probes until its first local video RTP packet enters the send queue; receiving remote video or sending audio/application data does not lift the restriction. Once local video starts, normal probing and ALR bandwidth recovery during static content remain available; the video pause API still controls paused sending. This applies to direct and relay paths, not browser WebRTC. INI mode reads the same boolean key from `[bandwidth]`, defaulting to `false` for missing or invalid values. Changing the parameter after creating a connection does not update that connection.
 
@@ -233,6 +233,87 @@ With native output, `frame.data` may be null even though `size` still contains t
 
 The initial `video_frame_rate` accepts 30, 60, 120 or 144 fps. Other values normalize to 60. During a session, `MiniRtcUpdateVideoSettings` also accepts 15 fps. Degradation preferences are `MaintainFrameRate`, `MaintainResolution`, and `Balanced`. The application still supplies captured frames at an appropriate cadence.
 
+### Set video size and quality floors
+
+After `MiniRtcConnectionConnected`, the sender can set a floor for all displays on that connection using the remote ID and byte count from the callback. Apply it again after reconnecting.
+
+```c
+int result = MiniRtcUpdateVideoMinimums(
+    peer, remote_id, remote_id_size, 720, MiniRtcVideoQualityFloorMedium);
+```
+
+Pass 0 to remove the short-edge floor (the default), or 2–16384 physical pixels. Odd values round up to the next even number. The function returns 0 on success and -1 for invalid input or an unavailable connection. Each display keeps its aspect ratio. With a floor of 720, 1920×1080 can shrink to 1280×720, 1080×1920 to 720×1280, and 800×600 stays at its original size.
+
+The floor applies at startup, during bandwidth and encoder adaptation, and on keyframe retries. It takes precedence over the quality preset. The source, the viewport set by `MiniRtcUpdateVideoResolution`, the encoder and the negotiated receiver limits still bound the result. The floor constrains encoder input dimensions without changing SVC layer selection or reserving bandwidth. A constrained link may require heavier compression or longer frame intervals.
+
+The last argument sets a best-effort quality floor, independent of the preset in `MiniRtcUpdateVideoSettings`. Both floors default to off. Pass `0, MiniRtcVideoQualityFloorOff` to clear both. Use `MiniRtcUpdateVideoMinShortEdge` to change only the short edge.
+
+| Quality floor | H.264 QP | H.265 average QP | AV1 quantizer (0–63) |
+| --- | ---: | ---: | ---: |
+| `MiniRtcVideoQualityFloorOff` | — | — | — |
+| `MiniRtcVideoQualityFloorLow` | 40 | 38 | 46 |
+| `MiniRtcVideoQualityFloorMedium` | 37 | ≈35 | 42 |
+| `MiniRtcVideoQualityFloorHigh` | 34 | ≈31 | 36 |
+
+These are adaptation thresholds for delta frames. An enabled floor reduces the frame rate when the picture budget is tight or the mean quantizer stays above the threshold. The sender can step down to 5 fps and recover as conditions improve. When usable feedback is missing, including HEVC with only sample QP, the sender estimates cost from the bitrate and picture size. It can send frames below the target to avoid freezing. The thresholds do not impose a hard per-frame QP cap or guarantee identical visual quality across encoders.
+
+### Bitrate pushback for native screen sharing
+
+The sender checks whether the queue needs at least 60 ms to drain and the recent delta frame size exceeds the remaining budget. Two consecutive overruns within 250 ms cap the encoder target by up to 15% of the current allocation, accounting for reductions already applied by the pacer. Frame cadence uses the original media budget. The cap expires after 150 ms below 30 ms of queued media, or after 600 ms without another confirmed overrun. The sender still rejects new frames if the queue reaches 120 ms or the oldest packet has waited 150 ms.
+
+### Video playout smoothing on native connections
+
+Smoothing is off by default. For INI-based ID connections, set the default for new connections in the MiniRTC configuration file.
+
+```ini
+[video decoding]
+playout_smoothing = true
+```
+
+On an active native ID or direct IP connection, call `MiniRtcSetVideoPlayoutSmoothing(peer, remote_id, remote_id_size, true)` to enable smoothing for all incoming video streams. Pass `false` to disable it. Reconnecting restores the default. Smoothing delays early frames by up to 50 ms before decoding. Keyframes and frames in recovery bypass the delay, as do all frames for 750 ms after local mouse or keyboard input.
+
+<a id="video-layers"></a>
+
+### Scalable video coding (SVC) on native connections
+
+Native video defaults to a single layer (L1T1). High RTT and sustained packet loss do not enable L1T2. For INI-based ID connections, enable layering on the sender with the following setting.
+
+```ini
+[video encoding]
+experimental_svc = true
+```
+
+For ID or direct IP connections, call `MiniRtcSetExperimentalSvc(peer, true)` after creating the peer and before negotiation. Pass `false` to return to one layer. At initialization, an explicit INI value takes precedence over an earlier API call. Only future native connections use the new setting. Active connections keep their settings. The `playout_smoothing` setting under `[video decoding]` controls receive smoothing independently.
+
+Enabling SVC requests L1T2 and allows AV1 spatial negotiation. Encoders without temporal layering support can fall back to one layer. Temporal layering is a sender setting. Spatial AV1 requires both peers to opt in and a sender built with libaom. `MiniRtcSetVideoLayerLimit` only caps existing layers and cannot enable SVC.
+
+Native H.264 and H.265 peers can negotiate `a=x-minirtc-discardable:1 14`. Each disposable T1 packet and the first packet of the following T0 delta frame carry a four-byte RTP extension. This requires the one-byte absolute send time extension on a different ID. The receiver can then skip missing T1 packets while preserving earlier reference losses for repair. Peers without this capability use normal loss recovery.
+
+Layer IDs start at zero. Each video stream uses one SSRC. All spatial layers for a capture share one RTP timestamp. The sender filters temporal enhancement frames before assigning RTP sequence numbers or generating repair packets. When the pacing queue backs up, the sender can suspend T1 until the queue drains. Keyframes always belong to T0.
+
+| Mode | Encoder | Layer selection |
+| --- | --- | --- |
+| `L1T2` | OpenH264, NVENC H.264 / H.265 / AV1, Android MediaCodec H.264 | T0 typically retains half the frame rate at the same resolution |
+| `L1T2` | Windows Media Foundation, AMD AMF or low-latency macOS 11.3+ VideoToolbox for H.264 / H.265 | Request two temporal layers where supported. Filter only pictures the bitstream or encoder identifies as non-reference |
+| `L1T2` | SVT-AV1 | All low-delay reference pictures belong to T0. Only higher-level non-reference pictures belong to T1. Available in default builds |
+| `L1T2` | Windows Media Foundation, AMD AMF and Android MediaCodec for AV1 | Request two temporal layers. Only filter a single displayed inter picture when its header confirms that it refreshes no reference slots |
+| `L2T2` | libaom AV1 with `MINIRTC_ENABLE_AOM` enabled | S0 has about half the input width and height. S1 preserves the full size. At low rates the sender suspends S1. It resumes from the current S0 base picture without an extra keyframe. Inputs with a short side below 180 pixels use `L1T2` |
+
+[NVENC 13.0](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/) probes temporal SVC support separately for H.264, H.265 and AV1. With SVC enabled, MiniRTC requests L1T2 when the device supports at least two layers and retries with a single layer if the driver rejects the configuration. Windows also tries Media Foundation when direct NVENC cannot enable layered H.265. The `video_encoder` statistic reports NVENC L1T2 only after the bitstream contains an independently discardable picture.
+
+Some Intel AV1 drivers emit extra keyframes during bitrate changes and can report an asynchronous error after accepting a new bitrate. Media Foundation reopens the encoder at the current bitrate and retries the frame. A startup error or a second failure in the same session disables the layering request on retry.
+
+Native peers negotiate two spatial layers for AV1 separately in each direction. The sender advertises `a=x-minirtc-av1-svc-send:L2T2` and the receiver advertises `a=x-minirtc-av1-svc-recv:L2T2`. The receiver uses dav1d for the negotiated direction. Render each frame at its reported dimensions. Legacy peers retain a single resolution. The sender can still filter non-reference SVT-AV1 pictures. Browser connections do not use these private attributes.
+
+After connecting, use `MiniRtcSetVideoLayerLimit` to cap one outgoing stream for one peer. The final arguments are the maximum spatial and temporal IDs respectively. Each accepts 0 or 1. Replace `display` with your registered outgoing stream ID.
+
+```c
+// Base layers only. Use (0, 1) to keep both temporal layers at the lower resolution.
+int result = MiniRtcSetVideoLayerLimit(peer, remote_id, remote_id_size, "display", 0, 0);
+```
+
+Pass `(1, 1)` to restore automatic selection. A return value of 0 means the caps were recorded for subsequent frames. Encoder capabilities and available bitrate can further limit the layers. Single-layer encoders keep sending their base layer. Invalid arguments, unknown peers or streams, and unsupported transports return -1.
+
 <a id="video-bitrate"></a>
 
 ### Estimate video bitrate
@@ -249,7 +330,9 @@ MiniRtcVideoBitrateEstimate EstimateScreenVideo(void) {
 }
 ```
 
-Both fields are in bits per second. `recommended_bps` is the suggested video payload rate. `maximum_bps` is the ceiling for this content. Screen sharing scales with frame rate up to 144 fps. For cameras, pass `MiniRtcVideoContentTypeRealtimeVideo`. The estimate depends on resolution and `maximum_bps` is zero because the transport allocates bandwidth. Two zero fields indicate invalid input.
+Both fields are in bits per second. `recommended_bps` is the suggested video payload rate. `maximum_bps` is the ceiling for this content. Screen sharing uses a continuous estimate based on pixel count and frame rate, with a minimum area of 320×180 pixels and a maximum of 144 fps. For cameras, pass `MiniRtcVideoContentTypeRealtimeVideo`. The estimate depends on resolution and `maximum_bps` is zero because the transport allocates bandwidth. Two zero fields indicate invalid input.
+
+At 60 fps, the recommended rate and ceiling are 17 and 20 Mbps for 1080p and 50 and 64 Mbps for UHD (3840×2160). Other sizes use their actual pixel count within the preset limits. On native connections, balanced mode also uses recent delta frame sizes, encoder quantization parameters (QP) and queue health to adjust resolution per stream. This feedback only affects live adaptation. It leaves the estimate unchanged.
 
 To migrate from `screen_bitrate.h`, include `<minirtc.h>` and link the updated MiniRTC library. The query estimates payload rates only. When setting a per-peer video budget with `MiniRtcUpdateVideoBitrateLimit`, allow for multiple streams, packet overhead and repair traffic.
 

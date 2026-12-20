@@ -768,6 +768,9 @@ std::string IceAgent::GenerateLocalSdp() {
     local_sdp_ += data_stream_sdp_;
   }
 
+  if (CanRetryRelay()) {
+    local_sdp_ += std::string(kRelayRetryAttribute) + "\r\n";
+  }
   if (!use_reliable_ice_ && !MiniRtcIsRelayOnly(turn_mode_) &&
       g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
                                    "relay-upgrade-timeout") != nullptr) {
@@ -871,6 +874,9 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   if (fingerprints->fingerprint.empty()) enable_srtp_ = false;
   // Both peers must agree to keep checking after the first regular nomination.
   // An unmodified peer continues to use the standard libnice behavior.
+  relay_retry_enabled_ = CanRetryRelay() && SupportsRelayRetry(remote_sdp);
+  nice_agent_set_relay_retry(agent_, stream_id_, NICE_COMPONENT_TYPE_RTP,
+                             relay_retry_enabled_.load());
   const bool has_upgrade_extension =
       g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
                                    "relay-upgrade-timeout") != nullptr;
@@ -988,6 +994,7 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
       std::to_string(sample->component_id) + "/" + base + ":" +
       std::to_string(nice_address_get_port(&sample->base_addr));
   NatMappingAnalysis analysis;
+  const auto now = g_get_monotonic_time() / 1000;
   {
     std::lock_guard<std::mutex> lock(self->nat_mutex_);
     if (!self->nat_samples_.count(key) && self->nat_samples_.size() >= 64)
@@ -997,7 +1004,7 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
     samples.push_back(
         {server_ip, static_cast<uint16_t>(server_port), mapped,
          static_cast<uint16_t>(nice_address_get_port(&sample->addr)),
-         sequence});
+         sequence, now});
     if (self->punch_config_.enabled() && PunchPlatformSupported()) {
       auto& snapshot = self->punch_snapshots_[key];
       if (!snapshot.socket) {
@@ -1024,9 +1031,10 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
           {snapshot.socket, snapshot.generation, server_ip, mapped,
            static_cast<uint16_t>(server_port),
            static_cast<uint16_t>(nice_address_get_port(&sample->addr)),
-           g_get_monotonic_time() / 1000, sequence});
+           now, sequence});
     }
-    analysis = AnalyzeNatMappings(samples);
+    analysis = AnalyzeNatMappings(samples, now,
+                                  self->punch_config_.mapping_sample_max_age_ms);
   }
   if (self->punch_config_.enabled() && analysis.samples >= 2) {
     self->DispatchIceCallback([self] {
@@ -1036,9 +1044,10 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
   }
   LOG_INFO(
       "ICE STUN sample: sequence={} samples={} mapping={} "
-      "port_pattern={} step={}",
+      "port_pattern={} step={} exits={} stable={} dependent={} insufficient={}",
       sequence, analysis.samples, analysis.mapping, analysis.port_pattern,
-      analysis.port_step);
+      analysis.port_step, analysis.exits(), analysis.stable_exits,
+      analysis.dependent_exits, analysis.insufficient_exits);
   LOG_DEBUG("ICE STUN sample session={:016x} base={} server={}:{} mapped={}:{}",
             self->punch_log_id_.load(), key, server_ip, server_port, mapped,
             nice_address_get_port(&sample->addr));
@@ -1418,6 +1427,7 @@ void IceAgent::CleanupDtls() {
   }
   bio_ = nullptr;
   dtls_started_ = false;
+  relay_retry_enabled_ = false;
   dtls_handshake_done_ = false;
   dtls_peer_verified_ = false;
   dtls_failed_ = false;
@@ -1508,6 +1518,11 @@ long IceAgent::bio_nice_ctrl(BIO* b, int cmd, long num, void* ptr) {
   }
 }
 
+bool IceAgent::CanRetryRelay() const {
+  return enable_srtp_ && !direct_policy_.enabled() && !use_reliable_ice_ &&
+         turn_mode_ != MiniRtcTurnDisabled;
+}
+
 int IceAgent::StartDtls(bool is_client) {
   if (dtls_failed_ || send_disabled_ || destroyed_) return -1;
   if (dtls_started_ || !ShouldUseDtls()) return 0;
@@ -1563,6 +1578,12 @@ int IceAgent::StartDtls(bool is_client) {
   }
 
   SSL_set_app_data(ssl_, this);
+  dtls_rtt_us_ =
+      nice_agent_get_selected_rtt_us(agent_, stream_id_, NICE_COMPONENT_TYPE_RTP);
+  DTLS_set_timer_cb(ssl_, [](SSL* ssl, unsigned int previous) {
+    const auto* self = static_cast<IceAgent*>(SSL_get_app_data(ssl));
+    return DtlsHandshakeTimer::NextTimeoutUs(previous, self->dtls_rtt_us_);
+  });
 
   bio_ = BIO_new(BIO_s_nice());
   if (!bio_) {
@@ -1587,7 +1608,21 @@ int IceAgent::StartDtls(bool is_client) {
   }
   int err = SSL_get_error(ssl_, ret);
   if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-    LOG_INFO("DTLS handshake started, awaiting peer packets...");
+    LOG_INFO("DTLS handshake started, initial retransmit={} ms",
+             DtlsHandshakeTimer::NextTimeoutUs(0, dtls_rtt_us_) / 1000);
+    std::function<void()> on_stall;
+    if (controlling_ && relay_retry_enabled_) {
+      on_stall = [this] {
+        if (!agent_ || destroyed_ || send_disabled_ || dtls_failed_ ||
+            dtls_handshake_done_ || !relay_retry_enabled_)
+          return;
+        if (nice_agent_retry_relay(agent_, stream_id_, NICE_COMPONENT_TYPE_RTP)) {
+          LOG_WARN("DTLS stalled, nominating one validated alternate relay");
+        } else {
+          LOG_DEBUG("DTLS stalled, no eligible relay replacement");
+        }
+      };
+    }
     dtls_timer_.Start(
         ssl_, gcontext_.load(), std::chrono::milliseconds(kDtlsHandshakeTimeoutMs),
         [this](DtlsHandshakeTimer::Failure failure) {
@@ -1600,7 +1635,8 @@ int IceAgent::StartDtls(bool is_client) {
             log_openssl_errors();
           }
           FailDtlsHandshake();
-        });
+        },
+        std::move(on_stall));
     return 0;
   }
   LOG_ERROR("DTLS handshake start failed, err={}", err);
@@ -1613,6 +1649,8 @@ int IceAgent::StartDtls(bool is_client) {
 void IceAgent::FailDtlsHandshake(MiniRtcDirectError error) {
   dtls_timer_.Stop();
   if (dtls_failed_.exchange(true) || destroyed_ || send_disabled_) return;
+  dtls_handshake_done_ = false;
+  dtls_peer_verified_ = false;
   if (direct_policy_.enabled() && direct_error_) direct_error_(error);
   if (on_state_changed_) {
     on_state_changed_(agent_, stream_id_, 1, NICE_COMPONENT_STATE_FAILED,
@@ -1756,6 +1794,7 @@ void IceAgent::OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
   if (file_in_) fwrite(buffer, 1, size, file_in_);
 #endif
 
+  if (dtls_failed_ || send_disabled_ || destroyed_) return;
   if (punch_remote_supported_ && dtls_peer_verified_) MaybeStartPunch();
   if (punch_negotiated_once_ &&
       punch::IsMagic(reinterpret_cast<uint8_t*>(buffer), size)) {
@@ -1775,7 +1814,6 @@ void IceAgent::OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
       IsDtlsRecord(reinterpret_cast<uint8_t*>(buffer), size);
   const bool use_dtls = ShouldUseDtls();
   if (use_dtls && looks_dtls) {
-    if (dtls_failed_ || send_disabled_ || destroyed_) return;
     if (dtls_started_) {
       {
         std::lock_guard<std::mutex> lk(dtls_mutex_);
@@ -1959,10 +1997,16 @@ bool IceAgent::CompleteDtlsHandshake() {
   dtls_peer_verified_ = true;
   dtls_handshake_done_ = true;
   dtls_timer_.Stop();
+  LOG_INFO("DTLS peer fingerprint verified");
+  if (on_cb_dtls_done_) {
+    const int error = on_cb_dtls_done_(user_ptr_);
+    if (error) {
+      FailDtlsHandshake(static_cast<MiniRtcDirectError>(error));
+      return false;
+    }
+  }
   RememberDirectPath();
   MaybeStartPunch();
-  LOG_INFO("DTLS peer fingerprint verified");
-  if (on_cb_dtls_done_) on_cb_dtls_done_(user_ptr_);
   return true;
 }
 

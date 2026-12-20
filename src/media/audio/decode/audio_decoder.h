@@ -38,6 +38,12 @@ class AudioDecoder : public MediaCodec {
   int DecodePacket(const uint8_t* data, size_t size, uint16_t sequence,
                    uint32_t timestamp,
                    std::function<void(uint8_t*, int)> on_frame);
+  // A confirmed 10 ms hole on the playout clock. Only the immediately
+  // following packet can carry redundancy for it.
+  int DecodeMissingPacket(const uint8_t* next, size_t size, uint16_t sequence,
+                          uint32_t timestamp,
+                          const std::function<void(uint8_t*, int)>& on_frame);
+  void ResetPlayout();
   struct RecoveryStats {
     uint64_t fec_attempts = 0;  // Opus may internally fall back to PLC.
     uint64_t plc_frames = 0;

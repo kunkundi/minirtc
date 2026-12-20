@@ -84,8 +84,10 @@ int OpenH264Decoder::Init() {
     return -1;
   }
 
-  // 1 thread for decoding, do not use more threads
-  int decode_thread_count = 1;
+  // Decode on MiniRTC's decode queue. Even one OpenH264 worker pipelines
+  // DecodeFrameNoDelay by one picture, pairing the previous pixels with
+  // this frame's timestamps and leaving the last desktop update pending.
+  int decode_thread_count = 0;
   ret = openh264_decoder_->SetOption(DECODER_OPTION_NUM_OF_THREADS,
                                      &decode_thread_count);
   if (ret != cmResultSuccess) {

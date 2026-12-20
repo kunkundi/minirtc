@@ -47,6 +47,7 @@ class VideoChannelSend : public MediaChannel {
   void OnReceiveNack(
       const std::vector<uint16_t>& nack_sequence_numbers) override;
 
+  void OnPacketsAcknowledged(std::vector<webrtc::VideoPacketAck> acks);
   void OnRttUpdate(int64_t rtt_ms) override;
 
   std::vector<std::unique_ptr<RtpPacket>> GeneratePadding(
@@ -61,7 +62,8 @@ class VideoChannelSend : public MediaChannel {
                   std::shared_ptr<PacedSender> packet_sender) override;
   void Initialize(rtp::PAYLOAD_TYPE payload_type,
                   std::shared_ptr<PacedSender> packet_sender,
-                  bool rtx_enabled);
+                  rtp::PAYLOAD_TYPE rtx_pt, bool hevc_aggregation = false,
+                  bool discardable_hint = false);
   void Destroy() override;
   void SetFecEnabled(bool enabled) override { fec_enabled_ = enabled; }
   void SetFecProtection(const FecProtectionConfig& config) override;
@@ -91,6 +93,7 @@ class VideoChannelSend : public MediaChannel {
 
  private:
   int32_t ReSendPacket(uint16_t packet_id);
+  void StoreForRetransmission(std::unique_ptr<webrtc::RtpPacketToSend> packet);
   void ProcessPendingNacks();
   void MaybeSendSenderReport(const webrtc::RtpPacketToSend& packet);
 
@@ -99,6 +102,7 @@ class VideoChannelSend : public MediaChannel {
   std::shared_ptr<PacedSender> paced_sender_ = nullptr;
   std::shared_ptr<IceAgent> ice_agent_ = nullptr;
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;
+  bool discardable_hint_ = false;
   std::unique_ptr<RtpPacketizer> rtp_packetizer_ = nullptr;
   std::unique_ptr<RtpPacketizer> padding_packetizer_ = nullptr;
   std::optional<uint8_t> abs_send_time_ext_id_;
@@ -106,7 +110,7 @@ class VideoChannelSend : public MediaChannel {
  private:
   uint32_t ssrc_ = 0;
   uint32_t rtx_ssrc_ = 0;
-  bool rtx_enabled_ = false;
+  rtp::PAYLOAD_TYPE rtx_pt_ = rtp::UNDEFINED;
   bool fec_enabled_ = false;
   struct FecSendState;
   std::shared_ptr<FecSendState> fec_state_;

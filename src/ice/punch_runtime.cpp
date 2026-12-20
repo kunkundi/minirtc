@@ -136,10 +136,8 @@ bool PunchRuntime::BaseAlive(bool refresh_interface) {
 }
 bool PunchRuntime::Prepare(const Json& p) {
   const auto now = g_get_monotonic_time() / 1000;
-  const bool observation_valid =
-      ClassifyPunchMapping(snapshot_, epoch_, now,
-                           local_config_.mapping_sample_max_age_ms) !=
-      PunchMapping::Unknown;
+  const bool observation_valid = IsSingleExitMapping(ClassifyPunchMapping(
+      snapshot_, epoch_, now, local_config_.mapping_sample_max_age_ms));
   const auto reject = [this](const char* reason) {
     LOG_DEBUG("ICE punch session={:016x} event=prepare-failed reason={}",
              log_id_, reason);
@@ -220,10 +218,8 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
   constexpr uint32_t kBatchSocketLimit = 8;
   const int64_t started = g_get_monotonic_time();
   const int64_t now = started / 1000;
-  const bool observation_valid =
-      ClassifyPunchMapping(snapshot_, epoch_, now,
-                           local_config_.mapping_sample_max_age_ms) !=
-      PunchMapping::Unknown;
+  const bool observation_valid = IsSingleExitMapping(ClassifyPunchMapping(
+      snapshot_, epoch_, now, local_config_.mapping_sample_max_age_ms));
   if (stopped_) return Result::Failed;
   if (now >= original_deadline_ || now >= remote_snapshot_deadline_ ||
       !observation_valid) {
@@ -268,10 +264,8 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
 }
 void PunchRuntime::Start(const Id& round, int64_t now) {
   if (stopped_ || budget_) return;
-  const bool observation_valid =
-      ClassifyPunchMapping(snapshot_, epoch_, now,
-                           local_config_.mapping_sample_max_age_ms) !=
-      PunchMapping::Unknown;
+  const bool observation_valid = IsSingleExitMapping(ClassifyPunchMapping(
+      snapshot_, epoch_, now, local_config_.mapping_sample_max_age_ms));
   if (!observation_valid || now >= remote_snapshot_deadline_ ||
       !BaseAlive(true)) {
     Stop("ineligible");

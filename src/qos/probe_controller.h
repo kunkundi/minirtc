@@ -82,6 +82,7 @@ class ProbeController {
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
   void SetRelayPath(bool relay_path);
   void OnVideoPacketSent();
+  void HoldProbesUntil(Timestamp until);
   void OnVideoSendPaused(bool paused);
   void OnProbeSent(int id, Timestamp at_time);
   void OnProbeResult(int id, double received_fraction = 1.0);
@@ -109,13 +110,23 @@ class ProbeController {
 
   [[nodiscard]] std::vector<ProbeClusterConfig> RequestProbe(Timestamp at_time);
 
+  // Trigger one bounded upward probe when the application raises video
+  // quality or cadence. Direct paths only; congestion and in-flight probes
+  // keep precedence so manual changes cannot inject a burst during backoff.
+  [[nodiscard]] std::vector<ProbeClusterConfig> RequestManualProbe(
+      Timestamp at_time);
+
   // Resets the ProbeController to a state equivalent to as if it was just
   // created EXCEPT for configuration settings like
   // `enable_periodic_alr_probing_`, `network_available_` and the path profile.
   void Reset(Timestamp at_time);
 
   [[nodiscard]] std::vector<ProbeClusterConfig> Process(
-      Timestamp at_time, bool direct_recovery = false);
+      Timestamp at_time, bool direct_recovery = false,
+      bool recheck_loss_limit = false, bool retry_unmeasured_startup = false);
+  bool IsLossRecoveryProbe(int id) const {
+    return id == loss_recovery_probe_id_ && IsProbeResultValid(id);
+  }
 
  private:
   enum class State {
@@ -132,7 +143,7 @@ class ProbeController {
       Timestamp at_time);
   [[nodiscard]] std::vector<ProbeClusterConfig> InitiateProbing(
       Timestamp now, const std::vector<DataRate>& bitrates_to_probe,
-      bool probe_further);
+      bool probe_further, bool recheck_loss_limit = false);
   bool TimeForAlrProbe(Timestamp at_time) const;
   std::vector<ProbeClusterConfig> ContinueProbing(Timestamp at_time);
   const char* ProbeResultBlockReason(Timestamp at_time,
@@ -167,16 +178,23 @@ class ProbeController {
   bool enable_periodic_alr_probing_;
   Timestamp time_of_last_large_drop_ = Timestamp::MinusInfinity();
   DataRate bitrate_before_last_large_drop_ = DataRate::Zero();
+  DataRate direct_recovery_target_ = DataRate::Zero();
+  // Highest direct-path estimate seen since reset/pause. A sustained drop
+  // below this peak arms recovery even when bandwidth falls in small steps.
+  DataRate direct_peak_bitrate_ = DataRate::Zero();
   bool last_drop_in_alr_ = false;
 
   const bool require_video_;
   const RelayQosConfig relay_config_;
   bool video_started_ = false;
   bool video_paused_ = false;
+  Timestamp probe_hold_until_ = Timestamp::MinusInfinity();
   int min_valid_probe_id_ = 1;
   int current_probe_start_id_ = 1;
   int last_probe_result_id_ = -1;
+  int loss_recovery_probe_id_ = -1;
   double last_probe_received_fraction_ = 0;
+  DataSize direct_media_received_ = DataSize::Zero();
   bool relay_path_ = false;
   Timestamp initial_retry_deadline_ = Timestamp::MinusInfinity();
   DataRate initial_probe_rate_ = DataRate::Zero();

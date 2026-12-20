@@ -76,6 +76,7 @@ size_t RtcpReportBlock::Create(uint8_t* buffer) const {
 }
 
 size_t RtcpReportBlock::Parse(const uint8_t* buffer) {
+  profile_extension_ = 0;
   source_ssrc_ = (static_cast<uint32_t>(buffer[0]) << 24) |
                  (static_cast<uint32_t>(buffer[1]) << 16) |
                  (static_cast<uint32_t>(buffer[2]) << 8) |
@@ -118,6 +119,7 @@ void RtcpReportBlock::SetReportBlock(uint32_t sender_ssrc,
   cumulative_lost_ = report_block.CumulativeLost();
   extended_high_seq_num_ = report_block.ExtendedHighSeqNum();
   jitter_ = report_block.Jitter();
+  profile_extension_ = report_block.ProfileExtension();
   report_block_timestamp_utc_ = report_block_timestamp_utc;
   report_block_timestamp_ = report_block_timestamp;
 }

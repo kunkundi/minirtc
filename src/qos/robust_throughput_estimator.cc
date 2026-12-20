@@ -92,6 +92,38 @@ void RobustThroughputEstimator::IncomingPacketFeedbackVector(
   }
 }
 
+std::optional<DataRate> RobustThroughputEstimator::PeekRate() const {
+  // The long window includes pre-drop traffic for up to a second. During
+  // overuse, look for a continuous train that is arriving substantially
+  // slower than it was sent. A single gap, a reordered tail or a probe
+  // must not turn a short application-limited sample into a capacity limit.
+  constexpr auto kWindow = TimeDelta::Millis(125);
+  constexpr auto kMaxGap = TimeDelta::Millis(25);
+  if (window_.empty() || window_.size() < settings_.required_packets)
+    return std::nullopt;
+  const auto& last = window_.back();
+  DataSize bytes = DataSize::Zero();
+  for (size_t i = window_.size() - 1; i > 0; --i) {
+    const auto& packet = window_[i];
+    const auto& prev = window_[i - 1];
+    if (packet.receive_time - prev.receive_time > kMaxGap ||
+        packet.sent_packet.send_time < prev.sent_packet.send_time ||
+        packet.sent_packet.pacing_info.probe_cluster_id !=
+            PacedPacketInfo::kNotAProbe)
+      return std::nullopt;
+    bytes += packet.sent_packet.size + packet.sent_packet.prior_unacked_data;
+    const auto duration = last.receive_time - prev.receive_time;
+    if (duration < kWindow) continue;
+    if (prev.sent_packet.pacing_info.probe_cluster_id == PacedPacketInfo::kNotAProbe &&
+        window_.size() - i + 1 >= settings_.required_packets &&
+        last.sent_packet.send_time - prev.sent_packet.send_time <=
+            duration * 0.75)
+      return bytes / duration;
+    break;
+  }
+  return std::nullopt;
+}
+
 std::optional<DataRate> RobustThroughputEstimator::bitrate() const {
   if (window_.empty() || window_.size() < settings_.required_packets)
     return std::nullopt;

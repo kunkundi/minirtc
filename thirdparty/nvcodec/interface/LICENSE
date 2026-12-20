@@ -1,7 +1,11 @@
 This notice applies to the NVIDIA interface headers in
 thirdparty/nvcodec/interface/.
 
+cuviddec.h and nvcuvid.h
 Copyright (c) 2010-2021 NVIDIA Corporation
+
+nvEncodeAPI.h (Video Codec SDK 13.0.19, nv-codec-headers n13.0.19.0)
+Copyright (c) 2010-2024 NVIDIA Corporation
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

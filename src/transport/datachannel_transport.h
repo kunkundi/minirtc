@@ -22,6 +22,7 @@
 #include "media_channel.h"
 #include "media_codec.h"
 #include "minirtc_types.h"
+#include "resolution_adapter/video_adaptation_policy.h"
 #include "rtc/rtc.hpp"
 #include "rtc/websocket.hpp"
 #include "task_queue.h"
@@ -38,7 +39,8 @@ class ResolutionAdapter;
 
 class Stream {
  public:
-  Stream(std::shared_ptr<::rtc::Track> track, uint32_t ssrc);
+  Stream(std::shared_ptr<::rtc::Track> track, uint32_t ssrc, uint32_t rtx_ssrc = 0);
+  ~Stream();
 
   std::shared_ptr<::rtc::Track> track_;
   std::shared_ptr<MediaCodec> codec_;
@@ -48,11 +50,25 @@ class Stream {
   std::mutex audio_encode_mutex_;
   std::mutex video_admission_mutex_;
   VideoFrameCadence video_frame_cadence_;
+  // A late asynchronous callback retains only its own settings' feedback.
+  struct QualityFeedback {
+    std::mutex mutex;
+    VideoAdaptationPolicy::QualityFloorCadence cadence;
+  };
+  void ResetQualityFeedback(MiniRtcVideoQualityFloor floor) {
+    quality_feedback_ = floor == MiniRtcVideoQualityFloorOff
+                            ? nullptr : std::make_shared<QualityFeedback>();
+  }
+  std::shared_ptr<QualityFeedback> quality_feedback_;
   int network_frame_rate_ = 0;  // Encode queue, before decoder pressure.
   std::atomic<int> adapted_frame_rate_{60};
   uint64_t audio_sample_count_ = 0;
   uint32_t ssrc_ = 0;
+  uint32_t rtx_ssrc_ = 0;
+  std::shared_ptr<ResolutionAdapter> resolution_adapter_;
   // Accessed only on this connection's encode queue.
+  VideoAdaptationPolicy::UpgradeWindow upgrade_window_;
+  VideoAdaptationPolicy::EncoderBudget encoder_budget_;
   int applied_bitrate_ = 0;
   int requested_frame_rate_ = 0;
   int adapted_width_ = 0;
@@ -85,6 +101,8 @@ class DataChannelTransport
       MiniRtcVideoContentType video_content_type,
       MiniRtcVideoDegradationPreference video_degradation_preference,
       bool desktop_realtime_rate_control);
+  int UpdateVideoMinimums(int min_short_edge,
+                          std::optional<MiniRtcVideoQualityFloor> min_quality);
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference);
   void ReportSelectedRoute();
@@ -147,11 +165,12 @@ class DataChannelTransport
 
   MediaCodecConfig media_config_;
   MiniRtcVideoQuality video_quality_ = MiniRtcVideoQualityHigh;
+  int video_min_short_edge_ = 0;
+  MiniRtcVideoQualityFloor video_min_quality_ = MiniRtcVideoQualityFloorOff;
   std::atomic<int> video_frame_rate_limit_{30};
   std::mutex video_settings_mutex_;
 
  private:
-  std::unique_ptr<ResolutionAdapter> resolution_adapter_;
   std::shared_ptr<WebMediaHandler> media_handler_;
   std::mutex feedback_mutex_;
   uint64_t feedback_sequence_ = 0;

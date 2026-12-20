@@ -2,7 +2,9 @@
 
 #include "common.h"
 #include "log.h"
+#include "rtp_packetizer_h265.h"
 #include "rtc_base/network/sent_packet.h"
+#include "video_recovery_timing.h"
 
 // #define SAVE_RTP_SENT_STREAM
 namespace minirtc {
@@ -18,7 +20,7 @@ struct VideoChannelSend::FecSendState {
   std::shared_ptr<SystemClock> clock;
   std::string channel;
   uint32_t rtx_ssrc = 0;
-  bool timer_pending = false;  // Pacer queue only.
+  int64_t flush_due_ms = -1;  // Pacer queue only.
   std::atomic<bool> active{true};
 };
 
@@ -31,7 +33,8 @@ void VideoChannelSend::EnqueueRepairs(const std::shared_ptr<FecSendState>& state
     if (!repair->Build(bytes.data(), static_cast<uint32_t>(bytes.size()))) continue;
     repair->set_packet_type(webrtc::RtpPacketMediaType::kForwardErrorCorrection);
     repair->set_capture_time(webrtc::Timestamp::Micros(state->clock->CurrentTimeUs()));
-    repair->set_fec_deadline(webrtc::Timestamp::Millis(state->sender.RepairDeadlineMs()));
+    repair->set_repair_deadline(
+        webrtc::Timestamp::Millis(state->sender.RepairDeadlineMs()));
     repair->set_stream_name(state->channel);
     repair->set_allow_retransmission(false);
     repair->set_fec_protect_packet(false);
@@ -40,20 +43,25 @@ void VideoChannelSend::EnqueueRepairs(const std::shared_ptr<FecSendState>& state
 }
 
 void VideoChannelSend::ScheduleFecFlush(const std::shared_ptr<FecSendState>& state) {
-  if (state->timer_pending || !state->active.load()) return;
+  if (!state->active.load()) return;
   const int64_t since = state->sender.PendingSinceMs();
   auto pacer = state->pacer.lock();
   if (since < 0 || !pacer) return;
-  state->timer_pending = true;
-  const int delay = int(std::max<int64_t>(1, since + 20 - state->clock->CurrentTimeMs()));
+  // A keyframe can supersede a longer delta span. Honor the earlier timer.
+  const int64_t due = since + state->sender.BlockWindowMs();
+  if (state->flush_due_ms >= 0 && state->flush_due_ms <= due) return;
+  const int64_t previous_due = state->flush_due_ms;
+  state->flush_due_ms = due;
+  const int delay = int(std::max<int64_t>(
+      1, due - state->clock->CurrentTimeMs()));
   // The task owns only FEC state, never the channel. Destroy cancels via active.
-  if (!pacer->PostFecTask([state] {
-        state->timer_pending = false;
-        if (!state->active.load()) return;
+  if (!pacer->PostFecTask([state, due] {
+        if (!state->active.load() || state->flush_due_ms != due) return;
+        state->flush_due_ms = -1;
         EnqueueRepairs(state, state->sender.FlushExpired(
                                  state->rtx_ssrc, state->clock->CurrentTimeMs()));
         ScheduleFecFlush(state);
-      }, delay)) state->timer_pending = false;
+      }, delay)) state->flush_due_ms = previous_due;
 }
 
 void VideoChannelSend::SetFecProtection(const FecProtectionConfig& config) {
@@ -107,13 +115,16 @@ VideoChannelSend::~VideoChannelSend() {
 
 void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                   std::shared_ptr<PacedSender> packet_sender) {
-  Initialize(payload_type, std::move(packet_sender), false);
+  Initialize(payload_type, std::move(packet_sender), rtp::UNDEFINED);
 }
 
 void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                   std::shared_ptr<PacedSender> packet_sender,
-                                  bool rtx_enabled) {
-  rtx_enabled_ = rtx_enabled;
+                                  rtp::PAYLOAD_TYPE rtx_pt, bool hevc_aggregation,
+                                  bool discardable_hint) {
+  discardable_hint_ = discardable_hint;
+  rtx_pt_ = rtx_pt;
+  const bool rtx_enabled = rtx_pt != rtp::UNDEFINED;
   paced_sender_ = packet_sender;
   if (fec_state_) fec_state_->active.store(false);
   fec_state_ = std::make_shared<FecSendState>();
@@ -122,13 +133,15 @@ void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
   fec_state_->channel = channel_name_;
   fec_state_->rtx_ssrc = rtx_ssrc_;
   paced_sender_->RegisterVideoSsrc(
-      ssrc_, rtx_enabled_ ? rtx_ssrc_ : ssrc_, [state = fec_state_] {
-        if (state->active.load()) state->sender.Reset();
+      ssrc_, rtx_enabled ? rtx_ssrc_ : ssrc_, [state = fec_state_] {
+        if (state->active.load()) state->sender.ResetForKeyframe();
       });
   rtp_packetizer_ = RtpPacketizer::Create(payload_type, ssrc_);
-  if (fec_enabled_ && rtx_enabled_) rtp_packetizer_->SetMaxPayloadSize(1100);
+  if (payload_type == rtp::H265 && hevc_aggregation)
+    static_cast<RtpPacketizerH265*>(rtp_packetizer_.get())->EnableAggregation();
+  if (fec_enabled_ && rtx_enabled) rtp_packetizer_->SetMaxPayloadSize(1100);
   padding_packetizer_ = RtpPacketizer::Create(
-      payload_type, rtx_enabled_ ? rtx_ssrc_ : ssrc_);
+      payload_type, rtx_enabled ? rtx_ssrc_ : ssrc_);
   rtp_packetizer_->SetAbsoluteSendTimeExtensionId(
       abs_send_time_ext_id_);
   padding_packetizer_->SetAbsoluteSendTimeExtensionId(
@@ -157,7 +170,7 @@ void VideoChannelSend::OnSentRtpPacket(
   // extension, and the media datagram has been sent successfully. Protect these
   // exact plaintext bytes, then enqueue repairs through the same pacer/SRTP
   // path.
-  if (fec_enabled_ && rtx_enabled_ && paced_sender_ &&
+  if (fec_enabled_ && rtx_pt_ != rtp::UNDEFINED && paced_sender_ &&
       fec_state_ && fec_state_->active.load() &&
       packet->packet_type() == webrtc::RtpPacketMediaType::kVideo) {
     auto repairs =
@@ -168,9 +181,10 @@ void VideoChannelSend::OnSentRtpPacket(
       const auto& stats = fec_state_->sender.Stats();
       LOG_DEBUG(
           "FEC send: channel={} source={} repair={} budget_skips={} "
-          "rejected={} codec_errors={}",
+          "rejected={} codec_errors={} delta_packets_skipped={}",
           channel_name_, stats.source_packets, stats.repair_packets,
-          stats.budget_skips, stats.rejected_packets, stats.codec_errors);
+          stats.budget_skips, stats.rejected_packets, stats.codec_errors,
+          stats.delta_packets_skipped);
       last_fec_stats_ms_ = now_ms;
     }
     EnqueueRepairs(fec_state_, std::move(repairs));
@@ -181,15 +195,32 @@ void VideoChannelSend::OnSentRtpPacket(
   if (!task_queue_history_ || history_shutdown_.load()) {
     return;
   }
-  task_queue_history_->PostTask([this, packet = std::move(packet)]() mutable {
-    if (packet->retransmitted_sequence_number()) {
-      rtp_packet_history_.MarkPacketAsSent(
-          packet->retransmitted_sequence_number().value());
-    } else if (packet->packet_type() == webrtc::RtpPacketMediaType::kVideo) {
-      rtp_packet_history_.PutRtpPacket(std::move(packet),
-                                       clock_->CurrentTime());
-    }
-  });
+  if (const auto seq = packet->retransmitted_sequence_number()) {
+    task_queue_history_->PostTask(
+        [this, seq] { rtp_packet_history_.MarkPacketAsSent(*seq); });
+  } else if (packet->packet_type() == webrtc::RtpPacketMediaType::kVideo) {
+    StoreForRetransmission(std::move(packet));
+  }
+}
+
+void VideoChannelSend::StoreForRetransmission(
+    std::unique_ptr<webrtc::RtpPacketToSend> packet) {
+  // A paced IDR can take longer than its repair window to serialize. Each
+  // fragment gets one window, independent of earlier RTX attempts. Use the
+  // longest window: the receiver stops NACKing at its own RTT-scaled
+  // deadline, which can move before the next receiver report arrives.
+  const int64_t sent_us = clock_->CurrentTimeUs();
+  packet->set_repair_deadline(
+      webrtc::Timestamp::Micros(sent_us) +
+      webrtc::TimeDelta::Millis(video_recovery::kMaxRtxLifetimeMs));
+  task_queue_history_->PostTask(
+      [this, sent_us, packet = std::move(packet)]() mutable {
+        // The pacer already supersedes older media on a new keyframe.
+        // Retire that history before rebuilding obsolete RTX on every NACK.
+        if (packet->is_key_frame() && packet->is_first_packet_of_frame())
+          rtp_packet_history_.Clear();
+        rtp_packet_history_.PutRtpPacket(std::move(packet), sent_us);
+      });
 }
 
 void VideoChannelSend::MaybeSendSenderReport(
@@ -248,13 +279,7 @@ void VideoChannelSend::OnRtpPacketSendFailed(
   // A failed original media packet still owns a valid media sequence number.
   // Retain it so a gap observed after transport recovery can be repaired.
   if (packet.packet_type() == webrtc::RtpPacketMediaType::kVideo) {
-    auto packet_copy =
-        std::make_unique<webrtc::RtpPacketToSend>(packet);
-    task_queue_history_->PostTask(
-        [this, packet = std::move(packet_copy)]() mutable {
-          rtp_packet_history_.PutRtpPacket(std::move(packet),
-                                           clock_->CurrentTime());
-        });
+    StoreForRetransmission(std::make_unique<webrtc::RtpPacketToSend>(packet));
   }
 }
 
@@ -268,7 +293,7 @@ void VideoChannelSend::OnReceiveNack(
   //   }
   // }
 
-  if (!rtx_enabled_ || !task_queue_history_ ||
+  if (rtx_pt_ == rtp::UNDEFINED || !task_queue_history_ ||
       nack_sequence_numbers.empty()) {
     return;
   }
@@ -298,6 +323,14 @@ void VideoChannelSend::OnReceiveNack(
     std::lock_guard<std::mutex> lock(pending_nacks_mtx_);
     nack_task_scheduled_ = false;
   }
+}
+
+void VideoChannelSend::OnPacketsAcknowledged(
+    std::vector<webrtc::VideoPacketAck> acks) {
+  if (!task_queue_history_ || history_shutdown_.load()) return;
+  task_queue_history_->PostTask([this, acks = std::move(acks)] {
+    for (const auto& ack : acks) rtp_packet_history_.CullAcknowledgedPacket(ack);
+  });
 }
 
 void VideoChannelSend::OnRttUpdate(int64_t rtt_ms) {
@@ -394,14 +427,14 @@ int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
   if (!rtp_packetizer_ || !paced_sender_) return -1;
   const bool is_key_frame =
       encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey;
-  rtp_packetizer_->SetIsKeyFrame(is_key_frame);
   const uint32_t rtp_timestamp =
       rtp_timestamp_generator_.TimestampForCaptureTimeUs(
           encoded_frame.CapturedTimestamp());
   std::vector<std::unique_ptr<RtpPacket>> rtp_packets =
-      rtp_packetizer_->Build((uint8_t*)encoded_frame.Buffer(),
-                             (uint32_t)encoded_frame.Size(), rtp_timestamp,
-                             true);
+      rtp_packetizer_->BuildVideo((uint8_t*)encoded_frame.Buffer(),
+                                  (uint32_t)encoded_frame.Size(), rtp_timestamp,
+                                  is_key_frame,
+                                  discardable_hint_ && encoded_frame.IsDiscardable());
   for (size_t index = 0; index < rtp_packets.size(); ++index) {
     auto* packet_to_send =
         static_cast<webrtc::RtpPacketToSend*>(rtp_packets[index].get());
@@ -419,7 +452,7 @@ int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
 }
 
 int32_t VideoChannelSend::ReSendPacket(uint16_t packet_id) {
-  if (!rtx_enabled_ || !paced_sender_) {
+  if (rtx_pt_ == rtp::UNDEFINED || !paced_sender_) {
     return -1;
   }
 
@@ -427,6 +460,10 @@ int32_t VideoChannelSend::ReSendPacket(uint16_t packet_id) {
   std::unique_ptr<webrtc::RtpPacketToSend> packet =
       rtp_packet_history_.GetPacketAndMarkAsPending(
           packet_id, [&](const webrtc::RtpPacketToSend& stored_packet) {
+            if (const auto deadline = stored_packet.repair_deadline();
+                deadline && clock_->CurrentTimeUs() >= deadline->us()) {
+              return std::unique_ptr<webrtc::RtpPacketToSend>();
+            }
             packet_size = stored_packet.size();
             auto retransmit_packet =
                 std::make_unique<webrtc::RtpPacketToSend>(stored_packet);
@@ -434,11 +471,12 @@ int32_t VideoChannelSend::ReSendPacket(uint16_t packet_id) {
             const uint16_t original_sequence_number =
                 stored_packet.SequenceNumber();
             retransmit_packet->SetSsrc(rtx_ssrc_);
-            retransmit_packet->SetPayloadType(rtp::VideoRtxPayloadType(stored_packet.PayloadType()));
+            retransmit_packet->SetPayloadType(rtx_pt_);
             retransmit_packet->set_retransmitted_sequence_number(
                 original_sequence_number);
             retransmit_packet->set_original_ssrc(stored_packet.Ssrc());
-            if (!retransmit_packet->BuildRtxPacket()) {
+            if (!retransmit_packet->BuildRtxPacket(
+                    fec_enabled_ ? abs_send_time_ext_id_ : std::nullopt)) {
               return std::unique_ptr<webrtc::RtpPacketToSend>();
             }
             return retransmit_packet;

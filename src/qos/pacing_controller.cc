@@ -34,6 +34,7 @@
 namespace minirtc {
 namespace webrtc {
 namespace {
+constexpr TimeDelta kSendFailureBackoff = TimeDelta::Millis(5);
 constexpr TimeDelta kCongestedPacketInterval = TimeDelta::Millis(500);
 // TODO(sprang): Consider dropping this limit.
 // The maximum debt level, in terms of time, capped when sending packets.
@@ -83,9 +84,11 @@ PacingController::PacingController(Clock* clock, PacketSender* packet_sender,
       include_overhead_(false),
       circuit_breaker_threshold_(1 << 16) {
   if (!drain_large_queues_) {
-    LOG_WARN(
-        "Pacer queues will not be drained, pushback experiment must be "
-        "enabled.");
+    // MiniRTC selects this for bounded screen-content queues: frame admission
+    // bounds queue growth, so accelerating large frames would compete with the
+    // path capacity that admission just measured. Keep it out of warnings.
+    LOG_DEBUG(
+        "Pacer queues will not be drained (bounded video queue enabled).");
   }
 }
 
@@ -178,6 +181,13 @@ void PacingController::SetProbeCompletedCallback(
   prober_.SetProbeCompletedCallback(std::move(callback));
 }
 
+void PacingController::ResetPacingDebt() {
+  // Keep queued packets, but charge only traffic sent on the new route.
+  media_debt_ = padding_debt_ = DataSize::Zero();
+  send_retry_at_ = Timestamp::MinusInfinity();
+  last_process_time_ = CurrentTime();
+}
+
 void PacingController::SetPacingRates(DataRate pacing_rate,
                                       DataRate padding_rate) {
   if (padding_rate > pacing_rate) {
@@ -216,7 +226,7 @@ void PacingController::EnqueuePacket(std::unique_ptr<RtpPacketToSend> packet) {
     packet_sender_->OnKeyframeEnqueued(packet->Ssrc(), packet->capture_time());
   }
 
-  prober_.OnIncomingPacket(DataSize::Bytes(packet->payload_size()));
+  prober_.OnIncomingPacket(PacketSize(*packet));
   if (prober_.is_probing()) {
     ClearProbingSendFailure("media_packet_available");
   }
@@ -291,9 +301,17 @@ PacingController::SizeInPacketsPerRtpPacketMediaType() const {
   return packet_queue_.SizeInPacketsPerRtpPacketMediaType();
 }
 
+DataSize PacingController::PacketSize(const RtpPacketToSend& packet) const {
+  DataSize size = DataSize::Bytes(packet.payload_size() + packet.padding_size());
+  if (include_overhead_)
+    size += DataSize::Bytes(packet.headers_size()) + transport_overhead_per_packet_;
+  return size;
+}
+
 DataSize PacingController::QueueSizeData() const {
   DataSize size = packet_queue_.SizeInPayloadBytes();
   if (include_overhead_) {
+    size += packet_queue_.SizeInHeaderBytes();
     size += static_cast<int64_t>(packet_queue_.SizeInPackets()) *
             transport_overhead_per_packet_;
   }
@@ -351,6 +369,8 @@ Timestamp PacingController::NextSendTime() const {
   if (paused_) {
     return apply_cluster_expiration(last_send_time_ + kPausedProcessInterval);
   }
+
+  if (now < send_retry_at_) return send_retry_at_;
 
   // If probing is active, that always takes priority.
   if (prober_.is_probing() && !probing_send_failure_) {
@@ -414,10 +434,10 @@ Timestamp PacingController::NextSendTime() const {
 }
 
 void PacingController::ProcessPackets() {
-  auto cleanup = std::unique_ptr<void, std::function<void(void*)>>(
-      nullptr, [packet_sender = packet_sender_](void*) {
-        packet_sender->OnBatchComplete();
-      });
+  struct BatchCompletion {
+    PacketSender* sender;
+    ~BatchCompletion() { sender->OnBatchComplete(); }
+  } batch{packet_sender_};
   const Timestamp now = CurrentTime();
   if (prober_.RemoveExpiredClusters(now)) {
     probing_send_failure_ = false;
@@ -431,15 +451,22 @@ void PacingController::ProcessPackets() {
       std::vector<std::unique_ptr<RtpPacketToSend>> keepalive_packets =
           packet_sender_->GeneratePadding(DataSize::Bytes(1));
       for (auto& packet : keepalive_packets) {
-        keepalive_data_sent +=
-            DataSize::Bytes(packet->payload_size() + packet->padding_size());
-        packet_sender_->SendPacket(std::move(packet), PacedPacketInfo());
+        packet->set_is_keepalive(true);
+        const auto size = PacketSize(*packet);
+        if (packet_sender_->SendPacket(std::move(packet), PacedPacketInfo()) !=
+            PacketSender::SendResult::kSent)
+          break;
+        keepalive_data_sent += size;
         for (auto& packet : packet_sender_->FetchFec()) {
           EnqueuePacket(std::move(packet));
         }
       }
     }
-    OnPacketSent(RtpPacketMediaType::kPadding, keepalive_data_sent, now);
+    // Advance the keepalive timer even when padding was unavailable.
+    if (keepalive_data_sent.IsZero())
+      last_send_time_ = now;
+    else
+      OnPacketSent(RtpPacketMediaType::kPadding, keepalive_data_sent, now);
   }
 
   if (paused_) {
@@ -482,6 +509,7 @@ void PacingController::ProcessPackets() {
   int packets_sent = 0;
   int padding_packets_generated = 0;
   bool padding_generation_failed = false;
+  bool submission_failed = false;
   for (; iteration < circuit_breaker_threshold_; ++iteration) {
     // Fetch packet, so long as queue is not empty or budget is not
     // exhausted.
@@ -521,15 +549,22 @@ void PacingController::ProcessPackets() {
       break;
     } else {
       const RtpPacketMediaType packet_type = *rtp_packet->packet_type();
-      DataSize packet_size = DataSize::Bytes(rtp_packet->payload_size() +
-                                             rtp_packet->padding_size());
+      const DataSize packet_size = PacketSize(*rtp_packet);
 
-      if (include_overhead_) {
-        packet_size += DataSize::Bytes(rtp_packet->headers_size()) +
-                       transport_overhead_per_packet_;
+      const auto result = packet_sender_->SendPacket(std::move(rtp_packet), pacing_info);
+      if (result != PacketSender::SendResult::kSent) {
+        // A rejected repair uses no airtime and contributes no probe bytes.
+        // Stop on socket errors or rejected synthetic padding, otherwise a
+        // probe could regenerate its initial padding forever in this call.
+        if (result == PacketSender::SendResult::kFailed ||
+            packet_type == RtpPacketMediaType::kPadding) {
+          submission_failed = true;
+          send_retry_at_ = CurrentTime() + kSendFailureBackoff;
+          break;
+        }
+        continue;
       }
-
-      packet_sender_->SendPacket(std::move(rtp_packet), pacing_info);
+      send_retry_at_ = Timestamp::MinusInfinity();
       for (auto& packet : packet_sender_->FetchFec()) {
         EnqueuePacket(std::move(packet));
       }
@@ -537,7 +572,7 @@ void PacingController::ProcessPackets() {
       ++packets_sent;
 
       // Send done, update send time.
-      OnPacketSent(packet_type, packet_size, now);
+      OnPacketSent(packet_type, packet_size, now, pacing_info.send_bitrate);
 
       if (is_probing) {
         pacing_info.probe_cluster_bytes_sent += packet_size.bytes();
@@ -590,7 +625,8 @@ void PacingController::ProcessPackets() {
   if (is_probing) {
     const bool send_failure = data_sent == DataSize::Zero();
     if (send_failure && !probing_send_failure_) {
-      const char* reason = congested_ ? "congested"
+      const char* reason = submission_failed ? "send_failed"
+                           : congested_ ? "congested"
                            : padding_generation_failed
                                ? "padding_unavailable"
                                : "no_media_or_padding";
@@ -692,14 +728,25 @@ std::unique_ptr<RtpPacketToSend> PacingController::GetPendingPacket(
 }
 
 void PacingController::OnPacketSent(RtpPacketMediaType packet_type,
-                                    DataSize packet_size, Timestamp send_time) {
+                                    DataSize packet_size, Timestamp send_time,
+                                    DataRate probe_rate) {
   if (!first_sent_packet_time_ && packet_type != RtpPacketMediaType::kPadding) {
     first_sent_packet_time_ = send_time;
   }
 
   bool audio_packet = packet_type == RtpPacketMediaType::kAudio;
   if ((!audio_packet || account_for_audio_) && packet_size > DataSize::Zero()) {
-    UpdateBudgetWithSentData(packet_size);
+    DataSize media_charge = packet_size;
+    if (!drain_large_queues_ && packet_type == RtpPacketMediaType::kPadding &&
+        probe_rate > adjusted_media_rate_) {
+      // A desktop probe can run much faster than the ALR pacing limit.
+      // Charge its padding for the time it occupied at the probe rate.
+      // Real media in the cluster and ordinary padding still pay full cost.
+      media_charge = adjusted_media_rate_ * (packet_size / probe_rate);
+    }
+    media_debt_ = std::min(media_debt_ + media_charge,
+                           adjusted_media_rate_ * kMaxDebtInTime);
+    UpdatePaddingBudgetWithSentData(packet_size);
   }
 
   last_send_time_ = send_time;
@@ -708,12 +755,6 @@ void PacingController::OnPacketSent(RtpPacketMediaType packet_type,
 void PacingController::UpdateBudgetWithElapsedTime(TimeDelta delta) {
   media_debt_ -= std::min(media_debt_, adjusted_media_rate_ * delta);
   padding_debt_ -= std::min(padding_debt_, padding_rate_ * delta);
-}
-
-void PacingController::UpdateBudgetWithSentData(DataSize size) {
-  media_debt_ += size;
-  media_debt_ = std::min(media_debt_, adjusted_media_rate_ * kMaxDebtInTime);
-  UpdatePaddingBudgetWithSentData(size);
 }
 
 void PacingController::UpdatePaddingBudgetWithSentData(DataSize size) {

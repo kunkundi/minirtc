@@ -18,11 +18,11 @@ class RtpPacketH264 : public RtpPacket {
  public:
   bool GetFrameHeaderInfo();
   // NAL
-  rtp::NAL_UNIT_TYPE NalUnitType() {
+  rtp::NAL_UNIT_TYPE NalUnitType() const {
     return rtp::NAL_UNIT_TYPE(fu_indicator_.nal_unit_type);
   }
-  bool FuAStart() { return fu_header_.start; }
-  bool FuAEnd() { return fu_header_.end; }
+  bool FuAStart() const { return fu_header_.start; }
+  bool FuAEnd() const { return fu_header_.end; }
 
   uint16_t GetOsn() { return osn_; }
 

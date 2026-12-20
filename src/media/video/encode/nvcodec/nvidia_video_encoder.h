@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "NvEncoderCuda.h"
 #include "av1_temporal_unit.h"
+#include "encoder_temporal_layers.h"
 #include "log.h"
 #include "media_codec.h"
 #include "nvcodec_common.h"
@@ -26,6 +28,9 @@ class NvidiaVideoEncoder : public MediaCodec {
 
   int Init(const MediaCodecConfig& config) override;
 
+  // Called by the factory before publishing this encoder to the media queue.
+  bool TemporalSvcEnabled() const { return temporal_svc_; }
+
   int Encode(const RawFrame& raw_frame,
              std::function<int(const EncodedFrame& encoded_frame)>
                  on_encoded_image) override;
@@ -36,11 +41,13 @@ class NvidiaVideoEncoder : public MediaCodec {
     auto fallback = std::atomic_load(&fallback_);
     return fallback && fallback->HasPersistentHevcTimeout();
   }
-  bool SupportsInputFrameRateUpdates() const override;
-  int SetInputFrameRate(int fps) override;
   int SetTargetFrameRate(int fps) override;
 #endif
 
+  bool SupportsInputFrameRateUpdates() const override;
+  bool PrefersAdmissionFrameRate() const override;
+  int SetInputFrameRate(int fps) override;
+  int DesktopDeltaFrameRate(int media_bps) const override;
   int SetTargetBitrate(int bitrate) override;
 
   bool SupportsNativeFrameInput(
@@ -88,15 +95,25 @@ class NvidiaVideoEncoder : public MediaCodec {
 
   std::string GetEncoderName() const override {
     if (auto fallback = std::atomic_load(&fallback_)) return fallback->GetEncoderName();
-    if (codec_ == VideoCodecType::AV1) return "NVENC (AV1)";
+    if (codec_ == VideoCodecType::AV1)
+      return temporal_layers_.Active() ? "NVENC (AV1 L1T2)" : "NVENC (AV1)";
+    if (temporal_layers_.Active())
+      return codec_ == VideoCodecType::H265 ? "NVENC (H.265 L1T2)"
+                                             : "NVENC (H.264 L1T2)";
     return codec_guid_ == NV_ENC_CODEC_HEVC_GUID ? "NVENC (H.265)"
                                                  : "NVENC (H.264)";
   }
 
  private:
   int EncodeHardware(const RawFrame& frame,
-                     const std::function<int(const EncodedFrame&)>& callback);
-  int InitBackend(const MediaCodecConfig& config, bool use_directx);
+                     const std::function<int(const EncodedFrame&)>& callback,
+                     bool retry_idr = true);
+  int InitBackend(const MediaCodecConfig& config, bool use_directx,
+                  bool allow_layers = true);
+  int ReconfigureRate(uint32_t bitrate, uint32_t fps, uint32_t max_delta_qp);
+  bool UsesDesktopFrameBudget() const;
+  bool UsesBalancedDesktopHevc() const;
+  void UpdateDesktopDetail(const RawFrame& frame, bool key_frame);
   MediaCodecConfig CurrentConfig(unsigned width, unsigned height) const;
   void ReleaseEncoderResources();
   int ResetEncodeResolution(unsigned int width, unsigned int height);
@@ -113,6 +130,8 @@ class NvidiaVideoEncoder : public MediaCodec {
 #endif
 
   const VideoCodecType codec_;
+  EncoderTemporalLayers temporal_layers_;
+  bool temporal_svc_ = false;
   const GUID codec_guid_;
   Av1Sequence av1_sequence_;
   GUID preset_guid_ = NV_ENC_PRESET_P7_GUID;
@@ -135,6 +154,12 @@ class NvidiaVideoEncoder : public MediaCodec {
   uint32_t average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
   uint32_t max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   uint32_t max_fps_ = 60;
+  uint32_t admission_fps_ = 60;
+  static constexpr uint32_t kMotionDeltaQp = 46;
+  uint32_t max_delta_qp_ = kMotionDeltaQp;
+  bool restore_desktop_buffer_ = false;
+  int64_t last_input_ms_ = -1;
+  std::optional<uint64_t> idle_signature_;
   MediaCodecConfig initial_config_;
   NvEncoder* encoder_ = nullptr;
   std::shared_ptr<MediaCodec> fallback_;  // Published to the stats thread.

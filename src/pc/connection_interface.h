@@ -32,6 +32,8 @@ struct ConnectionInfo {
   StartingBitrates starting_bitrates;
   bool disable_receiver_padding_probing = false;
   bool desktop_realtime_rate_control = true;
+  bool experimental_svc = false;
+  bool video_playout_smoothing = false;
   DirectIcePolicy direct_policy;
   std::function<void(MiniRtcDirectError)> direct_error;
   std::optional<IceServerConfiguration> ice_config;
@@ -114,8 +116,14 @@ class ConnectionInterface {
   virtual int RequestAllVideoKeyFrames() = 0;
   // Unsupported transports reject optional live settings.
   virtual int UpdateVideoBitrateLimit(int) { return -1; }
+  virtual int SetVideoPlayoutSmoothing(bool) { return -1; }
+  virtual int VideoSourceFrameRateLimit() { return 0; }
+  virtual int SetVideoLayerLimit(const char*, int, int) { return -1; }
   virtual int SetVideoSendPaused(bool) { return -1; }
   virtual int SetAudioSendPaused(bool) { return -1; }
+  virtual int UpdateVideoMinimums(int, std::optional<MiniRtcVideoQualityFloor>) {
+    return -1;
+  }
   virtual int UpdateVideoResolution(int, int) { return -1; }
   virtual int UpdateVideoSettings(MiniRtcVideoQuality, int,
                                   MiniRtcVideoDegradationPreference) {

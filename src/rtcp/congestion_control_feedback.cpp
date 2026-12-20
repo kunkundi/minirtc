@@ -22,6 +22,7 @@
 #include "api/units/timestamp.h"
 #include "byte_io.h"
 #include "log.h"
+#include "rtc_base/numerics/divide_round.h"
 #include "rtcp_common_header.h"
 
 namespace minirtc {
@@ -83,9 +84,11 @@ uint16_t To13bitAto(TimeDelta arrival_time_offset) {
   if (arrival_time_offset < TimeDelta::Zero()) {
     return 0x1FFF;
   }
-  return std::min(
-      static_cast<int64_t>(1024 * arrival_time_offset.seconds<float>()),
-      int64_t{0x1FFE});
+  if (arrival_time_offset > TimeDelta::Seconds(0x1FFD) / 1024) {
+    return 0x1FFE;
+  }
+  return static_cast<uint16_t>(
+      DivideRoundToNearest(arrival_time_offset.us() * 1024, 1'000'000));
 }
 
 TimeDelta AtoToTimeDelta(uint16_t receive_info) {
@@ -192,7 +195,7 @@ bool CongestionControlFeedback::Create(uint8_t* buffer, size_t* position,
       for (size_t i = 0; i < num_reports; ++i) {
         const PacketInfo& packet = packets_[packet_index++];
         uint16_t packet_info = 0;
-        if (packet.arrival_time_offset.IsFinite()) {
+        if (packet.received) {
           packet_info = 0x8000 | To2BitEcn(packet.ecn) |
                         To13bitAto(packet.arrival_time_offset);
         }
@@ -301,9 +304,9 @@ bool CongestionControlFeedback::Parse(const RtcpCommonHeader& packet) {
       uint16_t seq_no = base_seqno + i;
       bool received = (packet_info & 0x8000);
       packets_.push_back(
-          {ssrc, seq_no,
+          {ssrc, seq_no, received,
            received ? AtoToTimeDelta(packet_info) : TimeDelta::MinusInfinity(),
-           ToEcnMarking(packet_info)});
+           received ? ToEcnMarking(packet_info) : EcnMarking::kNotEct});
     }
     if (num_reports % 2) {
       // 2 bytes padding

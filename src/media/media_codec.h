@@ -102,6 +102,7 @@ class MediaCodecConfig {
 
   bool desktop_realtime_rate_control = true;
   bool audio_fec_enabled = false;
+  ScalabilityMode scalability_mode = ScalabilityMode::kL1T1;
   Av1EncoderLevel av1_level;
   int init_width;
   int init_height;
@@ -143,6 +144,8 @@ class MediaCodec {
     return 0;
   }
 
+  // A deferred decoder error may report nullptr after Decode returned.
+  // The transport consumes that signal and never forwards it to the viewer.
   virtual int Decode(
       std::unique_ptr<ReceivedFrame> received_frame,
       std::function<void(const DecodedFrame*)> on_receive_decoded_frame) {
@@ -171,6 +174,10 @@ class MediaCodec {
 
   virtual int SetTargetBitrate(int bitrate) { return 0; }
 
+  // Applied on the encode queue before the next temporal unit. Single
+  // spatial layer encoders already satisfy either limit.
+  virtual void SetSpatialLayerLimit(int) {}
+
   // Keep encoder rate control aligned with admission when a transport adapts
   // FPS. Unsupported encoders retain their configured rate.
   virtual int SetTargetFrameRate(int frame_rate) { return -1; }
@@ -189,6 +196,11 @@ class MediaCodec {
   // idle capture or queue drops temporarily reduce the measured input rate.
   virtual bool PrefersAdmissionFrameRate() const { return false; }
   virtual int SetInputFrameRate(int frame_rate) { return -1; }
+
+  // Optional cadence for desktop deltas when a codec can constrain bursts.
+  // Queried on the transport thread concurrently with Encode(). Zero leaves
+  // the resolution adapter's normal estimate in control.
+  virtual int DesktopDeltaFrameRate(int media_bps) const { return 0; }
 
   virtual bool SupportsDynamicEncodingSpeedPriority() const { return false; }
 

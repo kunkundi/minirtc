@@ -168,7 +168,7 @@ RemoteBitrateEstimatorAbsSendTime::ProcessClusters(Timestamp now) {
           "delta: {} ms, mean recv delta: {} ms, num probes: {}",
           best->SendBitrate().bps(), best->RecvBitrate().bps(),
           best->send_mean.ms(), best->recv_mean.ms(), best->count);
-      remote_rate_.SetEstimate(probe_bitrate, now);
+      remote_rate_.SetProbeEstimate(probe_bitrate, now);
       return ProbeResult::kBitrateUpdated;
     }
   }

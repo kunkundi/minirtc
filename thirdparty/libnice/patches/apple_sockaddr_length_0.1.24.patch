@@ -1,0 +1,33 @@
+--- a/meson.build
++++ b/meson.build
+@@ -130,6 +130,10 @@
+ endforeach
+
+ # BSD and macOS
++if cc.has_member('struct sockaddr', 'sa_len', prefix: '#include <sys/socket.h>')
++  cdata.set('HAVE_SA_LEN', 1)
++endif
++
+ if cc.has_member('struct ifreq', 'ifr_index', prefix: '#include <net/if.h>')
+   cdata.set('HAVE_IFR_INDEX', 1)
+ endif
+--- a/agent/address.c
++++ b/agent/address.c
+@@ -113,7 +113,7 @@
+ {
+   addr->s.ip4.sin_family = AF_INET;
+ #ifdef HAVE_SA_LEN
+-  addr->s.ip4.sin_len = sizeof (addr->sa.ip4);
++  addr->s.ip4.sin_len = sizeof (addr->s.ip4);
+ #endif
+   addr->s.ip4.sin_addr.s_addr = addr_ipv4 ? htonl (addr_ipv4) : INADDR_ANY;
+   addr->s.ip4.sin_port = 0;
+@@ -125,7 +125,7 @@
+ {
+   addr->s.ip6.sin6_family = AF_INET6;
+ #ifdef HAVE_SA_LEN
+-  addr->s.ip6.sin6_len = sizeof (addr->sa.ip6);
++  addr->s.ip6.sin6_len = sizeof (addr->s.ip6);
+ #endif
+   memcpy (addr->s.ip6.sin6_addr.s6_addr, addr_ipv6, 16);
+   addr->s.ip6.sin6_port = 0;
