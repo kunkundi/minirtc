@@ -11,6 +11,7 @@
 
 #include "congestion_control_feedback_tracker.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <tuple>
 #include <vector>
@@ -51,6 +52,7 @@ void CongestionControlFeedbackTracker::ReceivedPacket(
   } else {
     if (packet.arrival_time() < it->second.arrival_time) {
       it->second.arrival_time = packet.arrival_time();
+      if (it->second.ecn != EcnMarking::kCe) it->second.ecn = packet.ecn();
     }
     if (packet.ecn() == EcnMarking::kCe) {
       it->second.ecn = EcnMarking::kCe;
@@ -81,51 +83,28 @@ void CongestionControlFeedbackTracker::AddPacketsToFeedback(
   for (int64_t sequence_number = *last_sequence_number_in_feedback_ + 1;
        sequence_number <= packets_.back().unwrapped_sequence_number;
        ++sequence_number) {
-    EcnMarking ecn = EcnMarking::kNotEct;
-    TimeDelta arrival_time_offset = TimeDelta::MinusInfinity();
+    // RFC 8888: report the earliest copy, even across overlapping reports.
+    // A CE mark on any copy takes precedence over the first copy's ECN.
     auto hist = history_.find(sequence_number);
-    if (hist != history_.end()) {
-      arrival_time_offset = feedback_time - hist->second.arrival_time;
-      ecn = hist->second.ecn;
-    }
-
-    if (sequence_number == packet_it->unwrapped_sequence_number) {
-      TimeDelta offset_current = feedback_time - packet_it->arrival_time;
-      if (arrival_time_offset.IsFinite()) {
-        arrival_time_offset = std::min(arrival_time_offset, offset_current);
-      } else {
-        arrival_time_offset = offset_current;
-      }
-      if (packet_it->ecn == EcnMarking::kCe) {
-        ecn = EcnMarking::kCe;
-      } else if (ecn == EcnMarking::kNotEct) {
-        ecn = packet_it->ecn;
-      }
+    const PacketInfo* first = hist == history_.end() ? nullptr : &hist->second;
+    bool ce = first && first->ecn == EcnMarking::kCe;
+    while (packet_it != packets_.end() &&
+           packet_it->unwrapped_sequence_number == sequence_number) {
+      if (!first || packet_it->arrival_time < first->arrival_time)
+        first = &*packet_it;
+      ce |= packet_it->ecn == EcnMarking::kCe;
       ++packet_it;
-      while (packet_it != packets_.end() &&
-             packet_it->unwrapped_sequence_number == sequence_number) {
-        // According to RFC 8888:
-        // If duplicate copies of a particular RTP packet are received, then
-        // the arrival time of the first copy to arrive MUST be reported. If
-        // any of the copies of the duplicated packet are ECN-CE marked, then
-        // an ECN-CE mark MUST be reported for that packet; otherwise, the ECN
-        // mark of the first copy to arrive is reported.
-        TimeDelta candidate_offset = feedback_time - packet_it->arrival_time;
-        if (arrival_time_offset.IsFinite()) {
-          arrival_time_offset = std::min(arrival_time_offset, candidate_offset);
-        } else {
-          arrival_time_offset = candidate_offset;
-        }
-        if (packet_it->ecn == EcnMarking::kCe) {
-          ecn = EcnMarking::kCe;
-        }
-        LOG_DEBUG("Received duplicate packet ssrc:{} seq:{} ecn:{}", ssrc,
-                 static_cast<uint16_t>(sequence_number), static_cast<int>(ecn));
-        ++packet_it;
-      }
-    }  // else - the packet has not been received yet.
-    packet_feedback.push_back({ssrc, static_cast<uint16_t>(sequence_number),
-                               arrival_time_offset, ecn});
+    }
+    const auto seq = static_cast<uint16_t>(sequence_number);
+    if (!first) {
+      packet_feedback.push_back({ssrc, seq, false});
+      continue;
+    }
+    const TimeDelta offset = first->arrival_time.IsFinite()
+                                 ? feedback_time - first->arrival_time
+                                 : TimeDelta::MinusInfinity();
+    packet_feedback.push_back(
+        {ssrc, seq, true, offset, ce ? EcnMarking::kCe : first->ecn});
   }
   last_sequence_number_in_feedback_ = packets_.back().unwrapped_sequence_number;
   packets_.clear();

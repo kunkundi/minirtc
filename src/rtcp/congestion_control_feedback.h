@@ -31,8 +31,9 @@ class CongestionControlFeedback : public RtpFeedback {
   struct PacketInfo {
     uint32_t ssrc = 0;
     uint16_t sequence_number = 0;
-    //  Time offset from report timestamp. Minus infinity if the packet has not
-    //  been received.
+    // The R bit is independent of ATO. For received packets, plus infinity
+    // means over-range (0x1FFE) and minus infinity unavailable (0x1FFF).
+    bool received = false;
     TimeDelta arrival_time_offset = TimeDelta::MinusInfinity();
     EcnMarking ecn = EcnMarking::kNotEct;
   };

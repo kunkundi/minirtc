@@ -169,6 +169,8 @@ struct PacketResult {
   inline bool IsReceived() const { return !receive_time.IsPlusInfinity(); }
 
   SentPacket sent_packet;
+  // Plus infinity means lost. Minus infinity means acknowledged without
+  // a usable arrival timestamp and must not enter timing estimators.
   Timestamp receive_time = Timestamp::PlusInfinity();
   TimeDelta arrival_time_offset = TimeDelta::PlusInfinity();
   bool previously_reported_lost = false;
