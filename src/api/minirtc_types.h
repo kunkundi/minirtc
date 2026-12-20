@@ -477,10 +477,11 @@ typedef struct {
  *
  * Native transport reports approximately once per second. Totals sum video,
  * audio, and data counters/rates. Per-media and total bitrates saturate at
- * UINT32_MAX bits per second. In the current implementation,
- * total_inbound_stats.loss_rate also sums the three loss fractions: it is not
- * a weighted aggregate and may exceed 1. Availability depends on the backend;
- * an initial login report contains zero counters, unavailable RTT and MiniRtcTraversalUnknown.
+ * UINT32_MAX bits per second. The native total inbound loss fraction is the
+ * number of missing packets divided by the expected packet count across all
+ * streams in the reporting interval, or zero if no packets were expected.
+ * Availability depends on the backend. An initial login report contains zero
+ * counters, unavailable RTT and MiniRtcTraversalUnknown.
  */
 typedef struct MiniRtcNetTrafficStats {
   MiniRtcInboundStats video_inbound_stats;
