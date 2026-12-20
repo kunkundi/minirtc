@@ -12,6 +12,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "api/array_view.h"
 #include "api/transport/network_types.h"
@@ -212,6 +213,8 @@ class PacedSender : public webrtc::RtpPacketPacer,
   // Video pause state is independent of this bandwidth budget.
   void SetProbeBitrateLimit(int max_bitrate_bps);
   void PauseProbingUntil(webrtc::Timestamp until);
+  void ApplyRouteChange(webrtc::Timestamp now, webrtc::TimeDelta burst_interval,
+                        std::optional<webrtc::PacerConfig> config);
   void SetVideoSendPaused(bool paused, const std::vector<uint32_t>& ssrcs,
                           webrtc::Timestamp pause_time);
 

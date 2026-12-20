@@ -529,6 +529,29 @@ void PacedSender::PauseProbingUntil(webrtc::Timestamp until) {
   });
 }
 
+void PacedSender::ApplyRouteChange(
+    webrtc::Timestamp now, webrtc::TimeDelta burst_interval,
+    std::optional<webrtc::PacerConfig> config) {
+  RunOrPost([this, now, burst_interval, config] {
+    // Install the new route's limits and clear the old debt before sending
+    // any queued packets. The first ICE pair can precede the first rate.
+    probe_pause_until_ = std::max(probe_pause_until_, now);
+    pacing_controller_.AbortProbing("probe_hold");
+    pacing_controller_.ResetPacingDebt();
+    pacing_controller_.SetSendBurstInterval(burst_interval);
+    pacing_controller_.SetMaxBurstSize(
+        config && config->max_burst_size ? *config->max_burst_size
+                                         : webrtc::PacingController::kMaxBurstSize);
+    max_hold_back_window_ =
+        config && config->max_hold_back_window
+            ? std::max(webrtc::TimeDelta::Zero(), *config->max_hold_back_window)
+            : kDefaultMaxHoldBackWindow;
+    if (config)
+      pacing_controller_.SetPacingRates(config->data_rate(), config->pad_rate());
+    MaybeScheduleProcessPackets();
+  });
+}
+
 void PacedSender::SetVideoSendPaused(bool paused,
                                     const std::vector<uint32_t>& ssrcs,
                                     webrtc::Timestamp pause_time) {

@@ -2819,16 +2819,15 @@ void IceTransportController::SetRelayPath(bool relay_path,
         cc_route_id_ = route_id;
         ResetFecAdaptation(false);
         const auto now = webrtc_clock_->CurrentTime();
+        auto update = controller_->SetRelayPath(relay_path, now, true,
+                                                normalized_host_direct);
         if (paced_sender_) {
-          paced_sender_->PauseProbingUntil(now);
-          paced_sender_->SetSendBurstInterval(
-              PacerBurstInterval(relay_path, normalized_host_direct));
-          paced_sender_->SetMaxBurstSize(PacingController::kMaxBurstSize);
-          paced_sender_->SetMaxHoldBackWindow(
-              PacedSender::kDefaultMaxHoldBackWindow);
+          paced_sender_->ApplyRouteChange(
+              now, PacerBurstInterval(relay_path, normalized_host_direct),
+              update.pacer_config);
+          update.pacer_config.reset();
         }
-        PostUpdates(controller_->SetRelayPath(relay_path, now, true,
-                                              normalized_host_direct));
+        PostUpdates(std::move(update));
       });
 }
 
