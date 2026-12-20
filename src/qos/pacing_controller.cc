@@ -34,6 +34,7 @@
 namespace minirtc {
 namespace webrtc {
 namespace {
+constexpr TimeDelta kSendFailureBackoff = TimeDelta::Millis(5);
 constexpr TimeDelta kCongestedPacketInterval = TimeDelta::Millis(500);
 // TODO(sprang): Consider dropping this limit.
 // The maximum debt level, in terms of time, capped when sending packets.
@@ -144,7 +145,10 @@ void PacingController::RemovePacketsForSsrc(uint32_t ssrc) {
     packet_sender_->OnPacketDiscarded(*packet);
 }
 
-bool PacingController::IsProbing() const { return prober_.is_probing(); }
+bool PacingController::IsProbing() const {
+  // Do not apply the early probe wake-up margin during send backoff.
+  return prober_.is_probing() && CurrentTime() >= send_retry_at_;
+}
 
 Timestamp PacingController::CurrentTime() const {
   Timestamp time = clock_->CurrentTime();
@@ -346,6 +350,7 @@ Timestamp PacingController::NextSendTime() const {
       [cluster_expiration](Timestamp send_time) {
         return std::min(send_time, cluster_expiration);
       };
+  if (now < send_retry_at_) return send_retry_at_;
   Timestamp next_send_time = Timestamp::PlusInfinity();
 
   if (paused_) {
@@ -422,6 +427,7 @@ void PacingController::ProcessPackets() {
   if (prober_.RemoveExpiredClusters(now)) {
     probing_send_failure_ = false;
   }
+  if (now < send_retry_at_) return;
   Timestamp target_send_time = now;
   if (ShouldSendKeepalive(now)) {
     DataSize keepalive_data_sent = DataSize::Zero();
@@ -433,7 +439,8 @@ void PacingController::ProcessPackets() {
       for (auto& packet : keepalive_packets) {
         const auto size =
             DataSize::Bytes(packet->payload_size() + packet->padding_size());
-        if (!packet_sender_->SendPacket(std::move(packet), PacedPacketInfo()))
+        if (packet_sender_->SendPacket(std::move(packet), PacedPacketInfo()) !=
+            PacketSender::SendResult::kSent)
           break;
         keepalive_data_sent += size;
         for (auto& packet : packet_sender_->FetchFec()) {
@@ -441,7 +448,11 @@ void PacingController::ProcessPackets() {
         }
       }
     }
-    OnPacketSent(RtpPacketMediaType::kPadding, keepalive_data_sent, now);
+    // Even an unavailable keepalive must advance the timer.
+    if (keepalive_data_sent.IsZero())
+      last_send_time_ = now;
+    else
+      OnPacketSent(RtpPacketMediaType::kPadding, keepalive_data_sent, now);
   }
 
   if (paused_) {
@@ -484,6 +495,7 @@ void PacingController::ProcessPackets() {
   int packets_sent = 0;
   int padding_packets_generated = 0;
   bool padding_generation_failed = false;
+  bool submission_failed = false;
   for (; iteration < circuit_breaker_threshold_; ++iteration) {
     // Fetch packet, so long as queue is not empty or budget is not
     // exhausted.
@@ -531,11 +543,21 @@ void PacingController::ProcessPackets() {
                        transport_overhead_per_packet_;
       }
 
-      if (!packet_sender_->SendPacket(std::move(rtp_packet), pacing_info)) {
-        // Avoid generating rejected synthetic padding repeatedly in this loop.
-        if (packet_type == RtpPacketMediaType::kPadding) break;
+      const auto result =
+          packet_sender_->SendPacket(std::move(rtp_packet), pacing_info);
+      if (result != PacketSender::SendResult::kSent) {
+        // A rejected repair uses no airtime and contributes no probe bytes.
+        // Stop on socket errors or rejected synthetic padding, otherwise a
+        // probe could regenerate its initial padding forever in this call.
+        if (result == PacketSender::SendResult::kFailed ||
+            packet_type == RtpPacketMediaType::kPadding) {
+          submission_failed = true;
+          send_retry_at_ = CurrentTime() + kSendFailureBackoff;
+          break;
+        }
         continue;
       }
+      send_retry_at_ = Timestamp::MinusInfinity();
       for (auto& packet : packet_sender_->FetchFec()) {
         EnqueuePacket(std::move(packet));
       }
@@ -596,7 +618,8 @@ void PacingController::ProcessPackets() {
   if (is_probing) {
     const bool send_failure = data_sent == DataSize::Zero();
     if (send_failure && !probing_send_failure_) {
-      const char* reason = congested_ ? "congested"
+      const char* reason = submission_failed ? "send_failed"
+                           : congested_ ? "congested"
                            : padding_generation_failed
                                ? "padding_unavailable"
                                : "no_media_or_padding";

@@ -173,7 +173,7 @@ bool PacedSender::RunOrPost(AnyInvocable<void()> task) {
 }
 
 void PacedSender::SetOnSentPacketFunc(
-    std::function<void(std::unique_ptr<webrtc::RtpPacketToSend>,
+    std::function<bool(std::unique_ptr<webrtc::RtpPacketToSend>,
                        const webrtc::PacedPacketInfo&)>
         on_sent_packet_func) {
   RunOrPost([this, on_sent_packet_func = std::move(on_sent_packet_func)]()
@@ -384,7 +384,7 @@ void PacedSender::FlushDeferredRtx() {
 std::vector<std::unique_ptr<webrtc::RtpPacketToSend>>
 PacedSender::GeneratePadding(webrtc::DataSize size) {
   std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> to_send_rtp_packets;
-  if (is_shutdown_.load() || video_send_paused_ ||
+  if (is_shutdown_.load() || video_send_paused_ || !generat_padding_func_ ||
       clock_->CurrentTime() < probe_pause_until_ ||
       (disable_receiver_padding_probing_ && !has_local_video_)) {
     return to_send_rtp_packets;
