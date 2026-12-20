@@ -239,12 +239,48 @@ class IceTransportController
   struct DecodeBacklog {
     std::atomic<int> pending{0};
     std::atomic<bool> waiting{false};
+    // Submission order is local to one display. Captured timestamps can
+    // be recalibrated and are not suitable for ordering decoder callbacks.
+    uint64_t submitted = 1;  // RTP delivery thread only.
+    std::atomic<uint64_t> reference{1};
+    std::atomic<uint64_t> failed_reference{0};
+    std::atomic<uint64_t> presented{0};
     std::weak_ptr<VideoChannelReceive> channel;
     int64_t last_submission_ms = 0;  // Accessed only on the RTP delivery thread.
   };
   struct DecodeReservation {
-    explicit DecodeReservation(const std::shared_ptr<DecodeBacklog>& backlog)
-        : backlog(backlog), previously_pending(backlog->pending.fetch_add(1)) {}
+    explicit DecodeReservation(const std::shared_ptr<DecodeBacklog>& backlog,
+                               bool keyframe = false)
+        : backlog(backlog), previously_pending(backlog->pending.fetch_add(1)),
+          sequence(++backlog->submitted),
+          reference(keyframe ? sequence : backlog->reference.load()) {
+      if (keyframe) backlog->reference.store(reference);
+    }
+
+    bool IsCurrent() const {
+      return reference > backlog->failed_reference.load();
+    }
+
+    // Only the first error in the current reference chain needs a FIR.
+    // Late completions from an older session cannot invalidate a newer IDR.
+    bool Invalidate() const {
+      if (sequence < backlog->presented.load()) return false;
+      auto failed = backlog->failed_reference.load();
+      while (reference > failed) {
+        if (backlog->failed_reference.compare_exchange_weak(failed, reference))
+          return reference == backlog->reference.load();
+      }
+      return false;
+    }
+
+    bool AcceptOutput() const {
+      if (!IsCurrent()) return false;
+      auto previous = backlog->presented.load();
+      while (sequence > previous &&
+             !backlog->presented.compare_exchange_weak(previous, sequence)) {}
+      // Some decoders drain several pictures in one Decode call.
+      return sequence >= previous && IsCurrent();
+    }
     ~DecodeReservation() {
       --backlog->pending;
       if (backlog->waiting.exchange(false)) {
@@ -253,6 +289,8 @@ class IceTransportController
     }
     std::shared_ptr<DecodeBacklog> backlog;
     const int previously_pending;
+    const uint64_t sequence;
+    const uint64_t reference;
   };
   int MaxPendingDecodes() const;
   void OnReceiveCompleteFrame(std::unique_ptr<ReceivedFrame> received_frame,
@@ -450,6 +488,7 @@ class IceTransportController
     std::atomic<int64_t> last_decode_us{0};
     std::atomic<bool> first_decoded_frame_seen{false};
     std::atomic<int> decode_inputs_without_output{0};
+    int64_t first_unanswered_decode_ms = 0;  // Decode queue only.
     int64_t last_decode_stall_request_ms = 0;
 
     void ApplyEncoderFloor(int& width, int& height) const {

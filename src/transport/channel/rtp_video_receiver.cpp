@@ -1528,6 +1528,7 @@ bool RtpVideoReceiver::Process() {
                               recovery_request_generation);
       recovery_completed_frames_.fetch_add(1, std::memory_order_relaxed);
       if (on_receive_complete_frame_) {
+        completed_frame->SetKeyFrame(completed_keyframe);
         on_receive_complete_frame_(std::move(completed_frame));
       }
     }

@@ -18,6 +18,9 @@ class ReceivedFrame : public VideoFrame {
   ReceivedFrame() = default;
   ~ReceivedFrame() = default;
 
+  bool IsKeyFrame() const { return is_keyframe_; }
+  void SetKeyFrame(bool keyframe) { is_keyframe_ = keyframe; }
+
   int64_t ReceivedTimestamp() const { return received_timestamp_us_; }
 
   void SetReceivedTimestamp(int64_t received_timestamp_us) {
@@ -33,6 +36,7 @@ class ReceivedFrame : public VideoFrame {
  private:
   int64_t received_timestamp_us_ = 0;
   int64_t captured_timestamp_us_ = 0;
+  bool is_keyframe_ = false;
 };
 }  // namespace minirtc
 
