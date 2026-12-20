@@ -78,6 +78,21 @@ const char* CandidateRelayProtocol(const NiceCandidate* candidate)
     return "";
 }
 
+// Estimate the local wire cost. Only a local TURN allocation wraps packets
+// in ChannelData. Stream transports may coalesce records or add TCP options.
+size_t NetworkOverheadBytes(const NiceCandidate& local,
+                            std::string_view relay_protocol) {
+  const auto& address = nice_address_is_valid(&local.base_addr)
+                            ? local.base_addr : local.addr;
+  const size_t ip = nice_address_ip_version(&address) == 6 ? 40 : 20;
+  const bool turn = local.type == NICE_CANDIDATE_TYPE_RELAYED;
+  const bool tcp = turn ? relay_protocol == "TCP" || relay_protocol == "TLS"
+                        : local.transport != NICE_CANDIDATE_TRANSPORT_UDP;
+  const size_t channel_data = turn ? 4 : 0;
+  const size_t tls_record = turn && relay_protocol == "TLS" ? 22 : 0;
+  return ip + (tcp ? 20 : 8) + channel_data + tls_record;
+}
+
 std::string CandidateAddress(const NiceAddress& address) {
   char ip[NICE_ADDRESS_STRING_LEN] = {};
   nice_address_to_string(&address, ip);
@@ -637,7 +652,8 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
            CandidateTransportName(local->transport),
            CandidateTypeName(remote->type),
            CandidateTransportName(remote->transport));
-  LOG_INFO("Selected local TURN transport: {}", CandidateRelayProtocol(local));
+  const auto relay_protocol = CandidateRelayProtocol(local);
+  LOG_INFO("Selected local TURN transport: {}", relay_protocol);
   const auto local_address = CandidateAddress(local->addr);
   const auto remote_address = CandidateAddress(remote->addr);
   LOG_DEBUG("Selected ICE addresses: local={} remote={}", local_address, remote_address);
@@ -691,7 +707,9 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     ice_transport_controller_->ResetTransportClockOffset();
     const auto rtt_us =
         nice_agent_get_selected_rtt_us(agent, stream_id, component_id);
-    ice_transport_controller_->SetRelayPath(relay, host_direct, rtt_us / 1000);
+    ice_transport_controller_->SetRelayPath(
+        relay, host_direct, rtt_us / 1000,
+        NetworkOverheadBytes(*local, relay_protocol));
   }
   auto net_traffic_stats = MiniRtcEmptyNetTrafficStats();
   net_traffic_stats.srtp_active = ice_transport_controller_ &&

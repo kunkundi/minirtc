@@ -216,6 +216,7 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
   }
   const int32_t rtt = kcp_->rx_srtt;
   if (!delivered || rtt <= 0) return;
+  rtp_data_sender_->OnBulkDelivery();
 
   // Use the minimum over the previous and current five-second windows.
   // A route change can age out without raising the baseline on every ACK.

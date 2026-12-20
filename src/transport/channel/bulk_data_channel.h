@@ -34,6 +34,33 @@ class BulkPacer {
     bool pause_new;
   };
 
+  // Inputs are wire bitrates. Lend unused video capacity to files without
+  // subtracting borrowed bandwidth from the next encoder allocation.
+  int64_t Allocate(int64_t target_bps, int64_t priority_bps, int64_t video_bps,
+                   bool idle, int64_t queue_ms, bool overusing, size_t overhead,
+                   Clock::time_point now = Clock::now()) {
+    const bool pause = queue_ms >= 50 || overusing;
+    const int64_t available = std::max<int64_t>(0, target_bps - priority_bps);
+    // Reserve a small progress rate only while a file is backlogged. When
+    // screen updates stop, GCC may be application-limited for many seconds.
+    const int64_t floor = std::min<int64_t>(available, kMinRate * 8);
+    const int64_t spare = std::max(floor, available - video_bps);
+    constexpr unsigned kMaxRate = 512u * 1024 * 1024;
+    const unsigned rate = pause ? kMinRate
+        : idle && queue_ms == 0 ? kMaxRate
+        : static_cast<unsigned>(std::min<int64_t>(kMaxRate,
+                                      spare / (queue_ms >= 20 ? 16 : 8)));
+    SetBudget(rate, pause, overhead, now);
+    std::lock_guard lock(mutex_);
+    return !pause && now - last_demand_ < std::chrono::milliseconds(250)
+               ? floor : 0;
+  }
+
+  void OnDelivery(Clock::time_point now = Clock::now()) {
+    std::lock_guard lock(mutex_);
+    last_delivery_ = now;
+  }
+
   void SetBudget(unsigned bytes_per_second, bool pause_new, size_t overhead,
                  Clock::time_point now = Clock::now()) {
     std::lock_guard lock(mutex_);
@@ -49,6 +76,10 @@ class BulkPacer {
       rate_ += rate_ / 2;
       last_growth_ = now;
     }
+    // Multiple newly opened channels cannot multiply the cold-start rate
+    // before we have evidence of delivery on this path.
+    if (now - last_delivery_ >= std::chrono::seconds(1))
+      rate_ = std::min(rate_, kInitialBulkBytesPerSecond);
     rate_ = std::clamp(rate_, kMinRate, std::max(kMinRate, bytes_per_second));
     tokens_ = std::min(tokens_, Capacity());
   }
@@ -97,7 +128,7 @@ class BulkPacer {
   double tokens_ = 1500;
   Clock::time_point last_refill_ = Clock::now();
   Clock::time_point last_growth_ = last_refill_;
-  Clock::time_point last_demand_{};
+  Clock::time_point last_demand_{}, last_delivery_{};
   std::map<uint32_t, Clock::time_point> active_;
 };
 

@@ -369,6 +369,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
             return false;
           }
 
+          self->paced_bytes_.fetch_add(send_size + self->network_overhead_bytes_.load(),
+                                       std::memory_order_relaxed);
           self->OnSentPacket(*packet, feedback_registration, pacing_info);
 
           if (packet->packet_type().has_value()) {
@@ -465,8 +467,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
           context->transceiver->Initialize(rtp::PAYLOAD_TYPE::OPUS,
                                            paced_sender_);
         } else if (context->type == StreamType::kData) {
-          context->transceiver->SetSendPacketFunc(
-              CreateUnpacedSendFunction(context->type));
+          context->transceiver->SetSendPacketFunc(CreateUnpacedSendFunction(
+              context->type, context->reliable && IsBulkDataChannel(channel_name)));
           rtp::PAYLOAD_TYPE data_pt = context->reliable
                                           ? rtp::PAYLOAD_TYPE::KCP
                                           : rtp::PAYLOAD_TYPE::DATA;
@@ -2809,8 +2811,10 @@ void IceTransportController::UpdateNetworkAvaliablity(bool network_available) {
   UpdateMediaTransportState();
 }
 
-void IceTransportController::SetRelayPath(bool relay_path,
-                                          bool host_direct_path, int64_t rtt_ms) {
+void IceTransportController::SetRelayPath(bool relay_path, bool host_direct_path,
+                                          int64_t rtt_ms,
+                                          size_t network_overhead_bytes) {
+  network_overhead_bytes_.store(network_overhead_bytes);
   startup_rtt_ms_.store(std::clamp<int64_t>(rtt_ms, 0, 2000));
   const bool normalized_host_direct = host_direct_path && !relay_path;
   host_direct_path_state_.store(normalized_host_direct ? 1 : 0,
@@ -2901,10 +2905,10 @@ void IceTransportController::UpdateMediaTransportState() {
 }
 
 std::function<int(const char*, size_t)>
-IceTransportController::CreateUnpacedSendFunction(StreamType type) {
+IceTransportController::CreateUnpacedSendFunction(StreamType type, bool bulk) {
   std::weak_ptr<IceTransportController> weak_self = weak_from_this();
   // The sender serializes access to its channel-specific scratch buffer.
-  return [weak_self, type, protected_packet = std::vector<uint8_t>()](
+  return [weak_self, type, bulk, protected_packet = std::vector<uint8_t>()](
              const char* data, size_t size) mutable -> int {
     auto self = weak_self.lock();
     if (!self || !self->ice_agent_) {
@@ -2913,6 +2917,9 @@ IceTransportController::CreateUnpacedSendFunction(StreamType type) {
     if (self->PrepareUnpacedPacket(data, size, protected_packet) < 0) return -1;
 
     const int result = self->ice_agent_->Send(data, size);
+    if (result >= 0 && !bulk)
+      self->priority_bytes_.fetch_add(size + self->network_overhead_bytes_.load(),
+                                      std::memory_order_relaxed);
     if (result >= 0 && self->ice_io_statistics_) {
       if (type == StreamType::kAudio) {
         self->ice_io_statistics_->UpdateAudioOutboundBytes(
@@ -4675,7 +4682,7 @@ void IceTransportController::UpdateFecProtection() {
   {
     std::unique_lock lock(stream_senders_mutex_);
     const uint64_t version = ++fec_config_version_;
-    int videos = 0, audio = 0, data = 0;
+    int videos = 0, audio = 0;
     int64_t total_media_demand = 0;
     int64_t sent_media = 0, sent_protection = 0;
     // A common one-second measurement window tracks proportions, not stale
@@ -4698,8 +4705,6 @@ void IceTransportController::UpdateFecProtection() {
       }
       if (c->type == StreamType::kAudio)
         ++audio;
-      if (c->type == StreamType::kData)
-        ++data;
     }
     // Audio currently bypasses the video pacer. Reserve its 32 kbit/s Opus
     // payload plus 100 RTP packets/s headers conservatively, per active stream.
@@ -4719,7 +4724,35 @@ void IceTransportController::UpdateFecProtection() {
         if (protect) audio_reserve_bps_ += opus_red::kExtraBps;
       }
     }
-    const int64_t other = audio_reserve_bps_ + (data ? target_bitrate_ / 10 : 0);
+    // React to a new desktop burst faster than the one-second FEC history.
+    // Control packets and audio/RED bypass the video pacer. Account for them
+    // once, even if both the measured rate and the audio reserve include RED.
+    if (traffic_sample_ms_ < 0) traffic_sample_ms_ = now_ms;
+    const int64_t elapsed = now_ms - traffic_sample_ms_;
+    if (elapsed >= 100) {
+      const auto sample = [elapsed](std::atomic<uint64_t>& bytes) -> int64_t {
+        return bytes.exchange(0, std::memory_order_relaxed) * 8000 / elapsed;
+      };
+      priority_bps_ = std::max(sample(priority_bytes_), priority_bps_ * 3 / 4);
+      paced_bps_ = sample(paced_bytes_);
+      if (paced_bps_) last_paced_ms_ = now_ms;
+      traffic_sample_ms_ = now_ms;
+    }
+    const bool idle = queue_ms == 0 && paced_bytes_.load(std::memory_order_relaxed) == 0 &&
+        (last_paced_ms_ < 0 || now_ms - last_paced_ms_ >= 350);
+    const bool pressure = !media_transport_ready_.load() ||
+        (!idle && (is_congested_.load() || controller_->IsOverusing() ||
+                   cwnd_reduce_ratio_ >= 0.1));
+    const int64_t priority = std::max(audio_reserve_bps_, priority_bps_);
+    const size_t overhead = network_overhead_bytes_.load() +
+        (enable_srtp_ && audio_data_srtp_enabled_ ? 16 : 0);
+    const auto file_reserve = bulk_pacer_->Allocate(
+        target_bitrate_, priority, std::max(sent_media + sent_protection, paced_bps_),
+        idle && !audio && priority < 32000, queue_ms, pressure, overhead);
+    // A short burst of control messages must not consume the entire
+    // following second of the encoder's budget.
+    const int64_t other = std::max(audio_reserve_bps_,
+        std::min<int64_t>(priority + file_reserve, target_bitrate_ / 2));
     // Bound padding probes by the active displays, with room for repair and
     // RTP overhead. Preserve the negotiated aggregate DeskHub limit.
     if (videos && media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {

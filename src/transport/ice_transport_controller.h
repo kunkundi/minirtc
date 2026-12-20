@@ -155,7 +155,7 @@ class IceTransportController
 
   void UpdateNetworkAvaliablity(bool network_available);
   void SetRelayPath(bool relay_path, bool host_direct_path = false,
-                    int64_t rtt_ms = 0);
+                    int64_t rtt_ms = 0, size_t network_overhead_bytes = 28);
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
 
@@ -235,7 +235,7 @@ class IceTransportController
  private:
   enum class StreamType { kAudio, kVideo, kData };
   std::function<int(const char*, size_t)> CreateUnpacedSendFunction(
-      StreamType type);
+      StreamType type, bool bulk = false);
   enum class StreamDirection { kSend, kReceive };
 
   // Each receive channel owns one counter. The output callback keeps its
@@ -758,6 +758,12 @@ class IceTransportController
   mutable std::mutex transport_feedback_adapter_mutex_;
   std::unique_ptr<CongestionControl> controller_;
   BitrateProber prober_;
+  std::atomic<size_t> network_overhead_bytes_{28};  // IPv4/UDP before ICE selection.
+  // The socket callbacks count actual wire traffic. The congestion queue
+  // samples these counters, including when no new GCC estimate is emitted.
+  std::atomic<uint64_t> priority_bytes_{0}, paced_bytes_{0};
+  int64_t traffic_sample_ms_ = -1, last_paced_ms_ = -1;
+  int64_t priority_bps_ = 0, paced_bps_ = 0;
   const std::shared_ptr<BulkPacer> bulk_pacer_ = std::make_shared<BulkPacer>();
   TaskQueue bulk_data_queue_{"bulk data", TaskQueue::Precision::kHigh};
   TaskQueue data_queue_{"data channels", TaskQueue::Precision::kHigh};

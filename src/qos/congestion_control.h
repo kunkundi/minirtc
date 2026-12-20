@@ -57,6 +57,10 @@ class CongestionControl {
 
   PacerConfig GetPacingRates(Timestamp at_time) const;
 
+  bool IsOverusing() const {
+    return delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
+  }
+
   bool IsLanDirectLowLatencyActive() const {
     return lan_low_latency_policy_.active();
   }
