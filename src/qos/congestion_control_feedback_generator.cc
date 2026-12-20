@@ -40,11 +40,11 @@ CongestionControlFeedbackGenerator::CongestionControlFeedbackGenerator(
 
 void CongestionControlFeedbackGenerator::OnReceivedPacket(
     const RtpPacketReceived& packet) {
+  if (!feedback_trackers_[packet.Ssrc()].ReceivedPacket(packet)) return;
   marker_bit_seen_ |= packet.Marker();
   if (!first_arrival_time_since_feedback_) {
     first_arrival_time_since_feedback_ = packet.arrival_time();
   }
-  feedback_trackers_[packet.Ssrc()].ReceivedPacket(packet);
   if (NextFeedbackTime() < packet.arrival_time()) {
     SendFeedback(clock_->CurrentTime());
   }

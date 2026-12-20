@@ -32,7 +32,8 @@ class CongestionControlFeedbackTracker {
  public:
   CongestionControlFeedbackTracker() = default;
 
-  void ReceivedPacket(const RtpPacketReceived& packet);
+  // False when a duplicate or stale packet needs no new feedback.
+  bool ReceivedPacket(const RtpPacketReceived& packet);
 
   // Adds received packets to `packet_feedback`
   // RTP sequence numbers are continous from the last created feedback unless
@@ -56,6 +57,7 @@ class CongestionControlFeedbackTracker {
 
   std::vector<PacketInfo> packets_;
 
+  static constexpr int64_t kReorderWindow = 64;
   static constexpr size_t kMaxHistorySize = 16384;
   std::unordered_map<int64_t, PacketInfo> history_;
   std::deque<int64_t> history_order_;
