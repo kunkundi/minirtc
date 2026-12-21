@@ -16,6 +16,7 @@
 #include "ice_utils.h"
 #include "log.h"
 #include "network_proxy.h"
+#include "network_thread.h"
 #include "nice/interfaces.h"
 #include "nice/punch.h"
 #include "punch_budget.h"
@@ -270,6 +271,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   exit_nice_thread_ = false;
 
   nice_thread_ = std::thread([this, host_udp_ports]() {
+    SetCurrentNetworkThreadPriority("ice");
     auto notify_init = [this](int status) {
       {
         std::lock_guard<std::mutex> lk(init_mutex_);
@@ -549,7 +551,28 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
     nice_inited_.store(true);
     init_failed_.store(false);
     notify_init(0);
+    NetworkWakeupStats wakeups("ice");
+    GSource* timer = nullptr;
+    if (wakeups.enabled()) {
+      // Measure dispatch against GLib's actual deadline, independent of
+      // packet arrivals. Attach only to this agent's private context.
+      timer = g_timeout_source_new(100);
+      g_source_set_callback(
+          timer,
+          [](gpointer data) -> gboolean {
+            const auto due = g_source_get_ready_time(g_main_current_source());
+            static_cast<NetworkWakeupStats*>(data)->Record(
+                due, g_get_monotonic_time());
+            return G_SOURCE_CONTINUE;
+          },
+          &wakeups, nullptr);
+      g_source_attach(timer, context);
+    }
     g_main_loop_run(loop);
+    if (timer) {
+      g_source_destroy(timer);
+      g_source_unref(timer);
+    }
     g_main_context_pop_thread_default(context);
     exit_nice_thread_ = true;
   });

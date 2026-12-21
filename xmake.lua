@@ -193,6 +193,7 @@ target("ringbuffer")
 target("thread")
     set_kind("object")
     add_deps("log")
+    add_includedirs("src/common")
     add_files("src/thread/*.cpp")
     add_includedirs("src/thread", {public = true})
 
@@ -220,7 +221,7 @@ target("statistics")
 
 target("ice")
     set_kind("object")
-    add_deps("log", "common", "ws")
+    add_deps("log", "common", "ws", "thread")
     add_files("src/ice/*.cpp")
     if is_plat("windows") then
         add_syslinks("iphlpapi", {public = true})

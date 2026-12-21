@@ -9,6 +9,7 @@
 #include "fir.h"
 #include "log.h"
 #include "nack.h"
+#include "network_thread.h"
 #include "rtcp_sender.h"
 #include "rtp_header_extension.h"
 #include "video_recovery_timing.h"
@@ -1654,14 +1655,25 @@ void RtpVideoReceiver::StopRtcp() {
 }
 
 void RtpVideoReceiver::RtcpThread() {
+  SetCurrentNetworkThreadPriority("video-rtcp");
+  NetworkWakeupStats wakeups("video-rtcp");
   auto feedback_delay = std::chrono::milliseconds(25);
   while (!rtcp_stop_.load()) {
     std::unique_lock<std::mutex> lock(rtcp_mtx_);
-    if (rtcp_cv_.wait_for(lock, feedback_delay,
-                          [&]() { return rtcp_stop_.load(); })) {
+    const auto deadline = std::chrono::steady_clock::now() + feedback_delay;
+    if (rtcp_cv_.wait_until(lock, deadline,
+                            [&]() { return rtcp_stop_.load(); })) {
       break;
     }
     lock.unlock();
+    if (wakeups.enabled()) {
+      const auto now = std::chrono::steady_clock::now();
+      using std::chrono::duration_cast;
+      using std::chrono::microseconds;
+      wakeups.Record(
+          duration_cast<microseconds>(deadline.time_since_epoch()).count(),
+          duration_cast<microseconds>(now.time_since_epoch()).count());
+    }
 
     {
       std::lock_guard fec_lock(fec_mtx_);
