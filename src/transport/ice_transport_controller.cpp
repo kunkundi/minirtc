@@ -4140,6 +4140,18 @@ void IceTransportController::OnSentPacket(
     const webrtc::RtpPacketToSend& packet,
     const PacketFeedbackRegistration& registration,
     const webrtc::PacedPacketInfo& pacing_info) {
+  // Match the receiver's RTP byte count, excluding SRTP and network overhead.
+  using MediaType = webrtc::RtpPacketMediaType;
+  const auto type = packet.packet_type();
+  if (ice_io_statistics_ &&
+      (type == MediaType::kVideo || type == MediaType::kRetransmission ||
+       type == MediaType::kForwardErrorCorrection ||
+       type == MediaType::kPadding)) {
+    ice_io_statistics_->UpdateVideoOutboundBytes(
+        static_cast<uint32_t>(packet.Size()));
+    ice_io_statistics_->IncrementVideoOutboundRtpPacketCount();
+  }
+
   if (registration.tracked) {
     std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
     transport_feedback_adapter_.CommitFecSend(registration.fec_feedback_id);
@@ -4167,8 +4179,7 @@ void IceTransportController::OnSentPacket(
     const webrtc::Timestamp sent_time =
         webrtc::Timestamp::Millis(registration.send_time_ms);
     const int probe_id = pacing_info.probe_cluster_id;
-    const bool is_video =
-        packet.packet_type() == webrtc::RtpPacketMediaType::kVideo;
+    const bool is_video = type == MediaType::kVideo;
     const auto sent_packet = registration.sent_packet;
     task_queue_cc_->PostTask([this, packet_size, sent_time, probe_id, is_video,
                               sent_packet] {

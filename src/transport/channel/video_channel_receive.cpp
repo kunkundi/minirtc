@@ -53,7 +53,6 @@ void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type,
       return -2;
     }
 
-    ice_io_statistics_->UpdateVideoOutboundBytes((uint32_t)size);
     return ice_agent_->Send(data, size);
   });
 
