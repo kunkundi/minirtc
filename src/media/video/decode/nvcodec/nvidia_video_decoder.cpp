@@ -4,12 +4,16 @@
 #include "sdr_color.h"
 
 #include <atomic>
+#include <mutex>
 #include <new>
 #include <utility>
 
 #include "log.h"
 #include "minirtc_types.h"
 #include "openh264_decoder.h"
+#ifdef _WIN32
+#include "wmf/d3d11_video_decoder.h"
+#endif
 
 // #define SAVE_DECODED_NV12_STREAM
 // #define SAVE_RECEIVED_H264_STREAM
@@ -18,20 +22,43 @@
 
 namespace minirtc {
 
-struct NvidiaVideoDecoderState {
-  ~NvidiaVideoDecoderState() {
-    decoder.reset();
-    if (cuda_context) {
-      cuCtxDestroy_ld(cuda_context);
-      cuda_context = nullptr;
-    }
+struct NvidiaDecodeContext {
+  ~NvidiaDecodeContext() {
+    if (handle) cuCtxDestroy_ld(handle);
   }
+  CUcontext handle = nullptr;
+};
 
-  CUcontext cuda_context = nullptr;
+struct NvidiaVideoDecoderState {
+  // Destroy the decoder before releasing its context. Native frames can keep
+  // both alive after the session closes or switches backends.
+  std::shared_ptr<NvidiaDecodeContext> context;
   std::unique_ptr<NvDecoder> decoder;
 };
 
 namespace {
+
+constexpr int64_t kDecoderRetryIntervalMs = 1000;
+
+// All NVDEC streams use device 0. Parsers and surfaces remain per stream.
+// A weak reference lets the last frame release the GPU context.
+std::shared_ptr<NvidiaDecodeContext> AcquireDecodeContext() {
+  static std::mutex mutex;
+  static std::weak_ptr<NvidiaDecodeContext> cached;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (auto context = cached.lock()) return context;
+
+  CUdevice device;
+  if (cuDeviceGet_ld(&device, 0) != CUDA_SUCCESS) return nullptr;
+  auto context = std::make_shared<NvidiaDecodeContext>();
+  if (cuCtxCreate_ld(&context->handle, 0, device) != CUDA_SUCCESS ||
+      !context->handle) return nullptr;
+  // cuCtxCreate makes the context current on this thread. Decode and readback
+  // push it only for the duration of their work, including on other threads.
+  if (cuCtxPopCurrent_ld(nullptr) != CUDA_SUCCESS) return nullptr;
+  cached = context;
+  return context;
+}
 
 class NvidiaNativeNv12Frame final {
  public:
@@ -69,7 +96,7 @@ class NvidiaNativeNv12Frame final {
         reinterpret_cast<uint64_t>(frame_),
         reinterpret_cast<uint64_t>(frame_) +
             static_cast<uint64_t>(pitch) * height,
-        pitch, pitch, state_->cuda_context};
+        pitch, pitch, state_->context->handle};
     descriptor_.owner = this;
     descriptor_.retain = &RetainOwner;
     descriptor_.release = &ReleaseOwner;
@@ -97,11 +124,11 @@ class NvidiaNativeNv12Frame final {
         destination_size < static_cast<size_t>(native->descriptor_.width) *
                                native->descriptor_.height * 3U / 2U ||
         !native->state_ ||
-        !native->state_->cuda_context || !native->frame_) {
+        !native->state_->context->handle || !native->frame_) {
       return -1;
     }
 
-    if (cuCtxPushCurrent_ld(native->state_->cuda_context) != CUDA_SUCCESS) {
+    if (cuCtxPushCurrent_ld(native->state_->context->handle) != CUDA_SUCCESS) {
       return -1;
     }
 
@@ -171,26 +198,15 @@ NvidiaVideoDecoder::~NvidiaVideoDecoder() {
 
 int NvidiaVideoDecoder::Init() {
   if (LoadNvDecodeApi() != 0 || !CudaInitializer::Init()) return -1;
-  int nGpu = 0;
-  int iGpu = 0;
+  auto state = std::make_shared<NvidiaVideoDecoderState>();
+  state->context = AcquireDecodeContext();
+  if (!state->context) return -1;
 
-  if (cuDeviceGetCount_ld(&nGpu) != CUDA_SUCCESS || nGpu < 1) {
-    return -1;
-  }
-
-  if (cuDeviceGet_ld(&cuda_device_, iGpu) != CUDA_SUCCESS) return -1;
-
-  state_ = std::make_shared<NvidiaVideoDecoderState>();
-  if (cuCtxCreate_ld(&state_->cuda_context, 0, cuda_device_) != CUDA_SUCCESS ||
-      !state_->cuda_context) {
-    state_.reset();
-    return -1;
-  }
-
-  state_->decoder = std::make_unique<NvDecoder>(
-      state_->cuda_context, native_video_output_,
-      CudaDecoderCodec(codec_), true,
-      false, nullptr, nullptr, 4096, 4096, 1000, false);
+  // Size the pool from the first sequence and recreate it on growth,
+  // for example when a preview becomes the focused stream.
+  state->decoder = std::make_unique<NvDecoder>(
+      state->context->handle, native_video_output_, CudaDecoderCodec(codec_), true);
+  state_ = std::move(state);
 
   if (!decoded_frame_ && !native_video_output_) {
     decoded_frame_ = new DecodedFrame(frame_width_ * frame_height_ * 3 / 2,
@@ -221,15 +237,54 @@ int NvidiaVideoDecoder::Init() {
   return 0;
 }
 
+void NvidiaVideoDecoder::StartFallback() {
+  // Free the failed backend before allocating its replacement. A Windows
+  // installation without an HEVC MFT may have no other HEVC decoder.
+  state_.reset();
+  retry_after_ms_ = clock_->CurrentTimeMs() + kDecoderRetryIntervalMs;
+  std::unique_ptr<MediaCodec> decoder;
+  if (codec_ == VideoCodecType::H265) {
+#ifdef _WIN32
+    decoder = std::make_unique<D3D11VideoDecoder>(
+        clock_, native_video_output_, codec_);
+#else
+    return;
+#endif
+  } else if (codec_ == VideoCodecType::AV1) {
+    decoder = std::make_unique<Dav1dAv1Decoder>(clock_, native_video_output_);
+  } else {
+    decoder = std::make_unique<OpenH264Decoder>(clock_, native_video_output_);
+  }
+  if (decoder->Init() != 0) {
+    LOG_WARN("NVDEC fallback unavailable; delaying decoder restart");
+    return;
+  }
+  fallback_ = std::move(decoder);
+  using_fallback_.store(true, std::memory_order_release);
+  LOG_WARN("Using {} after NVDEC runtime failure; requesting a key frame",
+           fallback_->GetDecoderName());
+}
+
 int NvidiaVideoDecoder::Decode(
     std::unique_ptr<ReceivedFrame> received_frame,
     std::function<void(const DecodedFrame*)> on_receive_decoded_frame) {
-  if (software_decoder_) {
-    return software_decoder_->Decode(std::move(received_frame),
-                                     std::move(on_receive_decoded_frame));
+  if (!received_frame) return -1;
+  if (fallback_) {
+    return fallback_->Decode(std::move(received_frame),
+                             std::move(on_receive_decoded_frame));
   }
-  if (!state_ || !state_->decoder) {
-    return -1;
+  if (!state_) {
+    // Suppress key-frame requests while GPU resources are unavailable.
+    if (!retry_after_ms_) return -1;
+    if (clock_->CurrentTimeMs() < retry_after_ms_) return 0;
+    if (!received_frame->IsKeyFrame()) return -1;
+    retry_after_ms_ = clock_->CurrentTimeMs() + kDecoderRetryIntervalMs;
+    try {
+      if (Init() != 0) return -1;
+    } catch (const std::exception& error) {
+      LOG_WARN("NVDEC restart failed: {}", error.what());
+      return -1;
+    }
   }
 
   const uint8_t* data = received_frame->Buffer();
@@ -250,24 +305,13 @@ int NvidiaVideoDecoder::Decode(
   } catch (const NVDECException& error) {
     LOG_WARN("NVDEC runtime failure, code={}: {}",
              static_cast<int>(error.getErrorCode()), error.what());
-    if (codec_ == VideoCodecType::H265) return -1;
-    std::unique_ptr<MediaCodec> software;
-    if (codec_ == VideoCodecType::AV1)
-      software = std::make_unique<Dav1dAv1Decoder>(clock_, native_video_output_);
-    else
-      software = std::make_unique<OpenH264Decoder>(clock_, native_video_output_);
-    if (software->Init() != 0) {
-      LOG_ERROR("{} initialization failed", software->GetDecoderName());
-      return -1;
-    }
-    software_decoder_ = std::move(software);
-    using_software_decoder_.store(true, std::memory_order_release);
-    // Native frames already delivered to the renderer retain their own state.
-    state_.reset();
-    LOG_WARN("Using {} after NVDEC runtime failure; requesting a key frame",
-             software_decoder_->GetDecoderName());
-    // The transport requests a key frame on a negative Decode result. The
-    // failed input may be a P frame: do not feed it into the fresh decoder.
+    if (codec_ == VideoCodecType::H265 &&
+        error.getErrorCode() != CUDA_ERROR_OUT_OF_MEMORY) return -1;
+    StartFallback();
+    // The transport requests a new key frame on a negative decode result.
+    return -1;
+  } catch (const std::bad_alloc&) {
+    StartFallback();
     return -1;
   }
   for (size_t i = 0; i < num_frame_returned; ++i) {

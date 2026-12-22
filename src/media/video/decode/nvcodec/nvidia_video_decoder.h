@@ -35,21 +35,23 @@ class NvidiaVideoDecoder : public MediaCodec {
       override;
 
   std::string GetDecoderName() const override {
-    if (using_software_decoder_.load(std::memory_order_acquire))
-      return software_decoder_->GetDecoderName();
+    if (using_fallback_.load(std::memory_order_acquire))
+      return fallback_->GetDecoderName();
     if (codec_ == VideoCodecType::AV1) return "NVDEC (AV1)";
     if (codec_ == VideoCodecType::H265) return "NVDEC (H.265)";
     return "NVDEC (H.264)";
   }
 
  private:
+  void StartFallback();
+
   std::shared_ptr<SystemClock> clock_ = nullptr;
   VideoCodecType codec_;
   bool native_video_output_ = false;
   std::shared_ptr<NvidiaVideoDecoderState> state_;
-  std::unique_ptr<MediaCodec> software_decoder_;
-  std::atomic<bool> using_software_decoder_{false};
-  CUdevice cuda_device_ = 0;
+  std::unique_ptr<MediaCodec> fallback_;
+  std::atomic<bool> using_fallback_{false};
+  int64_t retry_after_ms_ = 0;
   DecodedFrame* decoded_frame_ = nullptr;
   bool get_first_keyframe_ = false;
   bool skip_frame_ = false;

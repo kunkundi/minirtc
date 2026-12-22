@@ -40,6 +40,24 @@
   } while (0)
 
 namespace minirtc {
+namespace {
+struct ScopedDecodeContext {
+  explicit ScopedDecodeContext(CUcontext context) {
+    CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(context));
+  }
+  ~ScopedDecodeContext() { cuCtxPopCurrent_ld(nullptr); }
+  ScopedDecodeContext(const ScopedDecodeContext &) = delete;
+  ScopedDecodeContext &operator=(const ScopedDecodeContext &) = delete;
+};
+
+struct MappedFrame {
+  CUvideodecoder decoder;
+  CUdeviceptr pointer;
+  ~MappedFrame() {
+    if (pointer) cuvidUnmapVideoFrame_ld(decoder, pointer);
+  }
+};
+}  // namespace
 
 simplelogger::Logger *logger =
     simplelogger::LoggerFactory::CreateConsoleLogger();
@@ -206,9 +224,7 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat) {
   decodecaps.eChromaFormat = pVideoFormat->chroma_format;
   decodecaps.nBitDepthMinus8 = pVideoFormat->bit_depth_luma_minus8;
 
-  CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
   NVDEC_API_CALL(cuvidGetDecoderCaps_ld(&decodecaps));
-  CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
 
   if (!decodecaps.bIsSupported) {
     NVDEC_THROW_ERROR("Codec not supported on this GPU",
@@ -249,10 +265,11 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat) {
   }
 
   if (m_hDecoder) {
-    const bool isH264OrHevc = pVideoFormat->codec == cudaVideoCodec_H264 ||
-                              pVideoFormat->codec == cudaVideoCodec_HEVC;
-    if (!isH264OrHevc || (pVideoFormat->coded_width <= m_nMaxWidth &&
-                          pVideoFormat->coded_height <= m_nMaxHeight))
+    const bool canRecreate = pVideoFormat->codec == cudaVideoCodec_H264 ||
+                             pVideoFormat->codec == cudaVideoCodec_HEVC ||
+                             pVideoFormat->codec == cudaVideoCodec_AV1;
+    if (!canRecreate || (pVideoFormat->coded_width <= m_nMaxWidth &&
+                         pVideoFormat->coded_height <= m_nMaxHeight))
       return ReconfigureDecoder(pVideoFormat);
 
     // The sequence fits this GPU but exceeds the session's allocation.
@@ -260,10 +277,7 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat) {
     // retained native frames are freed by UnlockFrame on their last release.
     setReconfigParams(nullptr, nullptr);
     m_bReconfigExternal = false;
-    CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
-    const CUresult destroyResult = cuvidDestroyDecoder_ld(m_hDecoder);
-    CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(nullptr));
-    NVDEC_API_CALL(destroyResult);
+    NVDEC_API_CALL(cuvidDestroyDecoder_ld(m_hDecoder));
     m_hDecoder = nullptr;
     m_nMaxWidth = pVideoFormat->coded_width;
     m_nMaxHeight = pVideoFormat->coded_height;
@@ -400,11 +414,9 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat) {
                      "Adaptive"}[videoDecodeCreateInfo.DeinterlaceMode];
   m_videoInfo << std::endl;
 
-  CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
-  const CUresult createResult =
-      cuvidCreateDecoder_ld(&m_hDecoder, &videoDecodeCreateInfo);
-  CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
-  NVDEC_API_CALL(createResult);
+  CUvideodecoder decoder = nullptr;
+  NVDEC_API_CALL(cuvidCreateDecoder_ld(&decoder, &videoDecodeCreateInfo));
+  m_hDecoder = decoder;
   STOP_TIMER("Session Initialization Time: ");
   NvDecoder::addDecoderSessionOverHead(getDecoderSessionID(), elapsedTime);
   return nDecodeSurface;
@@ -541,9 +553,7 @@ int NvDecoder::ReconfigureDecoder(CUVIDEOFORMAT *pVideoFormat) {
   reconfigParams.ulNumDecodeSurfaces = nDecodeSurface;
 
   START_TIMER
-  CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
   NVDEC_API_CALL(cuvidReconfigureDecoder_ld(m_hDecoder, &reconfigParams));
-  CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
   STOP_TIMER("Session Reconfigure Time: ");
 
   return nDecodeSurface;
@@ -588,9 +598,8 @@ void NvDecoder::ResetOutputFrames() {
     pFrame = m_vpFrame.back();
     m_vpFrame.pop_back();
     if (m_bUseDeviceFrame) {
-      CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
+      ScopedDecodeContext current(m_cuContext);
       CUDA_DRVAPI_CALL(cuMemFree_ld((CUdeviceptr)pFrame));
-      CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
     } else {
       delete[] pFrame;
     }
@@ -613,7 +622,6 @@ int NvDecoder::HandlePictureDecode(CUVIDPICPARAMS *pPicParams) {
   if (!pPicParams->field_pic_flag || !pPicParams->second_field) {
     surface.input = m_currentInputTiming;
   }
-  CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
   NVDEC_API_CALL(cuvidDecodePicture_ld(m_hDecoder, pPicParams));
   if (m_bForce_zero_latency &&
       ((!pPicParams->field_pic_flag) || (pPicParams->second_field))) {
@@ -624,7 +632,6 @@ int NvDecoder::HandlePictureDecode(CUVIDPICPARAMS *pPicParams) {
     dispInfo.top_field_first = pPicParams->bottom_field_flag ^ 1;
     HandlePictureDisplay(&dispInfo);
   }
-  CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
   return 1;
 }
 
@@ -641,11 +648,11 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
 
   CUdeviceptr dpSrcFrame = 0;
   unsigned int nSrcPitch = 0;
-  CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
   NVDEC_API_CALL(cuvidMapVideoFrame_ld(m_hDecoder, pDispInfo->picture_index,
                                        &dpSrcFrame, &nSrcPitch,
                                        &videoProcessingParameters));
 
+  MappedFrame mapped{m_hDecoder, dpSrcFrame};
   CUVIDGETDECODESTATUS DecodeStatus;
   memset(&DecodeStatus, 0, sizeof(DecodeStatus));
   CUresult result = cuvidGetDecodeStatus_ld(
@@ -661,7 +668,11 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
   {
     std::lock_guard<std::mutex> lock(m_mtxVPFrame);
     if ((unsigned)++m_nDecodedFrame > m_vpFrame.size()) {
-      // Not enough frames in stock
+      // UnlockFrame runs from a native frame destructor, possibly during
+      // allocation failure. Reserve space for all outstanding returns here.
+      const auto capacity = m_frameGeneration.size() + 1;
+      m_vpFrame.reserve(capacity);
+      m_outputTiming.reserve(capacity);
       m_nFrameAlloc++;
       uint8_t *pFrame = NULL;
       if (m_bUseDeviceFrame) {
@@ -676,9 +687,17 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
       } else {
         pFrame = new uint8_t[GetFrameSize()];
       }
+      try {
+        m_frameGeneration.emplace(pFrame, m_currentFrameGeneration);
+      } catch (...) {
+        if (m_bUseDeviceFrame)
+          cuMemFree_ld(reinterpret_cast<CUdeviceptr>(pFrame));
+        else
+          delete[] pFrame;
+        throw;
+      }
       m_vpFrame.push_back(pFrame);
       m_outputTiming.emplace_back();
-      m_frameGeneration[pFrame] = m_currentFrameGeneration;
     }
     pDecodedFrame = m_vpFrame[m_nDecodedFrame - 1];
     m_outputTiming[m_nDecodedFrame - 1] = {
@@ -717,9 +736,9 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
     CUDA_DRVAPI_CALL(cuMemcpy2DAsync_ld(&m, m_cuvidStream));
   }
   CUDA_DRVAPI_CALL(cuStreamSynchronize_ld(m_cuvidStream));
-  CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
-
-  NVDEC_API_CALL(cuvidUnmapVideoFrame_ld(m_hDecoder, dpSrcFrame));
+  const auto resultUnmap = cuvidUnmapVideoFrame_ld(m_hDecoder, dpSrcFrame);
+  mapped.pointer = 0;
+  NVDEC_API_CALL(resultUnmap);
   return 1;
 }
 
@@ -753,7 +772,9 @@ NvDecoder::NvDecoder(CUcontext cuContext, bool bUseDeviceFrame,
   videoParserParameters.pfnDisplayPicture =
       m_bForce_zero_latency ? NULL : HandlePictureDisplayProc;
   videoParserParameters.pfnGetOperatingPoint = HandleOperatingPointProc;
-  NVDEC_API_CALL(cuvidCreateVideoParser_ld(&m_hParser, &videoParserParameters));
+  const auto result = cuvidCreateVideoParser_ld(&m_hParser, &videoParserParameters);
+  if (result != CUDA_SUCCESS) cuvidCtxLockDestroy_ld(m_ctxLock);
+  NVDEC_API_CALL(result);
 }
 
 NvDecoder::~NvDecoder() {
@@ -762,7 +783,7 @@ NvDecoder::~NvDecoder() {
   if (m_hParser) {
     cuvidDestroyVideoParser_ld(m_hParser);
   }
-  cuCtxPushCurrent_ld(m_cuContext);
+  const bool pushed = cuCtxPushCurrent_ld(m_cuContext) == CUDA_SUCCESS;
   if (m_hDecoder) {
     cuvidDestroyDecoder_ld(m_hDecoder);
   }
@@ -777,7 +798,7 @@ NvDecoder::~NvDecoder() {
     }
     m_frameGeneration.erase(pFrame);
   }
-  cuCtxPopCurrent_ld(NULL);
+  if (pushed) cuCtxPopCurrent_ld(nullptr);
 
   cuvidCtxLockDestroy_ld(m_ctxLock);
 
@@ -799,7 +820,13 @@ int NvDecoder::Decode(const uint8_t *pData, int nSize, int nFlags,
   if (!pData || nSize == 0) {
     packet.flags |= CUVID_PKT_ENDOFSTREAM;
   }
-  NVDEC_API_CALL(cuvidParseVideoData_ld(m_hParser, &packet));
+  // One balanced push covers all synchronous sequence, decode and display
+  // callbacks, even if a surface allocation or a frame copy fails.
+  ScopedDecodeContext current(m_cuContext);
+  m_callbackError = nullptr;
+  const auto result = cuvidParseVideoData_ld(m_hParser, &packet);
+  if (m_callbackError) std::rethrow_exception(m_callbackError);
+  NVDEC_API_CALL(result);
   m_cuvidStream = 0;
 
   return m_nDecodedFrame;
@@ -838,7 +865,7 @@ uint8_t *NvDecoder::GetLockedFrame(int64_t *pTimestamp,
   return NULL;
 }
 
-void NvDecoder::UnlockFrame(uint8_t **pFrame) {
+void NvDecoder::UnlockFrame(uint8_t **pFrame) noexcept {
   if (!pFrame || !*pFrame) {
     return;
   }
@@ -853,9 +880,10 @@ void NvDecoder::UnlockFrame(uint8_t **pFrame) {
   if (generation == m_frameGeneration.end() ||
       generation->second != m_currentFrameGeneration) {
     if (m_bUseDeviceFrame) {
-      CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
-      CUDA_DRVAPI_CALL(cuMemFree_ld(reinterpret_cast<CUdeviceptr>(*pFrame)));
-      CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
+      if (cuCtxPushCurrent_ld(m_cuContext) == CUDA_SUCCESS) {
+        cuMemFree_ld(reinterpret_cast<CUdeviceptr>(*pFrame));
+        cuCtxPopCurrent_ld(nullptr);
+      }
     } else {
       delete[] *pFrame;
     }

@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <exception>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -273,7 +274,7 @@ class NvDecoder {
    *   @param  ppFrame - pointer to array of frames that are to be unlocked
    *   @param  nFrame - number of frames to be unlocked
    */
-  void UnlockFrame(uint8_t **pFrame);
+  void UnlockFrame(uint8_t **pFrame) noexcept;
 
   /**
    *   @brief  This function allows app to set decoder reconfig params
@@ -304,19 +305,36 @@ class NvDecoder {
 
   // Session overhead refers to decoder initialization and deinitialization time
   static void addDecoderSessionOverHead(int sessionID, int64_t duration) {
+    std::lock_guard<std::mutex> lock(sessionMutex);
     sessionOverHead[sessionID] += duration;
   }
   static int64_t getDecoderSessionOverHead(int sessionID) {
+    std::lock_guard<std::mutex> lock(sessionMutex);
     return sessionOverHead[sessionID];
   }
 
  private:
   int decoderSessionID;  // Decoder session identifier. Used to gather session
                          // level stats.
+  inline static std::mutex sessionMutex;
   static std::map<int, int64_t>
       sessionOverHead;  // Records session overhead of
                         // initialization+deinitialization time. Format is
                         // (thread id, duration)
+
+  // NVDEC invokes these callbacks synchronously. Report failure through the
+  // C API and rethrow on our side, after the parser has unwound normally.
+  template <typename T>
+  int Invoke(int (NvDecoder::*callback)(T *), T *input) noexcept {
+    if (m_callbackError) return 0;
+    try {
+      return (this->*callback)(input);
+    } catch (...) {
+      m_callbackError = std::current_exception();
+      return 0;
+    }
+  }
+  std::exception_ptr m_callbackError;
 
   /**
    *   @brief  Callback function to be registered for getting a callback when
@@ -324,7 +342,8 @@ class NvDecoder {
    */
   static int CUDAAPI HandleVideoSequenceProc(void *pUserData,
                                              CUVIDEOFORMAT *pVideoFormat) {
-    return ((NvDecoder *)pUserData)->HandleVideoSequence(pVideoFormat);
+    return static_cast<NvDecoder *>(pUserData)->Invoke(
+        &NvDecoder::HandleVideoSequence, pVideoFormat);
   }
 
   /**
@@ -333,7 +352,8 @@ class NvDecoder {
    */
   static int CUDAAPI HandlePictureDecodeProc(void *pUserData,
                                              CUVIDPICPARAMS *pPicParams) {
-    return ((NvDecoder *)pUserData)->HandlePictureDecode(pPicParams);
+    return static_cast<NvDecoder *>(pUserData)->Invoke(
+        &NvDecoder::HandlePictureDecode, pPicParams);
   }
 
   /**
@@ -342,7 +362,8 @@ class NvDecoder {
    */
   static int CUDAAPI HandlePictureDisplayProc(void *pUserData,
                                               CUVIDPARSERDISPINFO *pDispInfo) {
-    return ((NvDecoder *)pUserData)->HandlePictureDisplay(pDispInfo);
+    return static_cast<NvDecoder *>(pUserData)->Invoke(
+        &NvDecoder::HandlePictureDisplay, pDispInfo);
   }
 
   /**
