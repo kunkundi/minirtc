@@ -121,7 +121,7 @@ class IceTransportController
   uint32_t AddVideoReceiveChannel(const std::string& channel_name,
                                   uint32_t ssrc, uint32_t rtx_ssrc = 0);
   uint32_t AddAudioReceiveChannel(const std::string& channel_name,
-                                  uint32_t ssrc);
+                                  uint32_t ssrc, int channels = 1);
   uint32_t AddDataReceiveChannel(const std::string& channel_name, uint32_t ssrc,
                                  bool reliable = false);
 
@@ -309,6 +309,7 @@ class IceTransportController
     StreamType type;
     StreamDirection direction;
     MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentTypeSpeech;
+    int audio_receive_channels = 1;
     std::unique_ptr<AudioJitterBuffer> audio_jitter_buffer;
     uint64_t audio_drain_generation = 0;  // Audio queue only.
     std::atomic<int64_t> audio_red_until_ms{0};

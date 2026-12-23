@@ -734,7 +734,7 @@ void DataChannelTransport::RequestAllVideoKeyFrames() {
 void DataChannelTransport::AddAudioStream(
     std::string stream_id, std::shared_ptr<Stream> stream,
     MiniRtcAudioContentType content_type) {
-  auto encoder = std::make_shared<AudioEncoder>(48000, 1, 480, content_type);
+  auto encoder = std::make_shared<AudioEncoder>(content_type);
   if (encoder->Init(media_config_) == 0) {
     stream->codec_ = std::move(encoder);
   } else {

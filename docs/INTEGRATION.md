@@ -218,7 +218,8 @@ int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
 | --- | --- |
 | CPU 视频输入 | `MiniRtcVideoFrame`：连续 NV12，正偶数宽高，至少 `width × height × 3 / 2` 字节 |
 | 原生视频 | `MiniRtcNativeVideoFrame`：按 `type` 区分 CPU NV12、CUDA NV12、`CVPixelBuffer` 或 Android MediaCodec 输出 |
-| 音频输入 | `MiniRtcAudioFrame`：48 kHz、单声道、16-bit PCM，每帧 10 ms，即 480 个采样 / 960 字节 |
+| 音频输入 | `MiniRtcAudioFrame`：48 kHz、16-bit PCM，每帧 10 ms，每声道 480 个采样。单声道为 960 字节，注册 `MiniRtcAudioContentTypeStereoSystemAudio` 后为左右交错的双声道，共 1920 字节 |
+| 音频输出 | 协商前通过 `MiniRtcSetAudioReceiveChannels(peer, remote_stream_id, 2)` 指定远端流解码为左右交错的双声道，其他流默认单声道 |
 | 时间戳 | 采集时间使用单调时钟微秒；可用 `MiniRtcGetSystemTimeMicros(peer)`，不要混用 Unix 毫秒 |
 | 普通数据 | `MiniRtcAddDataStream(..., false)` 配合 `MiniRtcSendDataFrame` |
 | 可靠数据 | `MiniRtcAddDataStream(..., true)` 配合 `MiniRtcSendReliableDataFrame` |
@@ -328,7 +329,7 @@ MiniRtcVideoBitrateEstimate EstimateScreenVideo(void) {
 | 登录时崩溃 | 检查回调签名以及上下文是否存活至销毁完成 |
 | 可登录但无法建立会话 | 检查双方服务、远端 ID / 密码、TURN 凭据、UDP / TCP 与中继端口 |
 | 启用原生输出后黑屏 | 不要只读取 `data`；检查帧类型、stride、所有者生命周期及渲染路径 |
-| 音频帧被拒绝 | 确认是 48 kHz 单声道 16-bit PCM，且每次提交恰好 10 ms |
+| 音频帧被拒绝 | 确认是 48 kHz 16-bit PCM，声道数与注册时一致，且每次提交恰好 10 ms |
 | CUDA 编译或链接失败 | 检查平台 / 架构、SDK 路径、驱动、依赖与最终应用的链接设置 |
 | UPnP / libnice 符号或扩展缺失 | 检查是否使用当前包配方与补丁，避免混用旧缓存或另一套 GLib / GUPnP |
 

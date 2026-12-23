@@ -350,9 +350,21 @@ int MiniRtcAddAudioStreamWithContentType(MiniRtcPeerPtr* peer_ptr,
   return RunStartupStep(MiniRtcStartupPeerCreationFailed, [&] {
     if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
         (content_type != MiniRtcAudioContentTypeSpeech &&
-         content_type != MiniRtcAudioContentTypeSystemAudio))
+         content_type != MiniRtcAudioContentTypeSystemAudio &&
+         content_type != MiniRtcAudioContentTypeStereoSystemAudio))
       return -1;
     return peer_ptr->peer_connection->AddAudioStream(stream_id, content_type);
+  });
+}
+
+int MiniRtcSetAudioReceiveChannels(MiniRtcPeerPtr* peer_ptr,
+                                    const char* stream_id, int channels) {
+  return RunStartupStep(MiniRtcStartupPeerCreationFailed, [&] {
+    if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
+        (channels != 1 && channels != 2))
+      return -1;
+    peer_ptr->peer_connection->SetAudioReceiveChannels(stream_id, channels);
+    return 0;
   });
 }
 

@@ -17,6 +17,12 @@ namespace minirtc {
 
 class AudioEncoder : public MediaCodec {
  public:
+  static constexpr int kBitratePerChannel = 32000;
+  static constexpr int Channels(MiniRtcAudioContentType type) {
+    return type == MiniRtcAudioContentTypeStereoSystemAudio ? 2 : 1;
+  }
+  explicit AudioEncoder(MiniRtcAudioContentType type)
+      : AudioEncoder(48000, Channels(type), 480, type) {}
   AudioEncoder(int sample_rate, int channel_num, int frame_size,
                MiniRtcAudioContentType content_type = MiniRtcAudioContentTypeSpeech);
   virtual ~AudioEncoder();

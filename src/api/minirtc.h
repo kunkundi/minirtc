@@ -214,12 +214,19 @@ MINIRTC_API int MiniRtcAddVideoStream(MiniRtcPeerPtr* peer_ptr, const char* stre
 MINIRTC_API int MiniRtcAddAudioStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id);
 
 /// Register an outgoing audio stream with an explicit local encoder profile.
-/// Call before negotiation, with a unique stream name. The PCM format, Opus
-/// payload, and FEC negotiation are the same as for MiniRtcAddAudioStream.
+/// Call before negotiation, with a unique stream name. StereoSystemAudio
+/// takes interleaved stereo PCM. Both mono profiles keep their original format.
 /// Returns -1 for an invalid peer, stream name, or content type.
 MINIRTC_API int MiniRtcAddAudioStreamWithContentType(
     MiniRtcPeerPtr* peer_ptr, const char* stream_id,
     MiniRtcAudioContentType content_type);
+
+/// Choose the decoded PCM layout for a named remote audio stream before
+/// negotiation. The default is mono. Channels must be 1 or 2 (interleaved
+/// left/right). Opus converts either packet layout locally without signaling.
+/// Returns 0 on success or -1 for an invalid peer, stream name or channel count.
+MINIRTC_API int MiniRtcSetAudioReceiveChannels(
+    MiniRtcPeerPtr* peer_ptr, const char* stream_id, int channels);
 
 /**
  * @brief Register an application-data stream before session negotiation.
@@ -360,7 +367,7 @@ MINIRTC_API int MiniRtcRequestAllVideoKeyFrames(MiniRtcPeerPtr* peer_ptr);
 
 /**
  * @brief Submit 10 ms of PCM audio to all current peer sessions.
- * @param audio_frame 48 kHz mono signed 16-bit PCM; exactly 960 bytes.
+ * @param audio_frame 48 kHz signed 16-bit PCM, 960 bytes per channel.
  * @param stream_id Non-null, NUL-terminated name registered by MiniRtcAddAudioStream.
  * @return -1 for an invalid peer or null/empty audio input; otherwise the
  * internal dispatch result. Zero does not confirm encoding or delivery and

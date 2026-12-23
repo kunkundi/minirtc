@@ -1752,9 +1752,10 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
       ice_transport_controller_->AddVideoReceiveChannel(
           entry.first, entry.second, rtx_ssrc);
     }
-    for (const auto& entry : audio_receivers_ssrc_) {
-      ice_transport_controller_->AddAudioReceiveChannel(entry.first,
-                                                        entry.second);
+    for (const auto& [name, ssrc] : audio_receivers_ssrc_) {
+      const auto layout = audio_receive_channels_.find(name);
+      ice_transport_controller_->AddAudioReceiveChannel(
+          name, ssrc, layout == audio_receive_channels_.end() ? 1 : layout->second);
     }
     for (const auto& entry : data_receivers_ssrc_) {
       bool use_reliable = false;

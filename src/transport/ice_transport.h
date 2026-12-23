@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -143,6 +144,9 @@ class IceTransport {
   int SendAnswer();
 
   int AddVideoStream(const std::string& stream_id);
+  void SetAudioReceiveChannels(const std::map<std::string, int>& channels) {
+    audio_receive_channels_ = channels;
+  }
   int AddAudioStream(const std::string& stream_id, MiniRtcAudioContentType content_type);
   int AddDataStream(const std::string& stream_id, bool reliable);
 
@@ -257,6 +261,7 @@ class IceTransport {
   std::map<std::string, uint32_t> video_receivers_ssrc_;
   std::map<std::string, uint32_t> video_receivers_rtx_ssrc_;
   std::map<std::string, uint32_t> audio_receivers_ssrc_;
+  std::map<std::string, int> audio_receive_channels_;
   std::map<std::string, uint32_t> data_receivers_ssrc_;
   std::map<std::string, bool> remote_data_stream_reliable_;
 

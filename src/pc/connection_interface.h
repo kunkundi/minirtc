@@ -26,6 +26,7 @@ struct MediaStreamIds {
   std::vector<std::string> video;
   std::vector<std::pair<std::string, MiniRtcAudioContentType>> audio;
   std::map<std::string, bool> data;
+  std::map<std::string, int> audio_receive_channels;
 };
 
 struct ConnectionInfo {

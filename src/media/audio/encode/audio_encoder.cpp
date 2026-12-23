@@ -30,7 +30,7 @@ int AudioEncoder::Init(const MediaCodecConfig& config) {
     opus_encoder_ = nullptr;
   }
   int err;
-  const bool system_audio = content_type_ == MiniRtcAudioContentTypeSystemAudio;
+  const bool system_audio = content_type_ != MiniRtcAudioContentTypeSpeech;
   const int application =
       system_audio ? OPUS_APPLICATION_AUDIO : OPUS_APPLICATION_VOIP;
   opus_encoder_ = opus_encoder_create(sample_rate_, channel_num_, application,
@@ -51,8 +51,9 @@ int AudioEncoder::Init(const MediaCodecConfig& config) {
       opus_encoder_ctl(opus_encoder_, OPUS_SET_PACKET_LOSS_PERC(
                                           config.audio_fec_enabled ? 10 : 0)) !=
           OPUS_OK ||
-      (config.audio_fec_enabled &&
-       opus_encoder_ctl(opus_encoder_, OPUS_SET_BITRATE(32000)) != OPUS_OK)) {
+      ((config.audio_fec_enabled || channel_num_ == 2) &&
+       opus_encoder_ctl(opus_encoder_, OPUS_SET_BITRATE(
+           kBitratePerChannel * channel_num_)) != OPUS_OK)) {
     LOG_ERROR("Failed configuring Opus FEC / frame duration");
     opus_encoder_destroy(opus_encoder_);
     opus_encoder_ = nullptr;
@@ -74,12 +75,9 @@ int AudioEncoder::Encode(
     return -1;
   }
 
-  // Ensure input frame size is correct
-  int input_samples_per_channel = static_cast<int>(size) / (2 * channel_num_);
-  if (input_samples_per_channel != frame_size_) {
-    LOG_ERROR(
-        "Input frame size mismatch: expected {} samples per channel, got {}",
-        frame_size_, input_samples_per_channel);
+  const size_t expected = sizeof(opus_int16) * channel_num_ * frame_size_;
+  if (size != expected) {
+    LOG_ERROR("Input frame size mismatch: expected {} bytes, got {}", expected, size);
     return -1;
   }
 
@@ -95,6 +93,6 @@ int AudioEncoder::Encode(
   }
 
   return on_encoded_audio_buffer(reinterpret_cast<char*>(out_data), ret,
-                                 input_samples_per_channel);
+                                 frame_size_);
 }
 }  // namespace minirtc

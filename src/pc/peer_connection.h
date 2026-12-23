@@ -111,6 +111,9 @@ class PeerConnection {
 
   int AddVideoStream(const char* stream_id);
   int AddAudioStream(const char* stream_id, MiniRtcAudioContentType content_type);
+  void SetAudioReceiveChannels(const char* stream_id, int channels) {
+    media_stream_ids_.audio_receive_channels[stream_id] = channels;
+  }
   int AddDataStream(const char* stream_id, bool reliable);
 
   int ReleaseAllIceTransmission();

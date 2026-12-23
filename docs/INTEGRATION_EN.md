@@ -218,7 +218,8 @@ With an adapter, the application owns authentication state and reconnect credent
 | --- | --- |
 | CPU video input | `MiniRtcVideoFrame`: packed NV12, positive even dimensions, at least `width × height × 3 / 2` bytes |
 | Native video | `MiniRtcNativeVideoFrame`: inspect `type` for CPU NV12, CUDA NV12, `CVPixelBuffer`, or Android MediaCodec output |
-| Audio input | `MiniRtcAudioFrame`: 48 kHz, mono, 16-bit PCM, 10 ms per frame: 480 samples / 960 bytes |
+| Audio input | `MiniRtcAudioFrame`: 48 kHz signed 16-bit PCM, 10 ms (480 samples) per channel. Mono uses 960 bytes. Register `MiniRtcAudioContentTypeStereoSystemAudio` for interleaved L/R (1920 bytes) |
+| Audio output | Call `MiniRtcSetAudioReceiveChannels(peer, remote_stream_id, 2)` before negotiation for interleaved stereo. Other streams default to mono. |
 | Timestamps | Capture timestamps use monotonic microseconds; use `MiniRtcGetSystemTimeMicros(peer)`, not Unix milliseconds |
 | Unreliable data | Register with `MiniRtcAddDataStream(..., false)` and use `MiniRtcSendDataFrame` |
 | Reliable data | Register with `MiniRtcAddDataStream(..., true)` and use `MiniRtcSendReliableDataFrame` |
@@ -327,7 +328,7 @@ With `use_cfg_file=true`, server and media settings are read from the INI file a
 | Crash during login | Check callback signatures and keep their context valid through peer destruction |
 | Login works but a session fails | Check both peers' service, remote ID / password, TURN credentials, UDP / TCP, and relay ports |
 | Black video with native output | Handle `native_frame`, not only `data`; verify type, stride, owner lifetime, and renderer |
-| Audio input rejected | Supply exactly 10 ms of 48 kHz mono 16-bit PCM per call |
+| Audio input rejected | Supply exactly 10 ms of 48 kHz 16-bit PCM with the registered channel count |
 | CUDA build or link failure | Verify platform / architecture, SDK path, driver, dependencies, and final application link settings |
 | Missing UPnP / libnice symbols or extensions | Use the current recipes and patches; avoid mixing old caches or a different GLib / GUPnP stack |
 

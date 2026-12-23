@@ -236,7 +236,8 @@ enum {
 typedef uint8_t MiniRtcAudioContentType;
 enum {
   MiniRtcAudioContentTypeSpeech = 0,  ///< Legacy voice-optimized mode (default).
-  MiniRtcAudioContentTypeSystemAudio = 1,  ///< Playback/mixed audio without the speech input filter.
+  MiniRtcAudioContentTypeSystemAudio = 1,  ///< Mono playback/mixed audio.
+  MiniRtcAudioContentTypeStereoSystemAudio = 2,  ///< Interleaved left/right playback audio.
 };
 
 /// Content hint supplied to video encoding and adaptation logic.
@@ -424,12 +425,12 @@ typedef struct {
   const MiniRtcNativeVideoFrame* native_frame;
 } MiniRtcVideoFrame;
 
-/// Captured 10 ms of 48 kHz mono signed 16-bit PCM (480 samples / 960 bytes).
+/// Captured 10 ms of 48 kHz signed 16-bit PCM (480 samples per channel).
 /// Keep the borrowed input buffer valid until the send call returns.
 typedef struct {
   /// PCM samples, not already encoded Opus packets.
   const char* data;
-  /// Byte count; current encoders require 960 bytes per frame.
+  /// Byte count; 960 for mono or 1920 for interleaved stereo.
   size_t size;
   /// Monotonic microseconds; zero uses fallback.
   uint64_t captured_timestamp;

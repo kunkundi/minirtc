@@ -763,7 +763,7 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
 }
 
 uint32_t IceTransportController::AddAudioReceiveChannel(
-    const std::string& channel_name, uint32_t ssrc) {
+    const std::string& channel_name, uint32_t ssrc, int channels) {
   std::unique_lock lock(stream_receivers_mutex_);
   auto it = stream_receivers_.find(channel_name);
   if (it != stream_receivers_.end() && it->second) {
@@ -777,6 +777,7 @@ uint32_t IceTransportController::AddAudioReceiveChannel(
     context->name = channel_name;
     context->type = StreamType::kAudio;
     context->direction = StreamDirection::kReceive;
+    context->audio_receive_channels = channels;
     context->ssrc = ssrc;
     ssrc_to_name_[ssrc] = channel_name;
   }
@@ -3857,8 +3858,7 @@ int IceTransportController::ConfigureStreamCodecs(
       }
 
       if (context->type != StreamType::kAudio || context->codec) continue;
-      auto encoder = std::make_shared<AudioEncoder>(48000, 1, 480,
-                                                    context->audio_content_type);
+      auto encoder = std::make_shared<AudioEncoder>(context->audio_content_type);
       if (encoder->Init(media_config_) != 0) {
         LOG_ERROR("Audio encoder [{}] init failed", channel_name);
         return -1;
@@ -3879,7 +3879,8 @@ int IceTransportController::ConfigureStreamCodecs(
         return -1;
       }
       if (context->type != StreamType::kAudio || context->codec) continue;
-      auto decoder = std::make_shared<AudioDecoder>(48000, 1, 480);
+      auto decoder = std::make_shared<AudioDecoder>(
+          48000, context->audio_receive_channels, 480);
       if (decoder->Init() != 0) {
         LOG_ERROR("Audio decoder [{}] init failed", channel_name);
         return -1;
@@ -4702,6 +4703,7 @@ void IceTransportController::UpdateFecProtection() {
     std::unique_lock lock(stream_senders_mutex_);
     const uint64_t version = ++fec_config_version_;
     int videos = 0, audio = 0;
+    audio_reserve_bps_ = 0;
     int64_t total_media_demand = 0;
     int64_t sent_media = 0, sent_protection = 0;
     // A common one-second measurement window tracks proportions, not stale
@@ -4722,12 +4724,13 @@ void IceTransportController::UpdateFecProtection() {
         ++videos;
         total_media_demand += resolution_adapter_->MaxMediaBitrate(c->source_width, c->source_height);
       }
-      if (c->type == StreamType::kAudio)
+      if (c->type == StreamType::kAudio) {
         ++audio;
+        // Reserve the Opus payload plus headers for 100 RTP packets/s.
+        audio_reserve_bps_ += 32000 + AudioEncoder::kBitratePerChannel *
+                                          AudioEncoder::Channels(c->audio_content_type);
+      }
     }
-    // Audio currently bypasses the video pacer. Reserve its 32 kbit/s Opus
-    // payload plus 100 RTP packets/s headers conservatively, per active stream.
-    audio_reserve_bps_ = int64_t(audio) * 64000;
     if (audio_red_negotiated_) {
       // Audio bypasses the video pacer. Reserve RED in both the encoder
       // and pacer budgets, and leave room for the original audio first.

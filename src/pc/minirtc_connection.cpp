@@ -280,6 +280,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       for (auto& stream_id : media_stream_ids_.video) {
         ice_transport_->AddVideoStream(stream_id);
       }
+      ice_transport_->SetAudioReceiveChannels(media_stream_ids_.audio_receive_channels);
       for (const auto& [stream_id, content_type] : media_stream_ids_.audio) {
         ice_transport_->AddAudioStream(stream_id, content_type);
       }
@@ -350,6 +351,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       for (auto& stream_id : media_stream_ids_.video) {
         ice_transport_->AddVideoStream(stream_id);
       }
+      ice_transport_->SetAudioReceiveChannels(media_stream_ids_.audio_receive_channels);
       for (const auto& [stream_id, content_type] : media_stream_ids_.audio) {
         ice_transport_->AddAudioStream(stream_id, content_type);
       }
