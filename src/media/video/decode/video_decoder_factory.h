@@ -27,6 +27,13 @@ class VideoDecoderFactory {
       std::shared_ptr<SystemClock> clock, bool hardware_acceleration,
       VideoCodecType codec_type, bool native_video_output = false);
 
+#ifdef MINIRTC_USE_VAAPI
+  // Also used after a driver fails on the first picture of a stream.
+  static std::unique_ptr<MediaCodec> CreateLinuxFallbackDecoder(
+      std::shared_ptr<SystemClock> clock, VideoCodecType codec_type,
+      bool native_video_output);
+#endif
+
   static bool CheckIsHardwareAccelerationSupported(VideoCodecType codec_type);
 
  private:

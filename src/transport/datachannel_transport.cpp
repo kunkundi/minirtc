@@ -760,7 +760,7 @@ void DataChannelTransport::ConfigureVideoFromAnswer(
     const ::rtc::Description& answer, bool hardware_acceleration) {
   using Direction = ::rtc::Description::Direction;
   std::unique_lock lock(video_streams_mutex_);
-#if defined(_WIN32) || defined(__APPLE__) || \
+#if defined(_WIN32) || defined(__APPLE__) || defined(MINIRTC_USE_VAAPI) || \
     (USE_CUDA && !defined(__aarch64__) && !defined(__arm__))
   hardware_acceleration_ = hardware_acceleration;
 #endif

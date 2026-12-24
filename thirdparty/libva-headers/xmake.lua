@@ -1,0 +1,21 @@
+-- Only the ABI declarations are needed. Load the user's libva and DRM driver
+-- at runtime, including on machines building without a VA development package.
+package("libva-headers")
+    set_kind("library", {headeronly = true})
+    set_homepage("https://github.com/intel/libva")
+    set_license("MIT")
+    add_urls("https://codeload.github.com/intel/libva/tar.gz/refs/tags/$(version)", {filename = "libva-$(version).tar.gz"})
+    add_versions("2.21.0", "f7c3fffef3f04eb146e036dad2587d852bfb70e4926d014bf437244915ef7425")
+    on_install("linux", function (package)
+        local dir = package:installdir("include/va")
+        os.cp("va/*.h", dir .. "/")
+        os.cp("va/drm/va_drm.h", dir .. "/")
+        local version = io.readfile("va/va_version.h.in")
+        -- libva 2.21.0 implements VA-API 1.21.0.
+        version = version:gsub("@VA_API_MAJOR_VERSION@", "1")
+                         :gsub("@VA_API_MINOR_VERSION@", "21")
+                         :gsub("@VA_API_MICRO_VERSION@", "0")
+                         :gsub("@VA_API_VERSION@", "1.21.0")
+        io.writefile(path.join(dir, "va_version.h"), version)
+    end)
+package_end()

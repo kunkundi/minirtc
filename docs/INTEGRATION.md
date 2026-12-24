@@ -25,6 +25,8 @@ xmake b minirtc
 
 将 `release` 改为 `debug` 可构建调试版本；使用 `-p` / `-a` 显式指定平台和架构。Windows 当前设置静态 CRT（`MT`），最终应用应保持运行库配置一致。
 
+Linux 构建默认启用 `--USE_VAAPI=true`。当 `hardware_acceleration=true` 时，MiniRTC 先分别探测 DRM 渲染节点的编码与解码能力，再尝试 CUDA。可用 `MINIRTC_VAAPI_DEVICE` 限定渲染节点。Xmake 只下载 VA 头文件，运行时需要 libva-drm、VA 驱动和渲染节点的访问权限。后端通过 CPU NV12 交换图像，支持逐行扫描的 8 位 4:2:0 低延迟 H.264 和 HEVC Main I/P 帧。
+
 **CUDA：** 以下是 Linux x86-64 示例，需先安装匹配的 CUDA SDK 与 NVIDIA 驱动，并将路径替换为本机实际路径：
 
 ```sh

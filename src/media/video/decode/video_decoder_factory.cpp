@@ -2,6 +2,10 @@
 
 #include <exception>
 
+#ifdef MINIRTC_USE_VAAPI
+#include "vaapi/vaapi.h"
+#endif
+
 #include "dav1d/dav1d_av1_decoder.h"
 #if defined(_WIN32) || defined(_WIN64)
 #include "wmf/d3d11_video_decoder.h"
@@ -62,6 +66,11 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::TryInitDecoder(
 std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
     std::shared_ptr<SystemClock> clock, bool hardware_acceleration,
     VideoCodecType codec_type, bool native_video_output) {
+#ifdef MINIRTC_USE_VAAPI
+  if (hardware_acceleration) {
+    if (auto codec = vaapi::Decoder(clock, codec_type, native_video_output)) return codec;
+  }
+#endif
 #if defined(__OHOS__)
   if (hardware_acceleration &&
       (codec_type == VideoCodecType::H264 || codec_type == VideoCodecType::H265 ||
@@ -132,8 +141,7 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
                                                codec_type);
   }
 #elif MINIRTC_HAS_CUDA_DECODER
-  if (hardware_acceleration &&
-      CheckIsHardwareAccelerationSupported(VideoCodecType::H264)) {
+  if (hardware_acceleration && CheckIsCudaDecodeSupported()) {
     return std::make_unique<NvidiaVideoDecoder>(clock, native_video_output);
   }
 #endif
@@ -144,6 +152,15 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
 std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
     std::shared_ptr<SystemClock> clock, bool hardware_acceleration,
     VideoCodecType codec_type, bool native_video_output) {
+#ifdef MINIRTC_USE_VAAPI
+  if (hardware_acceleration && (codec_type == VideoCodecType::H264 ||
+                                codec_type == VideoCodecType::H265)) {
+    if (auto codec = TryInitDecoder(
+            vaapi::Decoder(clock, codec_type, native_video_output)))
+      return codec;
+    return CreateLinuxFallbackDecoder(clock, codec_type, native_video_output);
+  }
+#endif
 #if defined(_WIN32) || defined(_WIN64)
   if (codec_type == VideoCodecType::H264 ||
       codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
@@ -179,8 +196,28 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
   return nullptr;
 }
 
+#ifdef MINIRTC_USE_VAAPI
+std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateLinuxFallbackDecoder(
+    std::shared_ptr<SystemClock> clock, VideoCodecType codec_type,
+    bool native_video_output) {
+#if MINIRTC_HAS_CUDA_DECODER
+  if (CheckIsCudaDecodeSupported(CudaDecoderCodec(codec_type))) {
+    if (auto codec = TryInitDecoder(std::make_unique<NvidiaVideoDecoder>(
+            clock, native_video_output, codec_type)))
+      return codec;
+  }
+#endif
+  if (codec_type != VideoCodecType::H264) return nullptr;
+  return TryInitDecoder(
+      CreateVideoDecoder(clock, false, codec_type, native_video_output));
+}
+#endif
+
 bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
     VideoCodecType codec_type) {
+#ifdef MINIRTC_USE_VAAPI
+  if (vaapi::Supported(codec_type, false)) return true;
+#endif
   if (codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
 #if MINIRTC_HAS_CUDA_DECODER
     if (CheckIsCudaDecodeSupported(CudaDecoderCodec(codec_type))) return true;

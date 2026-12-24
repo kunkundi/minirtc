@@ -46,6 +46,13 @@ class VideoEncoderFactory {
       VideoCodecType codec_type, ID3D11Device* device, bool try_amf);
 #endif
 
+#ifdef MINIRTC_USE_VAAPI
+  // Also used after a driver fails on the first picture of a stream.
+  static std::unique_ptr<MediaCodec> CreateLinuxFallbackEncoder(
+      std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config,
+      VideoCodecType codec_type);
+#endif
+
   static bool CheckIsHardwareAccelerationSupported(VideoCodecType codec_type);
 
  private:

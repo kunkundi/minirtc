@@ -8,6 +8,18 @@ option("USE_CUDA")
     set_description("Use CUDA for hardware codec acceleration")
 option_end()
 
+option("USE_VAAPI")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Prefer VA-API hardware H.264 and H.265 codecs on Linux")
+option_end()
+
+local use_vaapi = is_plat("linux") and is_config("USE_VAAPI", true)
+if use_vaapi then
+    includes("thirdparty/libva-headers")
+    add_requires("libva-headers 2.21.0", {system = false})
+end
+
 option("MINIRTC_ENABLE_AOM")
     set_default(false)
     set_showmenu(true)
@@ -284,6 +296,12 @@ target("media")
     set_kind("object")
     add_deps("log", "frame", "common", "rtp")
     add_includedirs("src/shared")
+    if use_vaapi then
+        add_packages("libva-headers")
+        add_defines("MINIRTC_USE_VAAPI=1", {public = true})
+        add_files("src/media/vaapi/*.cpp")
+        add_syslinks("dl", {public = true})
+    end
     if is_harmony then
         add_files("src/media/video/decode/harmony/*.cpp")
         add_syslinks("native_media_codecbase", "native_media_core", "native_media_vdec", "native_image", "native_window", "hilog_ndk.z", {public = true})

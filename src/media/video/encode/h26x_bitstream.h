@@ -34,6 +34,7 @@ class BitReader {
         ok_(data != nullptr || size == 0) {}
 
   bool Ok() const { return ok_; }
+  size_t Position() const { return bit_offset_; }
 
   bool ReadBit(bool* value) {
     uint32_t bit = 0;

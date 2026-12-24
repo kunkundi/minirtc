@@ -25,6 +25,8 @@ xmake b minirtc
 
 Replace `release` with `debug` for a debug build. Use `-p` / `-a` to select a platform and architecture explicitly. Windows currently uses the static CRT (`MT`); keep the final application's runtime configuration compatible.
 
+Linux builds enable `--USE_VAAPI=true` by default. When `hardware_acceleration=true`, MiniRTC probes DRM render nodes separately for encoding and decoding before trying CUDA. Set `MINIRTC_VAAPI_DEVICE` to restrict the probe to a specific render node. Xmake fetches only the VA headers. Runtime support requires libva-drm, a VA driver and access to the render node. The backend uses CPU NV12 and accepts progressive 8-bit 4:2:0 low-delay H.264 and HEVC Main I/P streams.
+
 **CUDA:** this example targets Linux x86-64. Install the appropriate CUDA SDK and NVIDIA driver first, and replace the SDK path with your local path:
 
 ```sh

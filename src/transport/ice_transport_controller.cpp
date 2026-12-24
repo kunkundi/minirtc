@@ -3922,7 +3922,7 @@ int IceTransportController::CreateCodecs(rtp::PAYLOAD_TYPE video_pt,
   } else if (rtp::PAYLOAD_TYPE::H264 == video_pt) {
 #if defined(_WIN32) || defined(__APPLE__) || defined(__ANDROID__) || defined(__OHOS__)
     ret = ConfigureStreamCodecs(hardware_acceleration_, VideoCodecType::H264);
-#elif USE_CUDA && !defined(__aarch64__) && !defined(__arm__)
+#elif defined(MINIRTC_USE_VAAPI) || (USE_CUDA && !defined(__aarch64__) && !defined(__arm__))
     // Each factory probes and initializes its own direction independently.
     ret = ConfigureStreamCodecs(hardware_acceleration_, VideoCodecType::H264);
 #else
