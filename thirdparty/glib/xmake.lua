@@ -12,6 +12,9 @@ package("glib")
     elseif is_plat("macosx") then
         add_configs("macos_pipe_revision", {default = "1", type = "string", readonly = true,
             description = "Use pipe and fcntl for compatibility with macOS versions before 27"})
+    elseif is_plat("windows") and is_arch("x86") then
+        add_configs("windows_x86_resolver_revision", {default = "1", type = "string", readonly = true,
+            description = "Preserve the Winsock calling convention when freeing DNS results"})
     end
 
     add_urls("https://download.gnome.org/sources/glib/$(version).tar.xz", {alias = "home", version = function (version)
@@ -184,6 +187,14 @@ _g_unix_mount_points_get_from_file (const char *path, uint64_t *time_out, size_t
         io.replace("meson.build", "glib_conf.set('HAVE_SELINUX', selinux_dep.found())", "", {plain = true})
         if package:is_plat("windows") then
             io.gsub("meson.build", "dependency%('libffi',", "dependency('libffi', modules: ['libffi::ffi'],")
+            if package:is_arch("x86") and package:version():eq("2.84.1") then
+                -- MSVC's g_clear_pointer casts freeaddrinfo (stdcall) to GDestroyNotify
+                -- (cdecl), so both caller and callee pop the argument on Win32.
+                local _, count = io.replace("gio/gthreadedresolver.c",
+                    "g_clear_pointer (&res, freeaddrinfo);",
+                    "if (res != NULL)\n        freeaddrinfo (res);", {plain = true})
+                assert(count == 2, "Expected both GLib resolver cleanup paths to be patched")
+            end
         end
         local opt = {packagedeps = {"libintl", "libiconv", "libffi", "zlib"}}
         if package:is_plat("harmony") then
