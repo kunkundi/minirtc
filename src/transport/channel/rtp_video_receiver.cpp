@@ -26,6 +26,10 @@ namespace {
 // RTCP sender buffer, so every transport result maps to exactly one id batch.
 constexpr size_t kMaxNackIdsPerRtcpPacket = 256;
 constexpr size_t kMaxRecoveriesPerReport = 4096;
+// Use the same five-second discontinuity threshold as the RTCP jitter filter.
+constexpr int32_t kTimestampJumpTicks = 5 * rtp::kVideoPayloadTypeFrequency;
+constexpr int64_t kHalfTimestampCycleMs =
+    (int64_t{1} << 31) * 1000 / rtp::kVideoPayloadTypeFrequency;
 
 uint32_t ExtendSequence(uint16_t sequence, uint32_t highest) {
   const uint16_t delta = sequence - highest;
@@ -473,11 +477,9 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& media_packet,
 
       ReviseFrequencyAndJitter(rtp_packet_received.payload_type_frequency());
 
-      // lib_jingle sometimes deliver crazy jumps in TS for the same stream.
-      // If this happens, don't update jitter value. Use 5 secs video frequency
-      // as the threshold.
-      if (time_diff_samples < 5 * kVideoPayloadTypeFrequency &&
-          time_diff_samples > -5 * kVideoPayloadTypeFrequency) {
+      // A timestamp discontinuity is not a jitter sample.
+      if (time_diff_samples < kTimestampJumpTicks &&
+          time_diff_samples > -kTimestampJumpTicks) {
         // Note we calculate in Q4 to avoid using float.
         int32_t jitter_diff_q4 =
             (std::abs(time_diff_samples) << 4) - jitter_q4_;
@@ -497,7 +499,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& media_packet,
   }
 
   if (is_media_payload &&
-      IsFrameTimestampObsolete(media_packet.Timestamp())) {
+      IsObsoleteMediaPacket(media_packet, !is_recovered, arrival)) {
     recovery_obsolete_packets_.fetch_add(1, std::memory_order_relaxed);
     if (is_rtx)
       recovery_late_rtx_packets_.fetch_add(1, std::memory_order_relaxed);
@@ -1285,20 +1287,53 @@ bool RtpVideoReceiver::IsFrameTimestampObsolete(uint32_t timestamp) {
 }
 
 bool RtpVideoReceiver::IsFrameTimestampObsoleteLocked(uint32_t timestamp) const {
-  const bool already_completed =
-      last_complete_frame_ts_.has_value() &&
-      !webrtc::AheadOf(timestamp, *last_complete_frame_ts_);
-  const bool already_discarded =
-      last_discarded_frame_ts_.has_value() &&
-      !webrtc::AheadOf(timestamp, *last_discarded_frame_ts_);
-  return already_completed || already_discarded;
+  return last_retired_frame_ts_ &&
+         !webrtc::AheadOf(timestamp, *last_retired_frame_ts_);
 }
 
-void RtpVideoReceiver::MarkFrameDiscardedLocked(uint32_t timestamp) {
-  if (!last_discarded_frame_ts_.has_value() ||
-      webrtc::AheadOf(timestamp, *last_discarded_frame_ts_)) {
-    last_discarded_frame_ts_ = timestamp;
-  }
+bool RtpVideoReceiver::IsObsoleteMediaPacket(const RtpPacket& packet,
+                                             bool original,
+                                             webrtc::Timestamp arrival) {
+  const uint32_t timestamp = packet.Timestamp();
+  std::unique_lock pending_lock(pending_frames_mtx_);
+  if (!last_retired_sequence_) return IsFrameTimestampObsoleteLocked(timestamp);
+
+  // The 90 kHz clock runs through a pause while the media sequence stays
+  // put. A packet from before the pause may look newer after resuming.
+  // Only enforce sequence order during recovery: a busy stream can wrap
+  // the 16-bit sequence space many times within a timestamp cycle.
+  const bool newer_packet =
+      webrtc::AheadOf(packet.SequenceNumber(), *last_retired_sequence_);
+  if (!last_retired_frame_ts_) return !newer_packet;
+  const uint32_t previous = *last_retired_frame_ts_;
+  const bool long_gap = arrival.ms() - last_retired_ms_ >= kHalfTimestampCycleMs;
+  if (!long_gap && webrtc::AheadOf(timestamp, previous))
+    return !newer_packet && arrival.ms() < resume_guard_until_ms_;
+
+  // At half a cycle either timestamp order is possible. A large backwards
+  // jump with advancing sequence also covers a receiver clock suspended
+  // during sleep. Never change timelines on a repair or ordinary reordering.
+  if (!original || packet.Ssrc() != remote_ssrc_.load() || !newer_packet ||
+      !pending_frames_.empty() ||
+      (!long_gap && previous - timestamp <= kTimestampJumpTicks))
+    return true;
+
+  // Take the RTCP lock first, as in SendKeyFrameRequest. Recheck after
+  // relocking so a concurrent completion cannot lose its new boundary.
+  pending_lock.unlock();
+  std::lock_guard send_lock(rtcp_sender_mtx_);
+  pending_lock.lock();
+  if (last_retired_frame_ts_ != previous || !pending_frames_.empty())
+    return IsFrameTimestampObsoleteLocked(timestamp);
+
+  // Retain the sequence boundary until a frame on the new timeline retires.
+  // An outstanding FIR can now be answered by the resumed keyframe.
+  last_retired_frame_ts_.reset();
+  resume_guard_until_ms_ = arrival.ms() + video_recovery::kRtxLifetimeMs;
+  keyframe_request_timestamp_floor_.reset();
+  soft_keyframe_request_timestamp_.reset();
+  awaiting_keyframe_ = true;
+  return false;
 }
 
 bool RtpVideoReceiver::Process() {
@@ -1341,13 +1376,16 @@ bool RtpVideoReceiver::Process() {
       const bool has_blocking_nacks = state.has_blocking_nacks;
       const int64_t recovery_age_ms = now_ms - state.recovery_start_ms;
       const bool waiting_for_sync =
-          awaiting_keyframe_ || !last_complete_frame_ts_;
+          awaiting_keyframe_ || !last_retired_frame_ts_;
       const auto& pending = it->second;
       const bool delta_expired = !pending.is_keyframe &&
           frame_age_ms > video_recovery::kDeltaAssemblyLimitMs;
-      const bool is_older_than_decoded_frame =
-          last_complete_frame_ts_.has_value() &&
-          !webrtc::AheadOf(it->first, *last_complete_frame_ts_);
+      const auto retire = [&] {
+        last_retired_frame_ts_ = it->first;
+        last_retired_sequence_ = it->second.last_sequence_number;
+        last_retired_ms_ = now_ms;
+        pending_frames_.erase(it);
+      };
       bool newer_complete_keyframe_available = false;
       // A complete synchronization point supersedes a broken chain even
       // before the repair warning. Preserve playable deltas unless decoder
@@ -1370,7 +1408,7 @@ bool RtpVideoReceiver::Process() {
         }
       }
 
-      if (is_older_than_decoded_frame) {
+      if (IsFrameTimestampObsoleteLocked(it->first)) {
         dropped_timestamp = it->first;
         dropped_frame = true;
         pending_frames_.erase(it);
@@ -1379,8 +1417,7 @@ bool RtpVideoReceiver::Process() {
         awaiting_keyframe_ = true;
         dropped_timestamp = it->first;
         dropped_frame = true;
-        MarkFrameDiscardedLocked(dropped_timestamp);
-        pending_frames_.erase(it);
+        retire();
       } else if (it->second.is_complete && awaiting_keyframe_ &&
                  !it->second.is_keyframe) {
         // An incomplete frame may still be missing its IDR header. Preserve
@@ -1389,8 +1426,7 @@ bool RtpVideoReceiver::Process() {
         dropped_frame = true;
         if (nack_ && it->second.last_sequence_number)
           nack_->ClearUpTo(*it->second.last_sequence_number);
-        MarkFrameDiscardedLocked(dropped_timestamp);
-        pending_frames_.erase(it);
+        retire();
       } else if (it->second.is_complete &&
                  (!has_blocking_nacks || it->second.is_keyframe) &&
                  !delta_expired) {
@@ -1413,10 +1449,9 @@ bool RtpVideoReceiver::Process() {
           awaiting_keyframe_ = false;
           soft_fir_avoided = it->second.recovery_escalated &&
                              !it->second.soft_fir_requested;
-          last_complete_frame_ts_ = it->first;
           completed_keyframe = it->second.is_keyframe;
           completed_frame = std::move(it->second.frame);
-          pending_frames_.erase(it);
+          retire();
         }
       } else if (now_ms > state.deadline_ms) {
         recovery_timed_out = true;
@@ -1472,11 +1507,8 @@ bool RtpVideoReceiver::Process() {
           // state.
           nack_->ClearUpTo(*it->second.last_sequence_number);
         }
-        pending_frames_.erase(it);
-        // A hard timeout is an explicit decision to abandon this timestamp.
-        // Remember it before releasing the lock so late fragments cannot
-        // recreate the same pending frame and time out a second time.
-        MarkFrameDiscardedLocked(dropped_timestamp);
+        // Retire the timestamp before late fragments can recreate the frame.
+        retire();
       }
     }
 
@@ -1804,14 +1836,11 @@ bool RtpVideoReceiver::SendKeyFrameRequest(
 
   {
     std::lock_guard<std::mutex> pending_lock(pending_frames_mtx_);
-    keyframe_request_timestamp_floor_ = last_complete_frame_ts_;
-    for (const auto timestamp : {last_discarded_frame_ts_,
-                                 soft_frame_timestamp}) {
-      if (timestamp && (!keyframe_request_timestamp_floor_ ||
-                        webrtc::AheadOf(*timestamp,
-                                       *keyframe_request_timestamp_floor_))) {
-        keyframe_request_timestamp_floor_ = timestamp;
-      }
+    keyframe_request_timestamp_floor_ = last_retired_frame_ts_;
+    if (soft_frame_timestamp &&
+        (!last_retired_frame_ts_ ||
+         webrtc::AheadOf(*soft_frame_timestamp, *last_retired_frame_ts_))) {
+      keyframe_request_timestamp_floor_ = soft_frame_timestamp;
     }
     keyframe_request_generation_.fetch_add(1, std::memory_order_relaxed);
   }

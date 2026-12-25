@@ -147,7 +147,8 @@ class RtpVideoReceiver : public ThreadBase {
   void DropFrameAssembly(uint32_t timestamp);
   bool IsFrameTimestampObsolete(uint32_t timestamp);
   bool IsFrameTimestampObsoleteLocked(uint32_t timestamp) const;
-  void MarkFrameDiscardedLocked(uint32_t timestamp);
+  bool IsObsoleteMediaPacket(const RtpPacket& packet, bool original,
+                             webrtc::Timestamp arrival);
   struct FrameRecoveryTiming {
     int64_t soft_deadline_ms;
     int64_t soft_fir_confirmation_delay_ms;
@@ -202,7 +203,6 @@ class RtpVideoReceiver : public ThreadBase {
   size_t frame_buffer_capacity_ = 0;
   std::function<void(std::unique_ptr<ReceivedFrame>)>
       on_receive_complete_frame_ = nullptr;
-  std::optional<uint32_t> last_complete_frame_ts_;
   RingBuffer<ReceivedFrame> compelete_video_frame_queue_;
   std::mutex frame_assembly_mtx_;
 
@@ -238,7 +238,12 @@ class RtpVideoReceiver : public ThreadBase {
   std::mutex pending_frames_mtx_;
   std::function<bool(bool is_keyframe)> frame_admission_;
   bool awaiting_keyframe_ = false;
-  std::optional<uint32_t> last_discarded_frame_ts_;
+  // A newer retirement supersedes both delivered and abandoned frames.
+  // Keeping two independent timestamps eventually makes one half a wrap old.
+  std::optional<uint32_t> last_retired_frame_ts_;
+  std::optional<uint16_t> last_retired_sequence_;
+  int64_t last_retired_ms_ = 0;
+  int64_t resume_guard_until_ms_ = 0;
 
  private:
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;
