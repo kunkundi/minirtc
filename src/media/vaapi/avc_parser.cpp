@@ -116,11 +116,12 @@ VASliceParameterBufferH264 AvcParser::Slice(const Nal& n, bool first) {
     slice.num_ref_idx_l0_active_minus1 = count - 1;
     auto list = refs_;
     if (b.Read()) {
+      Require(count <= int(list.size()));
       int pos = 0, number = num;
       for (;;) {
         auto op = b.Ue(3);
         if (op == 3) break;
-        Require(op < 2 && pos < count);
+        Require(op < 2 && pos < count && pos < int(list.size()));
         int diff = 1 + b.Ue((1 << frame_bits) - 1);
         number = (number + (op ? diff : -diff)) & ((1 << frame_bits) - 1);
         auto it = std::find_if(refs_.begin(), refs_.end(), [&](auto& ref) {

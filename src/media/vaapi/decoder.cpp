@@ -26,10 +26,8 @@ class VaDecoder final : public MediaCodec {
   void RecoverAtKeyFrame() override {
     if (auto codec = std::atomic_load(&fallback_))
       return codec->RecoverAtKeyFrame();
-    avc_ = {};
-    hevc_ = {};
-    color_.Reset();
-    device_.ClearBuffers();
+    ResetParser();
+    failed_delta_ = false;
   }
 
   int Decode(std::unique_ptr<ReceivedFrame> frame,
@@ -88,11 +86,11 @@ class VaDecoder final : public MediaCodec {
       out.SetCapturedTimestamp(frame->CapturedTimestamp());
       out.SetReceivedTimestamp(frame->ReceivedTimestamp());
       out.SetDecodedTimestamp(clock_->CurrentTime());
-      if (!frame->IsKeyFrame()) failed_delta_ = false;
+      if (frame->IsKeyFrame()) failed_delta_ = false;
       callback(&out);
       return 0;
     } catch (const InvalidStream&) {
-      RecoverAtKeyFrame();
+      ResetParser();
       // A damaged delta is recoverable on the next IDR. Unsupported keyframe
       // syntax or repeated failures must not loop requesting identical IDRs.
       if (!frame->IsKeyFrame() && !failed_delta_) {
@@ -113,6 +111,13 @@ class VaDecoder final : public MediaCodec {
   }
 
  private:
+  void ResetParser() {
+    avc_ = {};
+    hevc_ = {};
+    color_.Reset();
+    device_.ClearBuffers();
+  }
+
   std::shared_ptr<SystemClock> clock_;
   VideoCodecType codec_;
   Device device_;

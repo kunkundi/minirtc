@@ -128,12 +128,16 @@ bool Device::Open(VideoCodecType codec, bool encode) {
     display_ = Va().GetDisplayDRM(fd_);
     if (display_ && Va().quiet) Va().quiet(display_, nullptr, nullptr);
     int major = 0, minor = 0;
+    bool initialized = false;
     if (display_ &&
-        Va().Initialize(display_, &major, &minor) == VA_STATUS_SUCCESS &&
-        Select(codec, encode)) {
-      path = node;
-      return true;
+        Va().Initialize(display_, &major, &minor) == VA_STATUS_SUCCESS) {
+      initialized = true;
+      if (Select(codec, encode)) {
+        path = node;
+        return true;
+      }
     }
+    if (!initialized) display_ = nullptr;
   }
   Close();
   return false;
