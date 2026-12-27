@@ -91,8 +91,6 @@ void RtpDataSender::SendBatch() {
   size_t count = 0;
   {
     std::lock_guard lock(queue_mutex_);
-    // Amortize timer wakeups on a fast path while keeping a train below a
-    // quarter millisecond of traffic, down to a single packet.
     if (pending_.empty()) {
       scheduled_ = false;
       return;
@@ -100,9 +98,18 @@ void RtpDataSender::SendBatch() {
     const auto now = std::chrono::steady_clock::now();
     const auto share = bulk_pacer_ ? bulk_pacer_->GetShare(ssrc_, bytes_per_second_, now)
                                    : BulkPacer::Share{bytes_per_second_, 0, false};
-    const size_t limit = pace_bulk_
-        ? std::clamp<size_t>(share.bytes_per_second / (4000 * MAX_NALU_LEN), 1, batch.size())
-        : 16;
+    // Keep batches near 250 us when sharing the path with interactive media.
+    // Windows timer wakeups can take longer than that even at high precision.
+    // Standalone transfers can amortize a wakeup over 1 ms of paced traffic.
+    unsigned batches_per_second = 4000;
+#if defined(_WIN32)
+    if (share.data_only) batches_per_second = 1000;
+#endif
+    const size_t limit =
+        pace_bulk_ ? std::clamp<size_t>(
+                         share.bytes_per_second / (batches_per_second * MAX_NALU_LEN),
+                         1, batch.size())
+                   : 16;
     size_t bytes = 0;
     while (count < limit && !pending_.empty()) {
       const size_t cost = pending_.front()->Size() + share.overhead;

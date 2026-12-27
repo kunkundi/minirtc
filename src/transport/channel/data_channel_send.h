@@ -63,7 +63,17 @@ class DataChannelSend : public MediaChannel,
   uint32_t rtt_window_start_ = 0;
   bool bulk_startup_ = true;
   bool bulk_paused_ = false;
+  int32_t bulk_jitter_ms_ = 0;
+  int32_t sample_min_rtt_ms_ = 0;
+  unsigned recent_delivery_rate_ = 0;
+  unsigned gap_samples_left_ = 0;
+  bool bulk_pressure_ = false;
+  unsigned bulk_flight_limit_ = kBulkWindowSegments;
+  unsigned guarded_flight_limit_ = kBulkWindowSegments;
+  void ResetBulkFeedbackLocked();
   void UpdateBulkRateLocked(uint32_t now, unsigned delivered);
+  void UpdatePacingLocked(uint64_t rate, int32_t rtt, bool low_rtt,
+                          BulkPacer::ProbeMode probe);
   void FlushBulkLocked(uint32_t now);
   std::shared_ptr<PacedSender> paced_sender_ = nullptr;
   std::shared_ptr<IceAgent> ice_agent_ = nullptr;

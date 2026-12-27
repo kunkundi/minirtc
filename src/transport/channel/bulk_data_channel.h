@@ -34,6 +34,7 @@ class BulkPacer {
     unsigned bytes_per_second;
     size_t overhead;
     bool pause_new;
+    bool data_only = false;
   };
 
   // Inputs are wire bitrates. Lend unused video capacity to files without
@@ -93,7 +94,8 @@ class BulkPacer {
 
   Share GetShare(uint32_t ssrc, unsigned delivery_rate, Clock::time_point now) {
     std::lock_guard lock(mutex_);
-    if (probe_mode_ == ProbeMode::kDataOnly) {
+    const bool data_only = probe_mode_ == ProbeMode::kDataOnly;
+    if (data_only) {
       Refill(now);
       UpdateRate(kMaxRate, now);
     }
@@ -106,7 +108,7 @@ class BulkPacer {
         ++it;
     }
     const unsigned share = rate_ / static_cast<unsigned>(active_.size());
-    return {std::min(delivery_rate, share), overhead_, pause_new_};
+    return {std::min(delivery_rate, share), overhead_, pause_new_, data_only};
   }
 
   // Return the wait until sufficient credit is available. Do not reserve
