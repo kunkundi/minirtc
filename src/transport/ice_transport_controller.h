@@ -331,6 +331,7 @@ class IceTransportController
     VideoSendDiagnostics video_send_diagnostics;
     EncoderInputCadence encoder_input_cadence;
     std::optional<int> admission_frame_rate;
+    int affordable_delta_fps = 0;
     int applied_input_frame_rate = 0;
     FecAdaptationController fec_controller;
     FecProtectionConfig fec_protection;

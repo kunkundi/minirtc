@@ -168,7 +168,10 @@ class EncoderBitrateAdjuster {
     }
     // A single large change can withdraw the allowance on the next update.
     if (count < 3 || !largest) return 0;
-    return static_cast<int>(available_bytes / largest);
+    const int affordable = static_cast<int>(available_bytes / largest);
+    // Observe half a second at 30 fps before extrapolating to a higher
+    // cadence. Three tiny deltas immediately after an IDR are not enough.
+    return count < 15 ? std::min(affordable, 30) : affordable;
   }
   size_t MaxFrameBytes(int64_t now_ms,
                       std::optional<bool> keyframe = std::nullopt) const {

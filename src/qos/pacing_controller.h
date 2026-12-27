@@ -186,6 +186,13 @@ class PacingController {
   // Current buffer level, i.e. max of media and padding debt.
   DataSize CurrentBufferLevel() const;
 
+  // Diagnostics only. The media budget drains even between pacer wakeups.
+  Timestamp MediaDebtDeadline() const {
+    return adjusted_media_rate_ > DataRate::Zero()
+               ? last_process_time_ + media_debt_ / adjusted_media_rate_
+               : Timestamp::MinusInfinity();
+  }
+
   // Returns the time when the first packet was sent.
   std::optional<Timestamp> FirstSentPacketTime() const;
 

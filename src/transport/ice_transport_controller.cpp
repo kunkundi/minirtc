@@ -951,8 +951,15 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     } else if (now_ms < startup.settle_until_ms) {
       admission_fps = std::min(admission_fps, 8);
     }
-    if (!video_frame_cadences_[channel_name].Accept(clock_->CurrentTimeUs(), admission_fps))
+    VideoSendDiagnostics::AdmissionSample sample{
+        0, 0, context->fec_protection.media_bitrate_bps, admission_fps,
+        context->affordable_delta_fps,
+        video_network_estimate_ && video_network_estimate_->in_alr};
+    if (!video_frame_cadences_[channel_name].Accept(clock_->CurrentTimeUs(), admission_fps)) {
+      context->video_send_diagnostics.OnSkipped(
+          now_ms, VideoSendDiagnostics::SkipReason::kCadence, sample);
       return 0;
+    }
     if (context->awaiting_keyframe &&
         now_ms < context->oversized_frame_retry_after_ms)
       return 0;
@@ -980,6 +987,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       if (context->video_rate_control.DropFrame(
               clock_->CurrentTimeUs(), admission_fps, keyframe_pending,
               allow_delta_recovery)) {
+        context->video_send_diagnostics.OnSkipped(
+            now_ms, VideoSendDiagnostics::SkipReason::kRate, sample);
         return 0;
       }
     }
@@ -993,9 +1002,11 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           backlog.remaining >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
       const bool oldest_packet_expired =
           backlog.oldest >= TimeDelta::Millis(kDesktopPacerQueueLimitMs);
+      sample.pacing_kbps = backlog.pacing_kbps;
+      sample.media_debt_ms = backlog.media_debt_ms;
       context->video_send_diagnostics.OnAdmission(
           clock_->CurrentTimeMs(), expected_queue_full || oldest_packet_expired,
-          backlog.remaining.ms(), backlog.oldest.ms());
+          backlog.remaining.ms(), backlog.oldest.ms(), sample);
       if (expected_queue_full || oldest_packet_expired) {
         // Remote desktop frames expire quickly. Stop admitting new frames
         // while the packet queue drains, and retain both sampled causes when
@@ -3488,6 +3499,7 @@ int IceTransportController::SetVideoSendPaused(bool paused) {
     context->ResetStartup();
     context->video_send_diagnostics.EndAdmissionRun();
     if (!paused) {
+      context->affordable_delta_fps = 0;
       context->ResetEncodedFrameRateTracking();
       context->ResetEncoderQualityTracking();
       context->ResetEncodeQueueDelayTracking();
@@ -3665,6 +3677,7 @@ int IceTransportController::UpdateVideoSettings(
       auto& context = prepared.context;
       context->detail_refresh.reset();
       context->admission_frame_rate.reset();
+      context->affordable_delta_fps = 0;
       // Frames already admitted remain valid on the same encoder. Preserve
       // its reference pictures, bitrate budget and pending recovery requests.
       if (prepared.apply_frame_rate_limit) continue;
@@ -4691,8 +4704,8 @@ void IceTransportController::UpdateFecProtection() {
         transport_feedback_adapter_.FecFeedback(now_ms, rtt_ms);
     fec_snapshot_ms_ = now_ms;
   }
-  const auto [oldest, remaining, keyframe_ssrc] = paced_sender_->GetVideoBacklog();
-  const int64_t queue_ms = std::max(remaining, oldest).ms();
+  const auto backlog = paced_sender_->GetVideoBacklog();
+  const int64_t queue_ms = std::max(backlog.remaining, backlog.oldest).ms();
   const auto mode = video_fec_.enabled ? fec_mode_.load() : FecMode::kOff;
   const bool log = fec_log_ms_ < 0 || now_ms - fec_log_ms_ >= 5000;
   bool publish = false;
@@ -4822,7 +4835,7 @@ void IceTransportController::UpdateFecProtection() {
             resolution_adapter_->MaxMediaBitrate(c->source_width, c->source_height));
         // A rate cut can delay an in-flight keyframe. Extend the probe
         // guard while it drains without invalidating its reference chain.
-        if (ssrc && ssrc == keyframe_ssrc && now_ms < c->startup.recovery_until_ms &&
+        if (ssrc && ssrc == backlog.keyframe_ssrc && now_ms < c->startup.recovery_until_ms &&
             now_ms + 75 >= c->startup.settle_until_ms) {
           c->startup.settle_until_ms = now_ms + DesktopStartup::kProbeGuardMs;
           HoldStartupProbes(DesktopStartup::kProbeGuardMs);
@@ -4891,10 +4904,26 @@ void IceTransportController::UpdateFecProtection() {
                     timing.serialization.max_ms);
         }
         if (snapshot.rejected) {
+          const auto& sample = snapshot.at_longest_wait;
           LOG_INFO("Video admission blocked: stream={} interval_ms={} rejected={} "
-                   "expected_queue_max_ms={} oldest_wait_max_ms={}",
+                   "expected_queue_max_ms={} oldest_wait_max_ms={} "
+                   "pacing_kbps={} media_debt_ms={} media_bps={} "
+                   "admission_fps={} delta_fps={} in_alr={}",
                    item.first, snapshot.interval_ms, snapshot.rejected,
-                   snapshot.expected_queue_max_ms, snapshot.oldest_wait_max_ms);
+                   snapshot.expected_queue_max_ms, snapshot.oldest_wait_max_ms,
+                   sample.pacing_kbps, sample.media_debt_ms, sample.media_bps,
+                   sample.admission_fps, sample.delta_fps, sample.in_alr);
+        }
+        const auto completed = snapshot.frames[0].last_packet.count +
+                               snapshot.frames[1].last_packet.count;
+        if (snapshot.cadence_skipped + snapshot.rate_skipped > completed / 4) {
+          const auto& sample = snapshot.at_lowest_cadence;
+          LOG_INFO("Video send cadence: stream={} interval_ms={} completed={} "
+                   "cadence_skipped={} rate_skipped={} min_admission_fps={} "
+                   "delta_fps={} media_bps={} in_alr={}",
+                   item.first, snapshot.interval_ms, completed, snapshot.cadence_skipped,
+                   snapshot.rate_skipped, sample.admission_fps, sample.delta_fps,
+                   sample.media_bps, sample.in_alr);
         }
         if (snapshot.HasActivity()) {
           LOG_DEBUG("Video admission pressure: stream={} interval_ms={} "
@@ -5025,7 +5054,10 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
           paced_sender_->ExpectedQueueTime() < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
           paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs)) {
         delta_fps = context->video_rate_control.DeltaFrameRateForBudget(now_ms, media_bps);
+        if (relay_path_state_.load() != 0 || !controller_ || controller_->IsOverusing())
+          delta_fps = std::min(delta_fps, VideoAdaptationPolicy::kBalancedFrameRate);
       }
+      context->affordable_delta_fps = delta_fps;
       context->admission_frame_rate = resolution_adapter_->FrameRateForBudget(
           media_bps, context->source_width, context->source_height,
           context->admission_frame_rate.value_or(0), delta_fps);

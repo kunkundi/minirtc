@@ -205,9 +205,18 @@ void PacingController::SetPacingRates(DataRate pacing_rate,
         max_rate.kbps(), pacing_rate.kbps(), padding_rate.kbps());
     max_rate = std::max(pacing_rate, padding_rate) * 1.1;
   }
+  const Timestamp now = CurrentTime();
+  // Account for bytes already paced at the old rate before a cut. Charging
+  // the entire elapsed interval at the new rate can stall an idle desktop.
+  if (!paused_ && (pacing_rate < pacing_rate_ || padding_rate < padding_rate_)) {
+    UpdateBudgetWithElapsedTime(UpdateTimeAndGetElapsed(now));
+  }
   pacing_rate_ = pacing_rate;
   padding_rate_ = padding_rate;
-  MaybeUpdateMediaRateDueToLongQueue(CurrentTime());
+  MaybeUpdateMediaRateDueToLongQueue(now);
+  // The byte limit at the previous rate can represent seconds at this one.
+  media_debt_ = std::min(media_debt_, adjusted_media_rate_ * kMaxDebtInTime);
+  padding_debt_ = std::min(padding_debt_, padding_rate_ * kMaxDebtInTime);
 
   // LOG_INFO("bwe:pacer_updated pacing_kbps={} padding_budget_kbps={}",
   //          pacing_rate_.kbps(), padding_rate.kbps());

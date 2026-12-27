@@ -746,10 +746,14 @@ webrtc::TimeDelta PacedSender::OldestPacketWaitTime() const {
 PacedSender::VideoBacklog PacedSender::GetVideoBacklog() const {
   const auto stats = GetStats();
   const auto oldest = stats.oldest_packet_enqueue_time;
-  const auto wait = oldest.IsFinite()
-      ? std::max(webrtc::TimeDelta::Zero(), clock_->CurrentTime() - oldest)
-      : webrtc::TimeDelta::Zero();
-  return {wait, stats.expected_queue_time, stats.keyframe_ssrc};
+  const auto now = clock_->CurrentTime();
+  const auto wait = oldest < now && oldest.IsFinite() ? now - oldest
+                                                      : webrtc::TimeDelta::Zero();
+  const auto debt_ms = stats.media_debt_deadline > now
+                           ? (stats.media_debt_deadline - now).ms()
+                           : 0;
+  return {wait, stats.expected_queue_time, stats.keyframe_ssrc,
+          stats.pacing_kbps, debt_ms};
 }
 
 void PacedSender::OnStatsUpdated(const Stats& stats) {
@@ -869,6 +873,8 @@ void PacedSender::MaybeProcessPackets(
 void PacedSender::UpdateStats() {
   Stats new_stats;
   new_stats.expected_queue_time = pacing_controller_.ExpectedQueueTime();
+  new_stats.pacing_kbps = pacing_controller_.pacing_rate().kbps();
+  new_stats.media_debt_deadline = pacing_controller_.MediaDebtDeadline();
   new_stats.first_sent_packet_time = pacing_controller_.FirstSentPacketTime();
   new_stats.oldest_packet_enqueue_time =
       pacing_controller_.OldestPacketEnqueueTime();

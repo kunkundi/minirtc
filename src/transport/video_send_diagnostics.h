@@ -36,12 +36,19 @@ class VideoSendDiagnostics {
     uint64_t encoded = 0;
     Samples first_packet, last_packet, serialization;
   };
+  struct AdmissionSample {
+    int64_t pacing_kbps = 0, media_debt_ms = 0, media_bps = 0;
+    int admission_fps = 0, delta_fps = 0;
+    bool in_alr = false;
+  };
   struct Snapshot {
     int64_t interval_ms = 0;
     std::array<FrameTimes, 2> frames;  // delta, key
     uint64_t discarded = 0, expired = 0, untracked = 0;
     size_t pending = 0;
     uint64_t rejected = 0;
+    uint64_t cadence_skipped = 0, rate_skipped = 0;
+    AdmissionSample at_longest_wait, at_lowest_cadence;
     // Observed span from first to last rejection, never extended through idle
     // capture time. An accepted admission or explicit suspension ends the run.
     int64_t reject_run_max_ms = 0, reject_ongoing_ms = 0;
@@ -102,8 +109,21 @@ class VideoSendDiagnostics {
     if (pending_.erase(capture_us)) ++window_.discarded;
   }
 
+  enum class SkipReason { kCadence, kRate };
+  void OnSkipped(int64_t now_ms, SkipReason reason, const AdmissionSample& sample) {
+    std::lock_guard lock(mutex_);
+    BeginWindow(now_ms);
+    if (!window_.at_lowest_cadence.admission_fps ||
+        sample.admission_fps < window_.at_lowest_cadence.admission_fps)
+      window_.at_lowest_cadence = sample;
+    if (reason == SkipReason::kCadence)
+      ++window_.cadence_skipped;
+    else
+      ++window_.rate_skipped;
+  }
+
   void OnAdmission(int64_t now_ms, bool rejected, int64_t expected_ms,
-                   int64_t oldest_ms) {
+                   int64_t oldest_ms, const AdmissionSample& sample) {
     std::lock_guard lock(mutex_);
     BeginWindow(now_ms);
     if (rejected) {
@@ -111,6 +131,9 @@ class VideoSendDiagnostics {
       reject_last_ms_ = now_ms;
       window_.reject_run_max_ms = std::max(
           window_.reject_run_max_ms, now_ms - *reject_started_ms_);
+      // Sample the event itself, before a later rate update clears the debt.
+      if (!window_.rejected || oldest_ms > window_.oldest_wait_max_ms)
+        window_.at_longest_wait = sample;
       ++window_.rejected;
       ++window_.expected_queue[QueueBucket(expected_ms)];
       ++window_.oldest_wait[QueueBucket(oldest_ms)];

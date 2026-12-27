@@ -418,12 +418,8 @@ void ProbeController::SetAlrEndedTime(Timestamp alr_end_time) {
 
 std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
     Timestamp at_time) {
-  // Called once we have returned to normal state after a large drop in
-  // estimated bandwidth. The current response is to initiate a single probe
-  // session (if not already probing) at the previous bitrate.
-  //
-  // If the probe session fails, the assumption is that this drop was a
-  // real one from a competing flow or a network change.
+  // Probe for recovery once the estimate returns to normal after a large
+  // drop. A failed probe leaves recovery to the regular estimator.
   if (bandwidth_limited_cause_ != BandwidthLimitedCause::kDelayBasedLimited &&
       bandwidth_limited_cause_ !=
           BandwidthLimitedCause::kLossLimitedBweIncreasing)
@@ -447,13 +443,18 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
           time_since_probe > kMinTimeBetweenAlrProbes &&
           time_of_last_large_drop_ > last_bwe_drop_probing_time_) {
         LOG_DEBUG("Detected big bandwidth drop, start probing.");
-        // Track how often we probe in response to bandwidth drop in ALR.
-        // A relay recovery probe may undershoot the current path capacity.
-        // Let a successful result continue through the same bounded, settled
-        // policy instead of making each transient drop a lower ceiling.
+        // Probe padding consumes the reduced pacing budget. A burst near
+        // the old rate can delay video for hundreds of milliseconds.
+        // On direct paths, start with at most one ALR step and let valid
+        // feedback trigger further probes. Keep relay settling unchanged.
+        const DataRate direct_limit =
+            estimated_bitrate_ * config_.alr_probe_scale;
+        const bool staged = !relay_path_ && direct_limit > DataRate::Zero() &&
+                            suggested_probe > direct_limit;
+        if (staged) suggested_probe = direct_limit;
         auto probes = InitiateProbing(
             at_time, std::vector<DataRate>{suggested_probe},
-            relay_path_ && relay_config_.probe_settle_ms > 0);
+            staged || (relay_path_ && relay_config_.probe_settle_ms > 0));
         if (!probes.empty()) last_bwe_drop_probing_time_ = at_time;
         return probes;
       }
