@@ -496,6 +496,8 @@ class IceTransportController
     // thread, clears it.
     std::atomic<int64_t> max_decode_gap_us{0};
     std::atomic<int64_t> last_decode_us{0};
+    std::atomic<int64_t> first_decode_us{0};
+    std::atomic<uint64_t> decoded_size{0};
     std::atomic<bool> first_decoded_frame_seen{false};
     std::atomic<int> decode_inputs_without_output{0};
     int64_t first_unanswered_decode_ms = 0;  // Decode queue only.

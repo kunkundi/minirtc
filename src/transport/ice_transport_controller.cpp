@@ -2661,15 +2661,21 @@ int IceTransportController::OnVideoEncoded(
       }
       if (limited) {
         LOG_INFO("Desktop startup queued: channel={} size={}x{} bytes={} "
-                 "retry={} rtt_ms={} hold_ms={}",
+                 "retry={} rtt_ms={} hold_ms={} rtp_ts={}",
                  channel_name, encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight(),
                  encoded_frame.Size(), startup.retries,
-                 startup_rtt_ms_.load(), startup.settle_until_ms - now_ms);
+                 startup_rtt_ms_.load(), startup.settle_until_ms - now_ms, rtp_timestamp);
       }
       if (AdaptsDesktopResolution(media_config_)) {
         context->last_keyframe_resolution.emplace(
             encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight());
-        if (!limited && context->awaiting_keyframe) {
+        if (context->resolution_upgrade_probe_active) {
+          LOG_INFO("Resolution upgrade keyframe queued: channel={} rtp_ts={} "
+                   "size={}x{} bytes={} delay_ms={}",
+                   channel_name, rtp_timestamp, encoded_frame.EncodedWidth(),
+                   encoded_frame.EncodedHeight(), encoded_frame.Size(),
+                   now_ms - context->resolution_upgrade_probe_started_ms);
+        } else if (!limited && context->awaiting_keyframe) {
           LOG_INFO("Keyframe recovery queued: channel={} ssrc={} rtp_ts={} capture_us={} "
                    "size={}x{} bytes={}", channel_name,
                    context->ssrc.value_or(0), rtp_timestamp,
@@ -3204,6 +3210,17 @@ void IceTransportController::OnReceiveCompleteFrame(
           // the reset atomic rather than tied to the Decode call.
           stream_context->decode_inputs_without_output.store(0, std::memory_order_relaxed);
           const int64_t decoded_us = decoded_frame->DecodedTimestamp();
+          const uint64_t size = (uint64_t{decoded_frame->DecodedWidth()} << 32) |
+                                decoded_frame->DecodedHeight();
+          if (stream_context->decoded_size.load(std::memory_order_relaxed) != size &&
+              stream_context->decoded_size.exchange(size) != size) {
+            int64_t first_us = 0;
+            if (stream_context->first_decode_us.compare_exchange_strong(first_us, decoded_us))
+              first_us = decoded_us;
+            LOG_INFO("Decoded video size: channel={} size={}x{} elapsed_ms={} received_us={}",
+                     channel_name, decoded_frame->DecodedWidth(), decoded_frame->DecodedHeight(),
+                     (decoded_us - first_us) / 1000, decoded_frame->ReceivedTimestamp());
+          }
           int64_t last = stream_context->last_decode_us.load(std::memory_order_relaxed);
           while (decoded_us > last &&
                  !stream_context->last_decode_us.compare_exchange_weak(

@@ -1560,6 +1560,10 @@ bool RtpVideoReceiver::Process() {
                               recovery_request_generation);
       recovery_completed_frames_.fetch_add(1, std::memory_order_relaxed);
       if (on_receive_complete_frame_) {
+        if (completed_keyframe) {
+          LOG_DEBUG("Video keyframe received: channel={} rtp_ts={} received_us={}",
+                    log_context_, recovery_timestamp, completed_frame->ReceivedTimestamp());
+        }
         completed_frame->SetKeyFrame(completed_keyframe);
         on_receive_complete_frame_(std::move(completed_frame));
       }
