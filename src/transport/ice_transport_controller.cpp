@@ -485,7 +485,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
 
   {
     std::unique_lock lock(stream_receivers_mutex_);
-    for (auto& [_, context] : stream_receivers_) {
+    for (auto& [channel_name, context] : stream_receivers_) {
       if (context) {
         if (context->type == StreamType::kVideo) {
           std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
@@ -500,8 +500,10 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
               audio_abs_recv_time_ext_id_);
           context->transceiver->Initialize(rtp::PAYLOAD_TYPE::OPUS);
         } else if (context->type == StreamType::kData) {
-          context->transceiver->SetSendPacketFunc(
-              CreateUnpacedSendFunction(context->type));
+          // KCP ACKs for file traffic must not trip the control traffic
+          // threshold and throttle the transfer that generated them.
+          context->transceiver->SetSendPacketFunc(CreateUnpacedSendFunction(
+              context->type, context->reliable && IsBulkDataChannel(channel_name)));
           rtp::PAYLOAD_TYPE data_pt = context->reliable
                                           ? rtp::PAYLOAD_TYPE::KCP
                                           : rtp::PAYLOAD_TYPE::DATA;
@@ -4783,12 +4785,25 @@ void IceTransportController::UpdateFecProtection() {
                           (!idle && overuse);
     const int64_t audio_budget = std::max(audio_reserve_bps_, audio_bps_);
     const int64_t priority = audio_budget + control_bps_;
+    // Video GCC can be application-limited even while the desktop is active.
+    // Only a verified, healthy LAN path may probe alongside video.
+    const bool direct_lan =
+        host_direct_path_state_.load(std::memory_order_acquire) == 1;
+    auto file_probe = BulkPacer::ProbeMode::kNone;
+    if (!overuse &&
+        (idle || (direct_lan && controller_->IsLanDirectLowLatencyActive()))) {
+      // A viewer may send input or audio without sending video. Guard its
+      // existing idle probes too, so uploads leave room for those packets.
+      file_probe = direct_lan && (!idle || priority > 0)
+                       ? BulkPacer::ProbeMode::kGuarded
+                       : BulkPacer::ProbeMode::kIdle;
+    }
     const size_t overhead = network_overhead_bytes_.load() +
         (enable_srtp_ && audio_data_srtp_enabled_ ? 16 : 0);
     const auto file_reserve = bulk_pacer_->Allocate(
         target_bitrate_, audio_budget, control_bps_,
         std::max(sent_media + sent_protection, paced_bps_),
-        idle && !overuse, queue_ms, pressure, overhead);
+        file_probe, queue_ms, pressure, overhead);
     // A short burst of control messages must not consume the entire
     // following second of the encoder's budget.
     const int64_t other = std::max(audio_reserve_bps_,

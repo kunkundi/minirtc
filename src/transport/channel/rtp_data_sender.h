@@ -30,8 +30,8 @@ class RtpDataSender : public std::enable_shared_from_this<RtpDataSender> {
   bool Enqueue(std::vector<std::unique_ptr<RtpPacket>>& packets);
   void SetSendDataFunc(std::function<int(const char*, size_t)> send);
   void Stop();
-  void OnBulkDelivery() {
-    if (bulk_pacer_) bulk_pacer_->OnDelivery();
+  BulkPacer::ProbeMode OnBulkDelivery() {
+    return bulk_pacer_ ? bulk_pacer_->OnDelivery() : BulkPacer::ProbeMode::kNone;
   }
   // Capacity available for new KCP output, allowing about two ms of local pacing.
   // nullopt defers the entire flush. Zero permits only retransmission.

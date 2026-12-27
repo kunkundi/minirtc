@@ -216,7 +216,8 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
   }
   const int32_t rtt = kcp_->rx_srtt;
   if (!delivered || rtt <= 0) return;
-  rtp_data_sender_->OnBulkDelivery();
+  const bool guarded_probe =
+      rtp_data_sender_->OnBulkDelivery() == BulkPacer::ProbeMode::kGuarded;
 
   // Use the minimum over the previous and current five-second windows.
   // A route change can age out without raising the baseline on every ACK.
@@ -249,10 +250,19 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
     // Leave room for interactive traffic and use smaller probes after a cut.
     bulk_startup_ = false;
     bulk_rate_ = std::clamp<uint64_t>(rate * 85 / 100, 64 * 1024, bulk_rate_);
+  } else if (guarded_probe && kcp_->nsnd_buf > kBulkAckBatch &&
+             uint64_t(kcp_->nsnd_buf - kBulkAckBatch) * kcp_->mss * 1000 >
+                 rate * (baseline_rtt_ + 4)) {
+    // Smoothed RTT lags a growing queue. Allow one delayed ACK batch and
+    // 4 ms beyond the measured bandwidth-delay product. A short sample
+    // can be noisy, so trim at most a quarter without ending startup.
+    const unsigned floor = std::max(64u * 1024, bulk_rate_ * 3 / 4);
+    bulk_rate_ = std::clamp<uint64_t>(rate * 85 / 100, floor, bulk_rate_);
   } else if (!bulk_paused_ && kcp_->nsnd_que) {
     // Grow only on demonstrated delivery. A short RTT alone says nothing
     // about capacity, particularly on a bandwidth-limited local link.
-    const unsigned gain = bulk_startup_ ? (rtt < 10 ? 150 : 130) : 106;
+    const unsigned startup_gain = guarded_probe ? 115 : (rtt < 10 ? 150 : 130);
+    const unsigned gain = bulk_startup_ ? startup_gain : 106;
     const auto target = std::min<uint64_t>(bulk_rate_, rate) * gain / 100;
     bulk_rate_ = std::clamp<uint64_t>(target, bulk_rate_, 512ULL * 1024 * 1024);
   }

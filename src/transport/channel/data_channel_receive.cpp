@@ -186,7 +186,7 @@ void DataChannelReceive::ReceiveKcpData(const char* data, size_t size) {
     // This half only emits ACKs and window advertisements. Flush after
     // draining so the peer sees the reopened window, including on a probe.
     ikcp_update(kcp_, now);
-    if (!bulk_ || kcp_->probe || kcp_->ackcount >= 4) {
+    if (!bulk_ || kcp_->probe || kcp_->ackcount >= kBulkAckBatch) {
       if (kcp_->ackcount || kcp_->probe) ikcp_flush(kcp_);
     } else if (kcp_->ackcount && !ack_timer_pending_) {
       ack_timer_pending_ = data_queue_.PostDelayedTask([weak = weak_from_this()] {
