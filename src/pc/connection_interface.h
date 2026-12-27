@@ -27,6 +27,7 @@ struct MediaStreamIds {
   std::vector<std::pair<std::string, MiniRtcAudioContentType>> audio;
   std::map<std::string, bool> data;
   std::map<std::string, int> audio_receive_channels;
+  MiniRtcDataOnlyMode data_only = MiniRtcDataOnlyDisabled;
 };
 
 struct ConnectionInfo {
@@ -116,6 +117,7 @@ class ConnectionInterface {
   virtual int RequestAllVideoKeyFrames() = 0;
   // Unsupported transports reject optional live settings.
   virtual int UpdateVideoBitrateLimit(int) { return -1; }
+  virtual bool IsDataOnly() const { return false; }
   virtual int SetVideoSendPaused(bool) { return -1; }
   virtual int SetAudioSendPaused(bool) { return -1; }
   virtual int UpdateVideoResolution(int, int) { return -1; }

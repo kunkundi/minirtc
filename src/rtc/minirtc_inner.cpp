@@ -368,6 +368,19 @@ int MiniRtcSetAudioReceiveChannels(MiniRtcPeerPtr* peer_ptr,
   });
 }
 
+int MiniRtcSetDataOnlyMode(MiniRtcPeerPtr* peer_ptr, MiniRtcDataOnlyMode mode) {
+  if (!peer_ptr || !peer_ptr->peer_connection ||
+      (mode != MiniRtcDataOnlyDisabled && mode != MiniRtcDataOnlySupported &&
+       mode != MiniRtcDataOnlyRequired)) return -1;
+  peer_ptr->peer_connection->SetDataOnlyMode(mode);
+  return 0;
+}
+
+bool MiniRtcIsDataOnly(MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t size) {
+  return peer_ptr && peer_ptr->peer_connection && remote_id && size &&
+         peer_ptr->peer_connection->IsDataOnly(std::string(remote_id, size));
+}
+
 int MiniRtcAddDataStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id,
                          bool reliable) {
   return RunStartupStep(MiniRtcStartupPeerCreationFailed, [&] {

@@ -216,8 +216,9 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
   }
   const int32_t rtt = kcp_->rx_srtt;
   if (!delivered || rtt <= 0) return;
-  const bool guarded_probe =
-      rtp_data_sender_->OnBulkDelivery() == BulkPacer::ProbeMode::kGuarded;
+  const auto probe = rtp_data_sender_->OnBulkDelivery();
+  const bool guarded_probe = probe == BulkPacer::ProbeMode::kGuarded;
+  const bool data_only = probe == BulkPacer::ProbeMode::kDataOnly;
 
   // Use the minimum over the previous and current five-second windows.
   // A route change can age out without raising the baseline on every ACK.
@@ -245,7 +246,10 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
   const uint64_t rate = delivered_bytes_ * 1000 / elapsed;
   sample_start_ = now;
   delivered_bytes_ = 0;
-  const int margin = std::clamp(baseline_rtt_ / 4, 10, 20);
+  // File-only links can absorb an extra ACK/timer interval. A single
+  // delayed batch on Wi-Fi need not trigger the interactive latency cut.
+  const int margin = data_only ? std::clamp(baseline_rtt_ / 2, 20, 40)
+                               : std::clamp(baseline_rtt_ / 4, 10, 20);
   if (rtt > baseline_rtt_ + margin) {
     // Leave room for interactive traffic and use smaller probes after a cut.
     bulk_startup_ = false;
@@ -262,7 +266,10 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
     // Grow only on demonstrated delivery. A short RTT alone says nothing
     // about capacity, particularly on a bandwidth-limited local link.
     const unsigned startup_gain = guarded_probe ? 115 : (rtt < 10 ? 150 : 130);
-    const unsigned gain = bulk_startup_ ? startup_gain : 106;
+    // Delivery counts payload, but the pacer charges wire bytes. After a
+    // cut, 6% can be less than the framing cost and leave a file-only
+    // sender stuck at its floor. Probe on ACKs while the queue is short.
+    const unsigned gain = bulk_startup_ ? startup_gain : (data_only ? 125 : 106);
     const auto target = std::min<uint64_t>(bulk_rate_, rate) * gain / 100;
     bulk_rate_ = std::clamp<uint64_t>(target, bulk_rate_, 512ULL * 1024 * 1024);
   }

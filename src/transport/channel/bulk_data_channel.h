@@ -29,7 +29,7 @@ inline constexpr unsigned kInitialBulkBytesPerSecond = 256 * 1024;
 class BulkPacer {
  public:
   using Clock = std::chrono::steady_clock;
-  enum class ProbeMode { kNone, kIdle, kGuarded };
+  enum class ProbeMode { kNone, kIdle, kGuarded, kDataOnly };
   struct Share {
     unsigned bytes_per_second;
     size_t overhead;
@@ -56,7 +56,6 @@ class BulkPacer {
     // screen updates stop, GCC may be application-limited for many seconds.
     const int64_t floor = std::min<int64_t>(available, kMinRate * 8);
     const int64_t spare = std::max(floor, available - video_bps);
-    constexpr unsigned kMaxRate = 512u * 1024 * 1024;
     const unsigned rate = pause ? kMinRate
         : probe != ProbeMode::kNone ? kMaxRate
         : static_cast<unsigned>(std::min<int64_t>(kMaxRate,
@@ -81,25 +80,23 @@ class BulkPacer {
     overhead_ = overhead;
     pause_new_ = pause_new;
     probe_mode_ = probe;
-    // Cut immediately. Start cold after idle and ramp once per time interval,
-    // independently of the number of channels and the CCFB reporting rate.
-    if (now - last_demand_ >= std::chrono::seconds(1)) {
-      rate_ = kInitialBulkBytesPerSecond;
-      last_growth_ = now;
-    } else if (now - last_growth_ >= std::chrono::milliseconds(25)) {
-      rate_ += rate_ / 2;
-      last_growth_ = now;
-    }
-    // Multiple newly opened channels cannot multiply the cold-start rate
-    // before we have evidence of delivery on this path.
-    if (now - last_delivery_ >= std::chrono::seconds(1))
-      rate_ = std::min(rate_, kInitialBulkBytesPerSecond);
-    rate_ = std::clamp(rate_, kMinRate, std::max(kMinRate, bytes_per_second));
-    tokens_ = std::min(tokens_, Capacity());
+    UpdateRate(bytes_per_second, now);
+  }
+
+  // Data-only sessions have no video congestion controller to tick the bucket.
+  // Keep KCP delivery/RTT feedback and a single shared cold-start ramp.
+  void UseDataOnly(size_t overhead) {
+    std::lock_guard lock(mutex_);
+    overhead_ = overhead;
+    probe_mode_ = ProbeMode::kDataOnly;
   }
 
   Share GetShare(uint32_t ssrc, unsigned delivery_rate, Clock::time_point now) {
     std::lock_guard lock(mutex_);
+    if (probe_mode_ == ProbeMode::kDataOnly) {
+      Refill(now);
+      UpdateRate(kMaxRate, now);
+    }
     last_demand_ = now;
     active_[ssrc] = now;
     for (auto it = active_.begin(); it != active_.end();) {
@@ -126,6 +123,26 @@ class BulkPacer {
   }
 
  private:
+  static constexpr unsigned kMaxRate = 512u * 1024 * 1024;
+
+  void UpdateRate(unsigned bytes_per_second, Clock::time_point now) {
+    // Cut immediately. Start cold after idle and ramp once per time interval,
+    // independently of the number of channels and the CCFB reporting rate.
+    if (now - last_demand_ >= std::chrono::seconds(1)) {
+      rate_ = kInitialBulkBytesPerSecond;
+      last_growth_ = now;
+    } else if (now - last_growth_ >= std::chrono::milliseconds(25)) {
+      rate_ += rate_ / 2;
+      last_growth_ = now;
+    }
+    // Multiple newly opened channels cannot multiply the cold-start rate
+    // before we have evidence of delivery on this path.
+    if (now - last_delivery_ >= std::chrono::seconds(1))
+      rate_ = std::min(rate_, kInitialBulkBytesPerSecond);
+    rate_ = std::clamp(rate_, kMinRate, std::max(kMinRate, bytes_per_second));
+    tokens_ = std::min(tokens_, Capacity());
+  }
+
   static constexpr unsigned kMinRate = 8192;  // Drain repairs even during a pause.
   double Capacity() const { return std::max(1500u, rate_ / 500); }
   void Refill(Clock::time_point now) {

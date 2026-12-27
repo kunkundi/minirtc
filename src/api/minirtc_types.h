@@ -95,6 +95,13 @@ typedef enum MiniRtcConnectionStatus {
   MiniRtcConnectionProxyRelayUnavailable
 } MiniRtcConnectionStatus;
 
+/// Opt in before starting the peer. Required connections fail closed on legacy peers.
+typedef enum MiniRtcDataOnlyMode {
+  MiniRtcDataOnlyDisabled = 0,
+  MiniRtcDataOnlySupported,
+  MiniRtcDataOnlyRequired
+} MiniRtcDataOnlyMode;
+
 /// Cause captured at the ICE component transition, before transport cleanup.
 typedef enum MiniRtcIceFailure {
   MiniRtcIceFailureUnknown = 0,
@@ -103,7 +110,8 @@ typedef enum MiniRtcIceFailure {
   MiniRtcIceFailureConsentRevoked,
   MiniRtcIceFailureCandidatesExhausted,
   MiniRtcIceFailureSocketClosed,
-  MiniRtcIceFailureDtls
+  MiniRtcIceFailureDtls,
+  MiniRtcIceFailureDataOnlyUnsupported
 } MiniRtcIceFailure;
 
 typedef void (*MiniRtcOnIceFailure)(MiniRtcIceFailure reason,

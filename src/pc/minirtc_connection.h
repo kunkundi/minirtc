@@ -37,6 +37,7 @@ class MiniRtcConnection : public ConnectionInterface {
   int RequestVideoKeyFrame(const char* stream_id) override;
   int RequestAllVideoKeyFrames() override;
   int UpdateVideoBitrateLimit(int max_bitrate_bps) override;
+  bool IsDataOnly() const override { return data_only_.load(); }
   int SetVideoSendPaused(bool paused) override;
   int SetAudioSendPaused(bool paused) override;
   int UpdateVideoResolution(int width, int height) override;
@@ -63,6 +64,7 @@ class MiniRtcConnection : public ConnectionInterface {
   ConnectionCallbacks callbacks_;
 
   std::shared_ptr<IceTransport> ice_transport_;
+  std::atomic_bool data_only_{false};
   std::atomic_bool is_ice_transport_ready_{false};
   std::vector<IceWorkMsg> pending_ice_candidates_;
 

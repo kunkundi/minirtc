@@ -357,6 +357,15 @@ MINIRTC_API int MiniRtcRequestRemoteVideoKeyFrame(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
     const char* stream_id);
 
+/** Configure native data-only negotiation before initialization. Default disabled.
+ * A supporting host may serve media and data-only controllers simultaneously.
+ * A required peer never falls back to media. Returns 0 on success, -1 on error.
+ */
+MINIRTC_API int MiniRtcSetDataOnlyMode(MiniRtcPeerPtr* peer_ptr, MiniRtcDataOnlyMode mode);
+/// Query the negotiated mode of an active connection after Connected.
+MINIRTC_API bool MiniRtcIsDataOnly(MiniRtcPeerPtr* peer_ptr,
+                                    const char* remote_id, size_t remote_id_size);
+
 /// Request local key frames for all outgoing video streams on current peers.
 /// Return values and asynchronous behavior follow MiniRtcRequestVideoKeyFrame.
 MINIRTC_API int MiniRtcRequestAllVideoKeyFrames(MiniRtcPeerPtr* peer_ptr);

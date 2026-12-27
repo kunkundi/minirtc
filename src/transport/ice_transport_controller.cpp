@@ -140,6 +140,18 @@ IceTransportController::~IceTransportController() {
   audio_codec_inited_ = false;
 }
 
+void IceTransportController::UseDataOnly() {
+  // The offerer reserved sender SSRCs when generating the offer. Retire those
+  // channels before starting any codecs, pacing, retransmissions or probes.
+  data_only_ = true;
+  disable_receiver_padding_probing_ = true;
+  std::unique_lock lock(stream_senders_mutex_);
+  for (auto it = stream_senders_.begin(); it != stream_senders_.end();) {
+    if (it->second && it->second->type == StreamType::kData) ++it;
+    else it = stream_senders_.erase(it);
+  }
+}
+
 void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
                                     rtp::PAYLOAD_TYPE video_codec_payload_type,
                                     rtp::PAYLOAD_TYPE video_rtx_pt,
@@ -175,6 +187,84 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   user_data_ = user_data;
   native_video_output_ = native_video_output;
 
+  if (enable_srtp_) SrtpEngine::GlobalInit();
+  if (data_only_) {
+    bulk_pacer_->UseDataOnly(network_overhead_bytes_.load() +
+                             (enable_srtp_ && audio_data_srtp_enabled_ ? 16 : 0));
+  } else {
+    CreateMediaPipeline(video_codec_payload_type, hardware_acceleration);
+  }
+
+  {
+    std::shared_lock lock(stream_senders_mutex_);
+    for (auto& [channel_name, context] : stream_senders_) {
+      if (context) {
+        if (context->type == StreamType::kVideo) {
+          context->transceiver->SetFecEnabled(video_fec_.enabled);
+          context->transceiver->SetAbsoluteSendTimeExtensionId(
+              video_abs_send_time_ext_id_);
+          std::static_pointer_cast<VideoChannelSend>(context->transceiver)
+              ->Initialize(video_codec_payload_type, paced_sender_,
+                           video_rtx_pt, hevc_aggregation_);
+          // No repair generation before the first connection allocation.
+          FecProtectionConfig initial;
+          initial.source_ratio = 0;
+          initial.fec_bitrate_bps = 0;
+          context->transceiver->SetFecProtection(initial);
+        } else if (context->type == StreamType::kAudio) {
+          context->transceiver->SetSendPacketFunc(
+              CreateUnpacedSendFunction(context->type));
+          context->transceiver->SetAbsoluteSendTimeExtensionId(
+              audio_abs_send_time_ext_id_);
+          context->transceiver->Initialize(rtp::PAYLOAD_TYPE::OPUS,
+                                           paced_sender_);
+        } else if (context->type == StreamType::kData) {
+          context->transceiver->SetSendPacketFunc(CreateUnpacedSendFunction(
+              context->type, context->reliable && IsBulkDataChannel(channel_name)));
+          rtp::PAYLOAD_TYPE data_pt = context->reliable
+                                          ? rtp::PAYLOAD_TYPE::KCP
+                                          : rtp::PAYLOAD_TYPE::DATA;
+          context->transceiver->Initialize(data_pt, paced_sender_);
+        }
+      }
+    }
+  }
+
+  {
+    std::unique_lock lock(stream_receivers_mutex_);
+    for (auto& [channel_name, context] : stream_receivers_) {
+      if (context) {
+        if (context->type == StreamType::kVideo) {
+          std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
+              ->SetFecCapabilities(video_fec_);
+          context->transceiver->SetAbsoluteSendTimeExtensionId(
+              video_abs_recv_time_ext_id_);
+          std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
+              ->Initialize(video_codec_payload_type, video_rtx_pt);
+        } else if (context->type == StreamType::kAudio) {
+          context->transceiver->SetFecEnabled(audio_red_negotiated_);
+          context->transceiver->SetAbsoluteSendTimeExtensionId(
+              audio_abs_recv_time_ext_id_);
+          context->transceiver->Initialize(rtp::PAYLOAD_TYPE::OPUS);
+        } else if (context->type == StreamType::kData) {
+          // KCP ACKs for file traffic must not trip the control traffic
+          // threshold and throttle the transfer that generated them.
+          context->transceiver->SetSendPacketFunc(CreateUnpacedSendFunction(
+              context->type, context->reliable && IsBulkDataChannel(channel_name)));
+          rtp::PAYLOAD_TYPE data_pt = context->reliable
+                                          ? rtp::PAYLOAD_TYPE::KCP
+                                          : rtp::PAYLOAD_TYPE::DATA;
+          context->transceiver->Initialize(data_pt);
+        }
+      }
+    }
+  }
+
+  UpdateMediaTransportState();
+}
+
+void IceTransportController::CreateMediaPipeline(
+    rtp::PAYLOAD_TYPE video_codec_payload_type, bool hardware_acceleration) {
   if (video_fec_.enabled && !video_codec_configured_) {
     target_bitrate_ = media_config_.init_bitrate;
     FecProtectionConfig initial;
@@ -185,10 +275,6 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     video_transport_bitrate_bps_.store(media_config_.init_bitrate);
   }
   CreateCodecs(video_codec_payload_type, hardware_acceleration);
-
-  if (enable_srtp_) {
-    SrtpEngine::GlobalInit();
-  }
 
   task_queue_cc_ = std::make_shared<TaskQueue>("congest control");
   task_queue_pacer_ =
@@ -447,73 +533,6 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
       video_quality_, media_config_.max_frame_rate,
       media_config_.video_content_type,
       media_config_.video_degradation_preference, video_codec_type_ == VideoCodecType::H265);
-
-  {
-    std::shared_lock lock(stream_senders_mutex_);
-    for (auto& [channel_name, context] : stream_senders_) {
-      if (context) {
-        if (context->type == StreamType::kVideo) {
-          context->transceiver->SetFecEnabled(video_fec_.enabled);
-          context->transceiver->SetAbsoluteSendTimeExtensionId(
-              video_abs_send_time_ext_id_);
-          std::static_pointer_cast<VideoChannelSend>(context->transceiver)
-              ->Initialize(video_codec_payload_type, paced_sender_,
-                           video_rtx_pt, hevc_aggregation_);
-          // No repair generation before the first connection allocation.
-          FecProtectionConfig initial;
-          initial.source_ratio = 0;
-          initial.fec_bitrate_bps = 0;
-          context->transceiver->SetFecProtection(initial);
-        } else if (context->type == StreamType::kAudio) {
-          context->transceiver->SetSendPacketFunc(
-              CreateUnpacedSendFunction(context->type));
-          context->transceiver->SetAbsoluteSendTimeExtensionId(
-              audio_abs_send_time_ext_id_);
-          context->transceiver->Initialize(rtp::PAYLOAD_TYPE::OPUS,
-                                           paced_sender_);
-        } else if (context->type == StreamType::kData) {
-          context->transceiver->SetSendPacketFunc(CreateUnpacedSendFunction(
-              context->type, context->reliable && IsBulkDataChannel(channel_name)));
-          rtp::PAYLOAD_TYPE data_pt = context->reliable
-                                          ? rtp::PAYLOAD_TYPE::KCP
-                                          : rtp::PAYLOAD_TYPE::DATA;
-          context->transceiver->Initialize(data_pt, paced_sender_);
-        }
-      }
-    }
-  }
-
-  {
-    std::unique_lock lock(stream_receivers_mutex_);
-    for (auto& [channel_name, context] : stream_receivers_) {
-      if (context) {
-        if (context->type == StreamType::kVideo) {
-          std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
-              ->SetFecCapabilities(video_fec_);
-          context->transceiver->SetAbsoluteSendTimeExtensionId(
-              video_abs_recv_time_ext_id_);
-          std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
-              ->Initialize(video_codec_payload_type, video_rtx_pt);
-        } else if (context->type == StreamType::kAudio) {
-          context->transceiver->SetFecEnabled(audio_red_negotiated_);
-          context->transceiver->SetAbsoluteSendTimeExtensionId(
-              audio_abs_recv_time_ext_id_);
-          context->transceiver->Initialize(rtp::PAYLOAD_TYPE::OPUS);
-        } else if (context->type == StreamType::kData) {
-          // KCP ACKs for file traffic must not trip the control traffic
-          // threshold and throttle the transfer that generated them.
-          context->transceiver->SetSendPacketFunc(CreateUnpacedSendFunction(
-              context->type, context->reliable && IsBulkDataChannel(channel_name)));
-          rtp::PAYLOAD_TYPE data_pt = context->reliable
-                                          ? rtp::PAYLOAD_TYPE::KCP
-                                          : rtp::PAYLOAD_TYPE::DATA;
-          context->transceiver->Initialize(data_pt);
-        }
-      }
-    }
-  }
-
-  UpdateMediaTransportState();
 }
 
 void IceTransportController::Destroy() {
@@ -2840,6 +2859,9 @@ void IceTransportController::SetRelayPath(bool relay_path, bool host_direct_path
                                           int64_t rtt_ms,
                                           size_t network_overhead_bytes) {
   network_overhead_bytes_.store(network_overhead_bytes);
+  if (data_only_)
+    bulk_pacer_->UseDataOnly(network_overhead_bytes +
+                             (enable_srtp_ && audio_data_srtp_enabled_ ? 16 : 0));
   startup_rtt_ms_.store(std::clamp<int64_t>(rtt_ms, 0, 2000));
   const bool normalized_host_direct = host_direct_path && !relay_path;
   host_direct_path_state_.store(normalized_host_direct ? 1 : 0,
@@ -2881,6 +2903,10 @@ bool IceTransportController::CanProbeWithoutMedia() {
 void IceTransportController::UpdateMediaTransportState() {
   const bool transport_ready =
       ice_ready_.load() && (!enable_srtp_ || dtls_ready_.load());
+  if (data_only_) {
+    media_transport_ready_.store(transport_ready);
+    return;
+  }
   const bool allow_probe_without_media =
       transport_ready && CanProbeWithoutMedia();
   if (transport_ready && !media_transport_ready_.load()) {
@@ -4071,6 +4097,7 @@ void IceTransportController::OnReceiverReport(
 
 void IceTransportController::OnCongestionControlFeedback(
     const webrtc::rtcp::CongestionControlFeedback& feedback) {
+  if (!task_queue_trans_fb_) return;
   task_queue_trans_fb_->PostTask([this, feedback]() mutable {
     webrtc::TransportFeedbackAdapter::VideoAcks acks;
     std::optional<webrtc::TransportPacketsFeedback> feedback_msg;

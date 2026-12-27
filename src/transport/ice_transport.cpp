@@ -31,6 +31,8 @@ using nlohmann::json;
 namespace minirtc {
 namespace {
 
+constexpr char kSupportsDataOnly[] = "a=x-minirtc-data-only:supported";
+constexpr char kRequiresDataOnly[] = "a=x-minirtc-data-only:required";
 constexpr char kHevcAggregation[] = "a=x-minirtc-h265-ap:1";
 
 const char* CandidateTypeName(NiceCandidateType type) {
@@ -791,8 +793,9 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
 
   // The negotiated mode is fixed for this transport. Legacy peers send
   // audio/data in plaintext even when their video uses SRTP.
-  const bool is_audio_or_data =
-      CheckIsAudioPacket(buffer, size) || CheckIsDataPacket(buffer, size);
+  const bool is_data = CheckIsDataPacket(buffer, size);
+  if (data_only_ && !is_data) return;
+  const bool is_audio_or_data = is_data || CheckIsAudioPacket(buffer, size);
   if (enable_srtp_ && (audio_data_srtp_enabled_ || !is_audio_or_data)) {
     // The peer can finish DTLS first. Its early packets have no local
     // SRTP context yet and must never be interpreted as plaintext.
@@ -1111,6 +1114,25 @@ int IceTransport::SetRemoteSdp(const std::string& remote_sdp) {
     LOG_ERROR("Changed ICE credentials require a new ICE transport");
     return -1;
   }
+  const bool requested = HasIceAttribute(remote_sdp, kRequiresDataOnly);
+  const bool can_accept = !offer_peer_ && HasIceAttribute(remote_sdp, kSupportsDataOnly);
+  const bool required = data_only_mode_ == MiniRtcDataOnlyRequired;
+  if ((required && !requested && !can_accept) ||
+      (requested && data_only_mode_ == MiniRtcDataOnlyDisabled)) {
+    data_only_rejected_ = true;
+    LOG_WARN("Peer does not support required data-only session");
+    return -1;
+  }
+  if (remote_capabilities_got_ && data_only_ != (required || requested)) return -1;
+  if (!remote_capabilities_got_ && (required || requested)) {
+    data_only_ = true;
+    video_stream_ids_.clear();
+    audio_stream_ids_.clear();
+    video_senders_ssrc_.clear();
+    audio_senders_ssrc_.clear();
+    ice_transport_controller_->UseDataOnly();
+    LOG_INFO("Negotiated data-only transport");
+  }
   std::string media_stream_sdp = GetRemoteCapabilities(remote_sdp);
   if (media_stream_sdp.empty()) {
     LOG_ERROR("Set remote sdp failed due to negotiation failed");
@@ -1234,6 +1256,9 @@ int IceTransport::SendOffer() {
   local_sdp_ = ice_agent_->GenerateLocalSdp();
   local_ice_username_ = GetIceUsername(local_sdp_);
   AppendLocalCapabilitiesToOffer();
+  if (data_only_mode_ != MiniRtcDataOnlyDisabled)
+    local_sdp_ += std::string(data_only_mode_ == MiniRtcDataOnlyRequired
+        ? kRequiresDataOnly : kSupportsDataOnly) + "\r\n";
 
   if (enable_srtp_) {
     local_sdp_ = ice_agent_->AppendFingerprintLine(local_sdp_);
@@ -1274,6 +1299,7 @@ int IceTransport::SendAnswer() {
   local_sdp_ = ice_agent_->GenerateLocalSdp();
   local_ice_username_ = GetIceUsername(local_sdp_);
   AppendLocalCapabilitiesToAnswer();
+  if (data_only_) local_sdp_ += std::string(kRequiresDataOnly) + "\r\n";
 
   if (enable_srtp_) {
     local_sdp_ = ice_agent_->AppendFingerprintLine(local_sdp_);
@@ -1743,6 +1769,11 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
       }
     }
 
+    if (data_only_) {
+      video_receivers_ssrc_.clear();
+      video_receivers_rtx_ssrc_.clear();
+      audio_receivers_ssrc_.clear();
+    }
     for (const auto& entry : video_receivers_ssrc_) {
       uint32_t rtx_ssrc = 0;
       auto rtx_it = video_receivers_rtx_ssrc_.find(entry.first);

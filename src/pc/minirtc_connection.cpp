@@ -21,6 +21,7 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
       info_(info),
       media_stream_ids_(media_stream_ids),
       callbacks_(callbacks) {
+  if (media_stream_ids_.data_only == MiniRtcDataOnlyRequired) return;
   if (info_.video_codec == MiniRtcVideoCodecH264Only) {
     video_payload_types_ = {rtp::H264};
     return;
@@ -67,6 +68,8 @@ int MiniRtcConnection::Init() {
       // b_force_i_frame_ = true;
       LOG_INFO("Ice connected");
     } else if ("ready" == ice_status || "secure_ready" == ice_status) {
+      if (!ice_transport_) return;
+      data_only_ = ice_transport_->IsDataOnly();
       is_ice_transport_ready_ = true;
       b_force_i_frame_ = true;
       LOG_INFO("Ice ready");
@@ -101,7 +104,7 @@ int MiniRtcConnection::Init() {
 
 int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                       const char* stream_id) {
-  if (!ice_transport_) {
+  if (!ice_transport_ || data_only_) {
     return -1;
   }
 
@@ -111,11 +114,11 @@ int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
 }
 
 int MiniRtcConnection::RequestRemoteVideoKeyFrame(const char* stream_id) {
-  return ice_transport_ ? ice_transport_->RequestRemoteVideoKeyFrame(stream_id) : -1;
+  return ice_transport_ && !data_only_ ? ice_transport_->RequestRemoteVideoKeyFrame(stream_id) : -1;
 }
 
 int MiniRtcConnection::RequestVideoKeyFrame(const char* stream_id) {
-  if (!ice_transport_) {
+  if (!ice_transport_ || data_only_) {
     return -1;
   }
 
@@ -123,31 +126,31 @@ int MiniRtcConnection::RequestVideoKeyFrame(const char* stream_id) {
 }
 
 int MiniRtcConnection::UpdateVideoBitrateLimit(int max_bitrate_bps) {
-  return ice_transport_ ? ice_transport_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
+  return ice_transport_ && !data_only_ ? ice_transport_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
 }
 
 int MiniRtcConnection::SetVideoSendPaused(bool paused) {
-  return ice_transport_ ? ice_transport_->SetVideoSendPaused(paused) : -1;
+  return ice_transport_ && !data_only_ ? ice_transport_->SetVideoSendPaused(paused) : -1;
 }
 
 int MiniRtcConnection::SetAudioSendPaused(bool paused) {
-  return ice_transport_ ? ice_transport_->SetAudioSendPaused(paused) : -1;
+  return ice_transport_ && !data_only_ ? ice_transport_->SetAudioSendPaused(paused) : -1;
 }
 
 int MiniRtcConnection::UpdateVideoResolution(int width, int height) {
-  return ice_transport_ ? ice_transport_->UpdateVideoResolution(width, height) : -1;
+  return ice_transport_ && !data_only_ ? ice_transport_->UpdateVideoResolution(width, height) : -1;
 }
 
 int MiniRtcConnection::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {
-  return ice_transport_ ? ice_transport_->UpdateVideoSettings(
+  return ice_transport_ && !data_only_ ? ice_transport_->UpdateVideoSettings(
                               quality, frame_rate, preference)
                         : -1;
 }
 
 int MiniRtcConnection::RequestAllVideoKeyFrames() {
-  if (!ice_transport_) {
+  if (!ice_transport_ || data_only_) {
     return -1;
   }
 
@@ -166,7 +169,7 @@ int MiniRtcConnection::ReleaseAllIceTransmission() {
 
 int MiniRtcConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                                       const char* stream_id) {
-  if (!ice_transport_) {
+  if (!ice_transport_ || data_only_) {
     return -1;
   }
 
@@ -267,6 +270,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       ice_transport_->SetOnReceiveNetStatusReportFunc(
           callbacks_.on_net_status_report);
 
+      ice_transport_->SetDataOnlyMode(media_stream_ids_.data_only);
       ice_transport_->SetDirectPolicy(info_.direct_policy, info_.direct_error);
       if (ice_transport_->InitIceTransmission(
               info_.ice_config.value_or(IceServerConfiguration{})) != 0) {
@@ -337,6 +341,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       ice_transport_->SetOnReceiveNetStatusReportFunc(
           callbacks_.on_net_status_report);
 
+      ice_transport_->SetDataOnlyMode(media_stream_ids_.data_only);
       ice_transport_->SetDirectPolicy(info_.direct_policy, info_.direct_error);
       if (ice_transport_->InitIceTransmission(
               info_.ice_config.value_or(IceServerConfiguration{})) != 0) {
@@ -363,7 +368,9 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       int ret = ice_transport_->SetRemoteSdp(remote_sdp);
       if (0 != ret) {
         LOG_ERROR("Set remote sdp failed");
-        on_ice_status_change_("failed", remote_user_id, MiniRtcIceFailureUnknown);
+        on_ice_status_change_("failed", remote_user_id,
+            ice_transport_->DataOnlyRejected() ? MiniRtcIceFailureDataOnlyUnsupported
+                                               : MiniRtcIceFailureUnknown);
         break;
       }
       FlushRemoteIceCandidates();
@@ -383,7 +390,9 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         int ret = ice_transport_->SetRemoteSdp(remote_sdp);
         if (0 != ret) {
           LOG_ERROR("Set remote sdp failed");
-          if (info_.direct_policy.enabled())
+          if (ice_transport_->DataOnlyRejected())
+            on_ice_status_change_("failed", remote_user_id, MiniRtcIceFailureDataOnlyUnsupported);
+          else if (info_.direct_policy.enabled())
             on_ice_status_change_("failed", remote_user_id, MiniRtcIceFailureUnknown);
           break;
         }

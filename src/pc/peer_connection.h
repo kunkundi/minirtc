@@ -126,6 +126,8 @@ class PeerConnection {
   int RequestVideoKeyFrame(const char* stream_id);
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(const std::string& remote_id, int max_bitrate_bps);
+  void SetDataOnlyMode(MiniRtcDataOnlyMode mode) { media_stream_ids_.data_only = mode; }
+  bool IsDataOnly(const std::string& remote_id);
   int SetVideoSendPaused(const std::string& remote_id, bool paused);
   int SetAudioSendPaused(const std::string& remote_id, bool paused);
   int UpdateVideoResolution(const std::string& remote_id, int width, int height);

@@ -134,6 +134,8 @@ class IceTransportController
                        const std::string& channel_name);
 
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
+  // Called before Create, after the remote SDP selects a data-only session.
+  void UseDataOnly();
   int SetVideoSendPaused(bool paused);
   int SetAudioSendPaused(bool paused);
   int UpdateVideoResolution(int width, int height);
@@ -196,6 +198,8 @@ class IceTransportController
   int ConfigureStreamCodecs(bool hardware_acceleration, VideoCodecType codec_type);
 
  private:
+  void CreateMediaPipeline(rtp::PAYLOAD_TYPE video_pt, bool hardware_acceleration);
+
   struct PacketFeedbackRegistration {
     int64_t send_time_ms = 0;
     size_t send_size = 0;  // Includes SRTP overhead when the packet is protected.
@@ -700,6 +704,7 @@ class IceTransportController
 
   MediaCodecConfig media_config_;
   StartingBitrates starting_bitrates_;
+  bool data_only_ = false;
   bool disable_receiver_padding_probing_ = false;
 
   std::shared_ptr<std::function<void()>> first_video_frame_;

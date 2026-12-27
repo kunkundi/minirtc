@@ -665,6 +665,12 @@ int PeerConnection::UpdateVideoBitrateLimit(const std::string& remote_id,
   return it->second->UpdateVideoBitrateLimit(max_bitrate_bps);
 }
 
+bool PeerConnection::IsDataOnly(const std::string& remote_id) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  const auto it = peer_connection_map_.find(remote_id);
+  return it != peer_connection_map_.end() && it->second->IsDataOnly();
+}
+
 int PeerConnection::SetVideoSendPaused(const std::string& remote_id, bool paused) {
   std::shared_lock lock(peer_connection_map_mutex_);
   auto it = peer_connection_map_.find(remote_id);

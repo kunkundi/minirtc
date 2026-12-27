@@ -66,6 +66,10 @@ class IceTransport {
                            bool disable_receiver_padding_probing = false,
                            bool desktop_realtime_rate_control = true);
 
+  void SetDataOnlyMode(MiniRtcDataOnlyMode mode) { data_only_mode_ = mode; }
+  bool IsDataOnly() const { return data_only_; }
+  bool DataOnlyRejected() const { return data_only_rejected_; }
+
   void SetDirectPolicy(const DirectIcePolicy& policy,
                        std::function<void(MiniRtcDirectError)> error) {
     direct_policy_ = policy;
@@ -328,6 +332,9 @@ class IceTransport {
 
  private:
   rtp::PAYLOAD_TYPE prefered_video_payload_type_;
+  MiniRtcDataOnlyMode data_only_mode_ = MiniRtcDataOnlyDisabled;
+  std::atomic<bool> data_only_{false};
+  bool data_only_rejected_ = false;
   bool remote_capabilities_got_ = false;
   rtp::PAYLOAD_TYPE remote_prefered_data_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   rtp::PAYLOAD_TYPE negotiated_video_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
