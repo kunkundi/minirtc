@@ -14,6 +14,10 @@ constexpr int64_t kLossUpdateInterval = 1000;
 constexpr TimeDelta kRoutedFeedbackTimeout = TimeDelta::Seconds(1);
 constexpr TimeDelta kRoutedRttHeadroom = TimeDelta::Millis(15);
 constexpr TimeDelta kRoutedMaxRtt = TimeDelta::Millis(100);
+// Short gaps between bursts of congestion can look loss-free. Require
+// a longer quiet period for the much longer relay probe trains.
+constexpr TimeDelta kDirectLowQueueWindow = TimeDelta::Seconds(4);
+constexpr TimeDelta kRelayLowQueueWindow = TimeDelta::Seconds(8);
 
 // Pacing-rate relative to our target send rate.
 // Multiplicative factor that is applied to the target bitrate to calculate
@@ -194,7 +198,13 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
       msg.at_time - last_video_send_ < kRoutedFeedbackTimeout &&
       !loss_tracker_.recent().lost && !last_estimated_fraction_loss_ &&
       encoding_rate_ratio_ >= LanLowLatencyPolicy::kMinEncodingRateRatio;
-  auto probes = probe_controller_->Process(msg.at_time, clean_recovery);
+  const auto low_queue_window =
+      relay_path_ ? kRelayLowQueueWindow : kDirectLowQueueWindow;
+  const bool fast_recovery = clean_recovery && low_queue_since_.IsFinite() &&
+                             msg.at_time - low_queue_since_ >= low_queue_window;
+  const bool direct_recovery = clean_recovery && !relay_path_;
+  auto probes = probe_controller_->Process(msg.at_time, fast_recovery,
+                                           direct_recovery);
   update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
                                       probes.begin(), probes.end());
 
@@ -206,7 +216,7 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
     LOG_DEBUG("BWE state: target_bps={} ack_bps={} in_alr={} limited_cause={} "
               "settled_lost={} settled_packets={} pacing_bps={} padding_bps={} "
               "feedback={} lan_direct={} wire_rtt_ms={} bwe_rtt_ms={} "
-              "clean_recovery={} encoding_ratio={}",
+              "clean_recovery={} fast_recovery={} encoding_ratio={}",
               last_loss_based_target_rate_.bps(), ack ? ack->bps() : 0,
               start_time_ms.has_value(),
               last_probe_limited_cause_ ? static_cast<int>(*last_probe_limited_cause_) : -1,
@@ -214,7 +224,7 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
               pacing.pad_rate().bps(), first_feedback_received_,
               lan_low_latency_policy_.active(), last_wire_rtt_.ms_or(-1),
               last_estimated_round_trip_time_.ms_or(-1), clean_recovery,
-              encoding_rate_ratio_);
+              fast_recovery, encoding_rate_ratio_);
     probe_controller_->LogState(msg.at_time);
   }
 
@@ -305,7 +315,8 @@ void CongestionControl::OnVideoSendPaused(bool paused, Timestamp /*at_time*/) {
 void CongestionControl::ResetRouteFeedback() {
   last_feedback_time_ = Timestamp::MinusInfinity();
   last_wire_rtt_ = routed_min_rtt_ = TimeDelta::PlusInfinity();
-  clean_routed_since_ = last_video_send_ = Timestamp::MinusInfinity();
+  clean_routed_since_ = low_queue_since_ = Timestamp::MinusInfinity();
+  last_video_send_ = Timestamp::MinusInfinity();
 }
 
 void CongestionControl::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
@@ -352,6 +363,7 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   TimeDelta max_feedback_rtt = TimeDelta::MinusInfinity();
   TimeDelta min_propagation_rtt = TimeDelta::PlusInfinity();
   TimeDelta min_wire_rtt = TimeDelta::PlusInfinity();
+  TimeDelta max_wire_rtt = TimeDelta::MinusInfinity();
   Timestamp max_recv_time = Timestamp::MinusInfinity();
 
   std::vector<PacketResult> feedbacks = report.ReceivedWithSendInfo();
@@ -359,21 +371,25 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     max_recv_time = std::max(max_recv_time, feedback.receive_time);
 
   for (const auto& feedback : feedbacks) {
-    if (!feedback.receive_time.IsFinite()) continue;
+    if (!feedback.receive_time.IsFinite()) {
+      max_wire_rtt = TimeDelta::PlusInfinity();
+      continue;
+    }
     TimeDelta feedback_rtt =
         report.feedback_time - feedback.sent_packet.send_time;
     TimeDelta min_pending_time = max_recv_time - feedback.receive_time;
     TimeDelta propagation_rtt = feedback_rtt - min_pending_time;
     max_feedback_rtt = std::max(max_feedback_rtt, feedback_rtt);
     min_propagation_rtt = std::min(min_propagation_rtt, propagation_rtt);
-    min_wire_rtt = std::min(
-        min_wire_rtt, LanLowLatencyPolicy::ComputeWireRtt(
-                          feedback_rtt, feedback.arrival_time_offset));
+    const auto wire_rtt = LanLowLatencyPolicy::ComputeWireRtt(
+        feedback_rtt, feedback.arrival_time_offset);
+    min_wire_rtt = std::min(min_wire_rtt, wire_rtt);
+    max_wire_rtt = std::max(max_wire_rtt, wire_rtt);
   }
   if (report.feedback_time < last_feedback_time_ ||
       report.feedback_time - last_feedback_time_ >= kRoutedFeedbackTimeout) {
     routed_min_rtt_ = TimeDelta::PlusInfinity();
-    clean_routed_since_ = Timestamp::MinusInfinity();
+    clean_routed_since_ = low_queue_since_ = Timestamp::MinusInfinity();
   }
   last_wire_rtt_ = min_wire_rtt;
   last_feedback_time_ = report.feedback_time;
@@ -499,9 +515,19 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
 
   if (!routed_video || !clean_feedback ||
       result.delay_detector_state != BandwidthUsage::kBwNormal) {
-    clean_routed_since_ = Timestamp::MinusInfinity();
-  } else if (!clean_routed_since_.IsFinite()) {
-    clean_routed_since_ = report.feedback_time;
+    clean_routed_since_ = low_queue_since_ = Timestamp::MinusInfinity();
+  } else {
+    if (!clean_routed_since_.IsFinite())
+      clean_routed_since_ = report.feedback_time;
+    // The fastest packet is enough for the original direct retry. It can
+    // hide a growing queue behind it, so check the whole report before
+    // enabling additional probes. Missing timing also breaks this window.
+    if (max_wire_rtt > kRoutedMaxRtt ||
+        max_wire_rtt > routed_min_rtt_ + kRoutedRttHeadroom) {
+      low_queue_since_ = Timestamp::MinusInfinity();
+    } else if (!low_queue_since_.IsFinite()) {
+      low_queue_since_ = report.feedback_time;
+    }
   }
 
   if (result.updated) {

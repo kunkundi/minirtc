@@ -118,6 +118,7 @@ class CongestionControl {
   TimeDelta last_wire_rtt_ = TimeDelta::PlusInfinity();
   TimeDelta routed_min_rtt_ = TimeDelta::PlusInfinity();
   Timestamp clean_routed_since_ = Timestamp::MinusInfinity();
+  Timestamp low_queue_since_ = Timestamp::MinusInfinity();
   Timestamp last_video_send_ = Timestamp::MinusInfinity();
 
   bool previously_in_alr_ = false;
