@@ -417,6 +417,13 @@ void ProbeController::SetAlrEndedTime(Timestamp alr_end_time) {
   alr_end_time_ = alr_end_time;
 }
 
+bool ProbeController::HasPendingDropProbe(Timestamp at_time) const {
+  return bitrate_before_last_large_drop_ > DataRate::Zero() &&
+         time_of_last_large_drop_ > last_bwe_drop_probing_time_ &&
+         at_time >= time_of_last_large_drop_ &&
+         at_time - time_of_last_large_drop_ < kBitrateDropTimeout;
+}
+
 std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
     Timestamp at_time) {
   // Probe for recovery once the estimate returns to normal after a large
@@ -437,12 +444,9 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
           kProbeFractionAfterDrop * bitrate_before_last_large_drop_;
       DataRate min_expected_probe_result =
           (1 - kProbeUncertainty) * suggested_probe;
-      TimeDelta time_since_drop = at_time - time_of_last_large_drop_;
-      TimeDelta time_since_probe = at_time - last_bwe_drop_probing_time_;
       if (min_expected_probe_result > estimated_bitrate_ &&
-          time_since_drop < kBitrateDropTimeout &&
-          time_since_probe > kMinTimeBetweenAlrProbes &&
-          time_of_last_large_drop_ > last_bwe_drop_probing_time_) {
+          HasPendingDropProbe(at_time) &&
+          at_time - last_bwe_drop_probing_time_ > kMinTimeBetweenAlrProbes) {
         LOG_DEBUG("Detected big bandwidth drop, start probing.");
         // Probe padding consumes the reduced pacing budget. A burst near
         // the old rate can delay video for hundreds of milliseconds.
@@ -516,7 +520,7 @@ bool ProbeController::TimeForAlrProbe(Timestamp at_time) const {
 }
 
 std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
-                                                        bool direct_recovery) {
+                                                        bool clean_recovery) {
   if (!network_available_ || (require_video_ && !video_started_) ||
       video_paused_ || at_time < probe_hold_until_)
     return {};
@@ -581,24 +585,29 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
   }
   auto recovery = RecoverProbing(at_time);
   if (!recovery.empty()) return recovery;
-  // Rapidly re-measure one step on a clean routed path after a rate collapse.
-  // Retain every existing loss/delay/risk gate in InitiateProbing. A probe
-  // result, not the previous rate or lack of loss alone, may raise the BWE.
-  const auto clean_target = CleanRecoveryProbeBps({
-      direct_recovery, relay_path_, video_started_, alr_start_time_.has_value(),
+  // A fast single-step probe resets the periodic ALR timer. In ALR, leave
+  // discovery to the ordinary probes so they can continue past the last
+  // measured ceiling even when each result falls just short of its target.
+  const CleanRecoveryInput input{
+      clean_recovery, relay_path_, video_started_, alr_start_time_.has_value(),
       bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited,
       IsRecoveringProbeRisk(), estimated_bitrate_.bps_or(0), start_bitrate_.bps_or(0),
       bitrate_before_last_large_drop_.bps_or(0),
       (at_time - time_of_last_large_drop_).ms_or(60001),
       max_total_allocated_bitrate_.bps_or(0),
-      (at_time - time_last_probing_initiated_).ms_or(0)});
+      (at_time - time_last_probing_initiated_).ms_or(0)};
+  const auto clean_target = input.in_alr ? 0 : CleanRecoveryProbeBps(input);
   if (clean_target > estimated_bitrate_.bps()) {
-    auto measured = InitiateProbing(at_time,
-        {DataRate::BitsPerSec(clean_target)}, false);
-    if (!measured.empty()) {
-      LOG_INFO("Clean recovery probe: current_bps={} target_bps={} relay={}",
-               estimated_bitrate_.bps(), clean_target, relay_path_);
-      return measured;
+    auto probes = InitiateProbing(at_time, {DataRate::BitsPerSec(clean_target)},
+                                  /*probe_further=*/false);
+    if (!probes.empty()) {
+      // Entering ALR on the next tick must not schedule another burst for
+      // the same drop while this measurement is still in flight.
+      if (HasPendingDropProbe(at_time)) last_bwe_drop_probing_time_ = at_time;
+      LOG_DEBUG("Clean recovery probe: current_bps={} target_bps={} relay={}",
+                estimated_bitrate_.bps(), probes.back().target_data_rate.bps(),
+                relay_path_);
+      return probes;
     }
   }
   if (TimeForAlrProbe(at_time)) {

@@ -116,7 +116,7 @@ class ProbeController {
   void Reset(Timestamp at_time);
 
   [[nodiscard]] std::vector<ProbeClusterConfig> Process(
-      Timestamp at_time, bool direct_recovery = false);
+      Timestamp at_time, bool clean_recovery = false);
 
  private:
   enum class State {
@@ -134,6 +134,7 @@ class ProbeController {
   [[nodiscard]] std::vector<ProbeClusterConfig> InitiateProbing(
       Timestamp now, const std::vector<DataRate>& bitrates_to_probe,
       bool probe_further);
+  bool HasPendingDropProbe(Timestamp at_time) const;
   bool TimeForAlrProbe(Timestamp at_time) const;
   std::vector<ProbeClusterConfig> ContinueProbing(Timestamp at_time);
   const char* ProbeResultBlockReason(Timestamp at_time,

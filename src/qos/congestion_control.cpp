@@ -11,9 +11,9 @@
 namespace minirtc {
 namespace {
 constexpr int64_t kLossUpdateInterval = 1000;
-constexpr TimeDelta kDirectFeedbackTimeout = TimeDelta::Seconds(1);
-constexpr TimeDelta kDirectRttHeadroom = TimeDelta::Millis(15);
-constexpr TimeDelta kDirectMaxRtt = TimeDelta::Millis(100);
+constexpr TimeDelta kRoutedFeedbackTimeout = TimeDelta::Seconds(1);
+constexpr TimeDelta kRoutedRttHeadroom = TimeDelta::Millis(15);
+constexpr TimeDelta kRoutedMaxRtt = TimeDelta::Millis(100);
 
 // Pacing-rate relative to our target send rate.
 // Multiplicative factor that is applied to the target bitrate to calculate
@@ -88,7 +88,7 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   }
   relay_path_ = relay_path;
   host_direct_path_ = normalized_host_direct;
-  ResetDirectFeedback();
+  ResetRouteFeedback();
   lan_low_latency_policy_.Reset();
   probe_controller_->SetRelayPath(relay_path);
   const DataRate start =
@@ -156,7 +156,7 @@ NetworkControlUpdate CongestionControl::OnNetworkAvailability(
   NetworkControlUpdate update;
   if (!msg.network_available) {
     pending_relay_probe_.reset();
-    ResetDirectFeedback();
+    ResetRouteFeedback();
   }
   update.probe_cluster_configs = probe_controller_->OnNetworkAvailability(msg);
   return update;
@@ -185,15 +185,16 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
 
   // Publish the current estimate before evaluating periodic ALR probes.
   MaybeTriggerOnNetworkChanged(&update, msg.at_time);
-  const bool direct_recovery =
-      clean_direct_since_.IsFinite() &&
-      msg.at_time - clean_direct_since_ >= TimeDelta::Seconds(1) &&
+  const bool clean_recovery =
+      clean_routed_since_.IsFinite() &&
+      msg.at_time - clean_routed_since_ >= TimeDelta::Seconds(1) &&
       msg.at_time >= last_feedback_time_ &&
-      msg.at_time - last_feedback_time_ < kDirectFeedbackTimeout &&
-      msg.at_time - last_video_send_ < kDirectFeedbackTimeout &&
+      msg.at_time - last_feedback_time_ < kRoutedFeedbackTimeout &&
+      msg.at_time >= last_video_send_ &&
+      msg.at_time - last_video_send_ < kRoutedFeedbackTimeout &&
       !loss_tracker_.recent().lost && !last_estimated_fraction_loss_ &&
       encoding_rate_ratio_ >= LanLowLatencyPolicy::kMinEncodingRateRatio;
-  auto probes = probe_controller_->Process(msg.at_time, direct_recovery);
+  auto probes = probe_controller_->Process(msg.at_time, clean_recovery);
   update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
                                       probes.begin(), probes.end());
 
@@ -204,14 +205,16 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
     const auto pacing = GetPacingRates(msg.at_time);
     LOG_DEBUG("BWE state: target_bps={} ack_bps={} in_alr={} limited_cause={} "
               "settled_lost={} settled_packets={} pacing_bps={} padding_bps={} "
-              "feedback={} lan_direct={} wire_rtt_ms={} bwe_rtt_ms={} clean_recovery={} encoding_ratio={}",
+              "feedback={} lan_direct={} wire_rtt_ms={} bwe_rtt_ms={} "
+              "clean_recovery={} encoding_ratio={}",
               last_loss_based_target_rate_.bps(), ack ? ack->bps() : 0,
               start_time_ms.has_value(),
               last_probe_limited_cause_ ? static_cast<int>(*last_probe_limited_cause_) : -1,
               loss.lost, loss.packets, pacing.data_rate().bps(),
               pacing.pad_rate().bps(), first_feedback_received_,
               lan_low_latency_policy_.active(), last_wire_rtt_.ms_or(-1),
-              last_estimated_round_trip_time_.ms_or(-1), direct_recovery, encoding_rate_ratio_);
+              last_estimated_round_trip_time_.ms_or(-1), clean_recovery,
+              encoding_rate_ratio_);
     probe_controller_->LogState(msg.at_time);
   }
 
@@ -295,14 +298,14 @@ void CongestionControl::OnVideoSendPaused(bool paused, Timestamp /*at_time*/) {
   probe_controller_->OnVideoSendPaused(paused);
   if (paused) {
     pending_relay_probe_.reset();
-    ResetDirectFeedback();
+    ResetRouteFeedback();
   }
 }
 
-void CongestionControl::ResetDirectFeedback() {
+void CongestionControl::ResetRouteFeedback() {
   last_feedback_time_ = Timestamp::MinusInfinity();
-  last_wire_rtt_ = direct_min_rtt_ = TimeDelta::PlusInfinity();
-  clean_direct_since_ = last_video_send_ = Timestamp::MinusInfinity();
+  last_wire_rtt_ = routed_min_rtt_ = TimeDelta::PlusInfinity();
+  clean_routed_since_ = last_video_send_ = Timestamp::MinusInfinity();
 }
 
 void CongestionControl::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
@@ -368,9 +371,9 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
                           feedback_rtt, feedback.arrival_time_offset));
   }
   if (report.feedback_time < last_feedback_time_ ||
-      report.feedback_time - last_feedback_time_ >= kDirectFeedbackTimeout) {
-    direct_min_rtt_ = TimeDelta::PlusInfinity();
-    clean_direct_since_ = Timestamp::MinusInfinity();
+      report.feedback_time - last_feedback_time_ >= kRoutedFeedbackTimeout) {
+    routed_min_rtt_ = TimeDelta::PlusInfinity();
+    clean_routed_since_ = Timestamp::MinusInfinity();
   }
   last_wire_rtt_ = min_wire_rtt;
   last_feedback_time_ = report.feedback_time;
@@ -467,18 +470,17 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
 
   NetworkControlUpdate update;
 
-  // A small delay step on a sparse desktop can make AIMD mistake the idle
-  // send rate for path capacity. On routed P2P or TURN require a recent RTT baseline
-  // and little queue growth. This does not enable LAN pacing on public paths.
+  // Routed P2P and TURN probes require recent video and little RTT growth
+  // relative to the current route. LAN pacing has its own eligibility rules.
   const bool routed_video =
       !host_direct_path_ && report.feedback_time >= last_video_send_ &&
-      report.feedback_time - last_video_send_ < kDirectFeedbackTimeout;
+      report.feedback_time - last_video_send_ < kRoutedFeedbackTimeout;
   const bool low_delay = host_direct_path_
       ? min_wire_rtt <= LanLowLatencyPolicy::kExitMaxRtt
-      : routed_video && direct_min_rtt_.IsFinite() &&
-            min_wire_rtt <= kDirectMaxRtt &&
-            min_wire_rtt <= direct_min_rtt_ + kDirectRttHeadroom;
-  if (routed_video) direct_min_rtt_ = std::min(direct_min_rtt_, min_wire_rtt);
+      : routed_video && routed_min_rtt_.IsFinite() &&
+            min_wire_rtt <= kRoutedMaxRtt &&
+            min_wire_rtt <= routed_min_rtt_ + kRoutedRttHeadroom;
+  if (routed_video) routed_min_rtt_ = std::min(routed_min_rtt_, min_wire_rtt);
   const bool clean_feedback = low_delay &&
       feedbacks.size() == report.packet_feedbacks.size() &&
       !loss_tracker_.recent().lost && !bandwidth_estimation_->fraction_loss() &&
@@ -486,8 +488,10 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
       !bandwidth_estimation_->IsRttAboveLimit() &&
       encoding_rate_ratio_ >= LanLowLatencyPolicy::kMinEncodingRateRatio &&
       (!current_data_window_ || outstanding_data_ <= *current_data_window_);
-  const bool confirm_alr_backoff = clean_feedback && alr_start_time &&
-      acknowledged_bitrate &&
+  // Only direct paths defer the AIMD cut for sparse desktop traffic.
+  // Qualifying for a recovery probe must not delay overuse backoff on TURN.
+  const bool confirm_alr_backoff =
+      !relay_path_ && clean_feedback && alr_start_time && acknowledged_bitrate &&
       *acknowledged_bitrate < bandwidth_estimation_->target_rate() * 0.5;
   const auto result = delay_based_bwe_->IncomingPacketFeedbackVector(
       report, acknowledged_bitrate, probe_bitrate, alr_start_time.has_value(),
@@ -495,9 +499,9 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
 
   if (!routed_video || !clean_feedback ||
       result.delay_detector_state != BandwidthUsage::kBwNormal) {
-    clean_direct_since_ = Timestamp::MinusInfinity();
-  } else if (!clean_direct_since_.IsFinite()) {
-    clean_direct_since_ = report.feedback_time;
+    clean_routed_since_ = Timestamp::MinusInfinity();
+  } else if (!clean_routed_since_.IsFinite()) {
+    clean_routed_since_ = report.feedback_time;
   }
 
   if (result.updated) {

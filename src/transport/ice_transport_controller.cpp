@@ -4636,6 +4636,7 @@ void IceTransportController::PostUpdates(
               network_estimate.loss_rate_ratio == 0 &&
               network_rtt_ms > 0 &&
               network_rtt_ms <= VideoAdaptationPolicy::kStaticContentMaxRttMs &&
+              controller_ && !controller_->IsOverusing() &&
               !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 &&
               paced_sender_ &&
               paced_sender_->ExpectedQueueTime() <

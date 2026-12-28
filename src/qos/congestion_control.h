@@ -73,7 +73,7 @@ class CongestionControl {
   std::vector<ProbeClusterConfig> ResetConstraints(
       TargetRateConstraints new_constraints);
   void UpdatePacketLoss(Timestamp at_time);
-  void ResetDirectFeedback();
+  void ResetRouteFeedback();
 
  private:
   const RelayQosConfig relay_config_;
@@ -116,8 +116,8 @@ class CongestionControl {
   TimeDelta last_estimated_round_trip_time_ = TimeDelta::PlusInfinity();
   Timestamp last_feedback_time_ = Timestamp::MinusInfinity();
   TimeDelta last_wire_rtt_ = TimeDelta::PlusInfinity();
-  TimeDelta direct_min_rtt_ = TimeDelta::PlusInfinity();
-  Timestamp clean_direct_since_ = Timestamp::MinusInfinity();
+  TimeDelta routed_min_rtt_ = TimeDelta::PlusInfinity();
+  Timestamp clean_routed_since_ = Timestamp::MinusInfinity();
   Timestamp last_video_send_ = Timestamp::MinusInfinity();
 
   bool previously_in_alr_ = false;
