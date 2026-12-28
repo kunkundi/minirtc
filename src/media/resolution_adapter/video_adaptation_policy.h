@@ -191,10 +191,21 @@ public:
            rtt_ms >= kStaticContentCriticalRttMs;
   }
 
+  static bool AllowMeasuredDeltaCadence(bool screen_content,
+      bool maintain_resolution, bool balanced, bool clean_transport) {
+    return screen_content && (maintain_resolution || balanced) && clean_transport;
+  }
+
   static bool IsBandwidthMappingStable(int64_t now_ms,
-                                       int64_t candidate_since_ms) {
+                                       int64_t candidate_since_ms,
+                                       bool quiet_screen_downscale = false) {
+    // Keep the transport congestion controller and its bounded queue operating.
+    // Only defer a spatial change while a quiet, loss-free desktop budget
+    // is being reconfirmed; a persistent lower budget still takes effect.
+    const int64_t confirmation_ms = quiet_screen_downscale ? 4000
+        : kBandwidthMappingStabilityMs;
     return candidate_since_ms > 0 && now_ms >= candidate_since_ms &&
-           now_ms - candidate_since_ms >= kBandwidthMappingStabilityMs;
+           now_ms - candidate_since_ms >= confirmation_ms;
   }
 
   static bool IsBandwidthStartupGraceElapsed(int64_t now_ms,

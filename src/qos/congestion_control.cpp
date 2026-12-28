@@ -204,13 +204,14 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
     const auto pacing = GetPacingRates(msg.at_time);
     LOG_DEBUG("BWE state: target_bps={} ack_bps={} in_alr={} limited_cause={} "
               "settled_lost={} settled_packets={} pacing_bps={} padding_bps={} "
-              "feedback={} lan_direct={}",
+              "feedback={} lan_direct={} wire_rtt_ms={} bwe_rtt_ms={} clean_recovery={} encoding_ratio={}",
               last_loss_based_target_rate_.bps(), ack ? ack->bps() : 0,
               start_time_ms.has_value(),
               last_probe_limited_cause_ ? static_cast<int>(*last_probe_limited_cause_) : -1,
               loss.lost, loss.packets, pacing.data_rate().bps(),
               pacing.pad_rate().bps(), first_feedback_received_,
-              lan_low_latency_policy_.active());
+              lan_low_latency_policy_.active(), last_wire_rtt_.ms_or(-1),
+              last_estimated_round_trip_time_.ms_or(-1), direct_recovery, encoding_rate_ratio_);
     probe_controller_->LogState(msg.at_time);
   }
 
@@ -467,10 +468,10 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   NetworkControlUpdate update;
 
   // A small delay step on a sparse desktop can make AIMD mistake the idle
-  // send rate for path capacity. On routed P2P require a recent RTT baseline
+  // send rate for path capacity. On routed P2P or TURN require a recent RTT baseline
   // and little queue growth. This does not enable LAN pacing on public paths.
   const bool routed_video =
-      !relay_path_ && !host_direct_path_ && report.feedback_time >= last_video_send_ &&
+      !host_direct_path_ && report.feedback_time >= last_video_send_ &&
       report.feedback_time - last_video_send_ < kDirectFeedbackTimeout;
   const bool low_delay = host_direct_path_
       ? min_wire_rtt <= LanLowLatencyPolicy::kExitMaxRtt

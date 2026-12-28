@@ -9,6 +9,7 @@
  */
 
 #include "probe_controller.h"
+#include "clean_recovery_policy.h"
 
 #include <algorithm>
 #include <cassert>
@@ -580,22 +581,29 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
   }
   auto recovery = RecoverProbing(at_time);
   if (!recovery.empty()) return recovery;
-  // After a large cut even a few desktop frames can fill the reduced
-  // budget. ALR probes then stop and additive recovery can take minutes.
-  // Test one step at the ordinary ALR interval on clean routed video only.
-  // As with ALR, only a measured result can raise the estimate.
-  const bool retry_direct =
-      direct_recovery && !relay_path_ && video_started_ &&
-      !alr_start_time_ && estimated_bitrate_ < start_bitrate_ &&
-      (max_total_allocated_bitrate_.IsZero() ||
-       estimated_bitrate_ < max_total_allocated_bitrate_) &&
-      at_time - time_last_probing_initiated_ >= config_.alr_probing_interval &&
-      bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited;
-  if (TimeForAlrProbe(at_time) || retry_direct) {
+  // Rapidly re-measure one step on a clean routed path after a rate collapse.
+  // Retain every existing loss/delay/risk gate in InitiateProbing. A probe
+  // result, not the previous rate or lack of loss alone, may raise the BWE.
+  const auto clean_target = CleanRecoveryProbeBps({
+      direct_recovery, relay_path_, video_started_, alr_start_time_.has_value(),
+      bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited,
+      IsRecoveringProbeRisk(), estimated_bitrate_.bps_or(0), start_bitrate_.bps_or(0),
+      bitrate_before_last_large_drop_.bps_or(0),
+      (at_time - time_of_last_large_drop_).ms_or(60001),
+      max_total_allocated_bitrate_.bps_or(0),
+      (at_time - time_last_probing_initiated_).ms_or(0)});
+  if (clean_target > estimated_bitrate_.bps()) {
+    auto measured = InitiateProbing(at_time,
+        {DataRate::BitsPerSec(clean_target)}, false);
+    if (!measured.empty()) {
+      LOG_INFO("Clean recovery probe: current_bps={} target_bps={} relay={}",
+               estimated_bitrate_.bps(), clean_target, relay_path_);
+      return measured;
+    }
+  }
+  if (TimeForAlrProbe(at_time)) {
     return InitiateProbing(
-        at_time,
-        std::vector<DataRate>{estimated_bitrate_ * config_.alr_probe_scale},
-        /*probe_further=*/!retry_direct);
+        at_time, {estimated_bitrate_ * config_.alr_probe_scale}, true);
   }
   // A normal-state transition can arrive just before the cooldown expires.
   // Keep that one recovery opportunity within GCC's original five-second
@@ -831,7 +839,7 @@ void ProbeController::LogState(Timestamp at_time) const {
             initial_retry_deadline_.IsFinite()
                 ? std::max<int64_t>(0, (initial_retry_deadline_ - at_time).ms())
                 : 0,
-            max_total_allocated_bitrate_.bps(),
+            max_total_allocated_bitrate_.bps_or(0),
             failed_probe_ceiling_.IsFinite() &&
                     (at_time < failed_probe_ceiling_expires_ || IsRecoveringProbeRisk())
                 ? failed_probe_ceiling_.bps() : 0,

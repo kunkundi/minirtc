@@ -500,3 +500,16 @@ target("turn_relay_probe")
     add_files("tests/ice/turn_relay_probe.cpp")
     add_includedirs("src/api")
     add_packages("libnice")
+
+-- Standalone desktop QoS policy regression tests; no connection or device needed.
+target("clean_recovery_policy_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/clean_recovery_policy_test.cpp")
+    add_includedirs("src")
+
+target("balanced_qos_policy_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/balanced_qos_policy_test.cpp")
+    add_includedirs("src")
