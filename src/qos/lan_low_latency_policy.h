@@ -143,7 +143,7 @@ class LanLowLatencyPolicy {
   // - IPv4: both in RFC 1918 private, link-local (169.254/16), or loopback
   //   (excludes public IPv4 and 100.64/10 CGNAT/overlay ranges).
   // - IPv6: both IPv4-mapped LAN, both local-scope (::1, fe80::/10, fc00::/7),
-  //   or both global unicast (2000::/3) sharing the same /64 LAN prefix.
+  //   or unicast addresses sharing a nonzero /64, even outside 2000::/3.
   static bool IsLanAddressPair(std::string_view local_ip,
                                std::string_view remote_ip) {
     local_ip = StripHostDecorations(local_ip);
@@ -320,10 +320,6 @@ class LanLowLatencyPolicy {
     return false;
   }
 
-  static bool IsGlobalUnicastIpv6(const std::array<uint8_t, 16>& ip) {
-    return (ip[0] & 0xE0) == 0x20;
-  }
-
   static bool IsLanIpv6Pair(const std::array<uint8_t, 16>& local,
                             const std::array<uint8_t, 16>& remote) {
     if (IsIpv4MappedIpv6(local) && IsIpv4MappedIpv6(remote)) {
@@ -336,10 +332,13 @@ class LanLowLatencyPolicy {
     if (IsLocalScopeIpv6(local) && IsLocalScopeIpv6(remote)) {
       return true;
     }
-    if (IsGlobalUnicastIpv6(local) && IsGlobalUnicastIpv6(remote)) {
-      return std::equal(local.begin(), local.begin() + 8, remote.begin());
-    }
-    return false;
+    // Exclude multicast and ::/64 from the prefix match. The latter includes
+    // ::, ::1 and IPv4-mapped addresses, which must not bypass the rules above.
+    const auto prefix_end = local.begin() + 8;
+    return local[0] != 0xFF &&
+           std::equal(local.begin(), prefix_end, remote.begin()) &&
+           std::any_of(local.begin(), prefix_end,
+                       [](uint8_t byte) { return byte != 0; });
   }
 
   bool active_ = false;
