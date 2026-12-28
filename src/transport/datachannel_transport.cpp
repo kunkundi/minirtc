@@ -143,16 +143,17 @@ int DataChannelTransport::UpdateVideoSettings(
               preference == MiniRtcVideoDegradationPreferenceMaintainResolution
                   ? 1000
                   : 250);
+          const int admission_fps = adapter.MaxAdmissionFrameRate();
           for (auto& [stream, codec] : encoders) {
             stream->codec_.swap(codec);
             stream->applied_bitrate_ = stream->requested_frame_rate_ = 0;
             stream->network_frame_rate_ = 0;
-            stream->adapted_frame_rate_ = frame_rate;
+            stream->adapted_frame_rate_ = admission_fps;
             stream->adapted_width_ = stream->adapted_height_ = 0;
             std::lock_guard admission_lock(stream->video_admission_mutex_);
             stream->video_frame_cadence_ = VideoFrameCadence();
           }
-          self->video_frame_rate_limit_ = frame_rate;
+          self->video_frame_rate_limit_ = admission_fps;
           lock.unlock();
           self->RequestAllVideoKeyFrames();
           // Release replaced encoders outside the stream lock.

@@ -189,21 +189,27 @@ int ResolutionAdapter::ScreenMotionBudget(double recommended_kbps_60, int pixels
       recommended_kbps_60 * video_bitrate::ScreenScale(fps) * weight));
 }
 
+int ResolutionAdapter::MaxAdmissionFrameRate() const {
+  if (video_content_type_ == MiniRtcVideoContentTypeScreenContent &&
+      video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced) {
+    return std::min(video_frame_rate_, VideoAdaptationPolicy::kBalancedFrameRate);
+  }
+  return video_frame_rate_;
+}
+
 int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
                                           int previous_fps,
                                           int affordable_delta_fps) const {
+  // Balanced spends spare bandwidth on picture detail, even for tiny deltas.
   if (video_content_type_ != MiniRtcVideoContentTypeScreenContent ||
-      video_degradation_preference_ == MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
+      video_degradation_preference_ != MiniRtcVideoDegradationPreferenceMaintainResolution ||
       width <= 0 || height <= 0) {
-    return video_frame_rate_;
+    return MaxAdmissionFrameRate();
   }
   const int pixels = video_bitrate::EffectivePixels(video_quality_, width, height);
   const double recommended_kbps =
       video_bitrate::ScreenRates(pixels, 60).recommended_bps / 1000.0;
-  const double fraction = IsHighDetailBalancedHevc() ? 1.0 : kStartRatio;
-  const int floor = std::min(video_frame_rate_,
-      video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced
-          ? VideoAdaptationPolicy::kBalancedFrameRate : 5);
+  const int floor = std::min(video_frame_rate_, 5);
   // Small desktop updates can sustain 60 fps well below the full-motion
   // budget. Higher refresh rates still require the normal motion budget.
   const int delta_fps = std::min(affordable_delta_fps, 60);
@@ -212,7 +218,8 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
     const int fps = std::min(rung, video_frame_rate_);
     if (fps > floor) {
       // Require the full budget to move up. Allow 10% jitter before moving down.
-      const double threshold = fraction * ScreenMotionBudget(recommended_kbps, pixels, fps);
+      const double threshold =
+          kStartRatio * ScreenMotionBudget(recommended_kbps, pixels, fps);
       if (fps > delta_fps &&
           media_bps < threshold * (fps <= previous_fps ? 0.9 : 1.0)) break;
       accepted = fps;
@@ -286,12 +293,7 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
     return -1;
   }
 
-  const bool balanced_screen = video_content_type_ == MiniRtcVideoContentTypeScreenContent &&
-      video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced;
-  // Balanced restores pixels at its cadence floor, then spends surplus on FPS.
-  auto limits = GetBitrateLimits(balanced_screen
-      ? std::min(video_frame_rate_, VideoAdaptationPolicy::kBalancedFrameRate)
-      : video_frame_rate_);
+  auto limits = GetBitrateLimits(MaxAdmissionFrameRate());
   if (limits.empty()) {
     *target_width = -1;
     *target_height = -1;

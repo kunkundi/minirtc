@@ -965,7 +965,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     const auto& startup = context->startup;
     const int64_t now_ms = clock_->CurrentTimeMs();
     if (now_ms < startup.guard_until_ms) return 0;
-    int admission_fps = context->admission_frame_rate.value_or(media_config_.max_frame_rate);
+    int admission_fps = context->admission_frame_rate.value_or(
+        resolution_adapter_->MaxAdmissionFrameRate());
     if (startup.retry) {
       // Do not delay a receiver-requested startup retry at low cadence.
       admission_fps = std::min(media_config_.max_frame_rate, 30);
@@ -1347,15 +1348,14 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         context->video_rate_control.OnEncoderInput(input_time_ms);
         // Publish a new budget ceiling before its first encode, including an
         // IDR. Waiting for a measured cadence leaves rate control at the old FPS.
+        const int max_fps = self->resolution_adapter_->MaxAdmissionFrameRate();
         input_frame_rate = context->encoder_input_cadence.Observe(
-            input_time_ms, self->media_config_.max_frame_rate,
-            context->admission_frame_rate);
+            input_time_ms, max_fps, context->admission_frame_rate);
         // A 1 fps idle measurement gives VideoToolbox a full second of bits
         // per picture when motion resumes. The resulting drops can keep the
         // measured rate low even as capture returns to full speed.
         if (input_frame_rate && use_admission_rate) {
-          input_frame_rate = context->admission_frame_rate.value_or(
-              self->media_config_.max_frame_rate);
+          input_frame_rate = context->admission_frame_rate.value_or(max_fps);
         }
       }
       // Already on the encode queue. Feed cadence even when bitrate stayed
@@ -1485,7 +1485,8 @@ void IceTransportController::EncodeDesktopDetail(
   // Reserve at most one estimated 15 fps delta per attempt. Without a
   // whole-frame QP, allow only one attempt and ignore tiny keepalives.
   const int budget = context->desired_target_bitrate.value_or(0);
-  const int fps = context->admission_frame_rate.value_or(media_config_.max_frame_rate);
+  const int fps = context->admission_frame_rate.value_or(
+      resolution_adapter_->MaxAdmissionFrameRate());
   if (fps < 10 || budget <= 0 || !detail.bytes ||
       detail.bytes > static_cast<size_t>(budget / (8 * 15)) ||
       context->video_rate_control.encoded_bitrate_bps(now_ms) +
@@ -1638,7 +1639,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   if (it == stream_senders_.end() || !it->second) return;
   std::shared_ptr<StreamContext> context = it->second;
   if (context->video_settings_generation != settings_generation) return;
-  const int admission_fps = context->admission_frame_rate.value_or(media_config_.max_frame_rate);
+  const int admission_fps = context->admission_frame_rate.value_or(
+      resolution_adapter_->MaxAdmissionFrameRate());
   const bool maintain_frame_rate =
       media_config_.video_degradation_preference ==
       MiniRtcVideoDegradationPreferenceMaintainFrameRate;
@@ -5129,9 +5131,8 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
           !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 && paced_sender_ &&
           paced_sender_->ExpectedQueueTime() < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
           paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs);
-      // Balanced desktops can also make use of measured tiny delta frames.
-      // The estimator reserves headroom, charges actual keyframes and stops
-      // boosting immediately when deltas grow, stale data or frame drops occur.
+      // Keep the measured delta capacity for diagnostics. Only resolution
+      // priority can use it to increase admission above the balanced limit.
       if (VideoAdaptationPolicy::AllowMeasuredDeltaCadence(
               media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent,
               media_config_.video_degradation_preference ==
