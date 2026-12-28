@@ -460,14 +460,20 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     const bool has_vendor = SUCCEEDED(activation->GetString(
         MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, vendor, ARRAYSIZE(vendor), nullptr));
     const bool is_quick_sync = has_vendor && _wcsicmp(vendor, L"VEN_8086") == 0;
+    const bool is_amd = capture_vendor_ == kAmdAdapterVendorId ||
+                        (has_vendor && _wcsicmp(vendor, L"VEN_1002") == 0);
     const bool screen_content =
         config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
+    const bool amd_quality_hevc = is_amd && screen_content && codec_ == VideoCodecType::H265 &&
+        config_.video_degradation_preference == MiniRtcVideoDegradationPreferenceMaintainResolution;
     quick_sync_desktop_ = is_quick_sync && screen_content &&
         (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265);
     // Avoid dynamic HRD limits on Intel. They can truncate AVC or reject
     // an entire HEVC picture. HEVC uses a static allowance below.
+    // AMD HEVC can latch the small startup buffer even as MeanBitRate
+    // increases. Leave buffer sizing to the driver for resolution priority.
     buffer_control_requested_ = configure_buffer && buffer_duration_ms_ > 0 &&
-        screen_content && !quick_sync_desktop_;
+        screen_content && !quick_sync_desktop_ && !amd_quality_hevc;
     if (!buffer_control_requested_) burst_control_.Reset(0);
     HRESULT hr = activation->ActivateObject(IID_PPV_ARGS(&encoder_));
     if (FAILED(hr)) return hr;
@@ -530,7 +536,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     SetUint(api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     SetUint(api_.Get(), CODECAPI_AVEncMPVGOPSize, config_.key_frame_interval);
     ULONG quality_vs_speed = 0;
-    if (applied_tuning && quick_sync_desktop_) {
+    if (applied_tuning && (quick_sync_desktop_ || amd_quality_hevc)) {
       switch (config_.video_degradation_preference) {
         case MiniRtcVideoDegradationPreferenceMaintainResolution:
           quality_vs_speed = 70;
@@ -646,8 +652,6 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (FAILED(hr)) return hr;
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     if (FAILED(hr)) return hr;
-    const bool is_amd = capture_vendor_ == kAmdAdapterVendorId ||
-                        (has_vendor && _wcsicmp(vendor, L"VEN_1002") == 0);
     if (!event_reader_ && is_amd) {
       output_poll_timer_.Attach(CreateWaitableTimerExW(
           nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,

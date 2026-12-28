@@ -354,6 +354,14 @@ class WindowsCaptureEncoder final : public MediaCodec {
     const auto* frame = raw.NativeFrame();
     if (w < 2 || h < 2) return;
     if (!frame || frame->type != MiniRtcNativeVideoFrameD3D11Nv12) {
+      // Both AMD HEVC backends can upload CPU NV12. Cursor composition can
+      // follow a long idle interval, and reopening HEVC here forces a fresh
+      // IDR on every transition. Still fall back on a real encode failure or
+      // switch adapters when a texture from a different device arrives.
+      if ((!frame || frame->type == MiniRtcNativeVideoFrameCpuNv12) &&
+          using_capture_adapter_ && observed_vendor_ == kAmdAdapterVendorId &&
+          codec_ == VideoCodecType::H265 &&
+          config_.video_content_type == MiniRtcVideoContentTypeScreenContent) return;
       // Keep the hardware encoder for short cursor-composition gaps. A sustained switch to
       // WGC/GDI or a CPU-only output should return to normal backend selection.
       if (using_capture_adapter_ &&

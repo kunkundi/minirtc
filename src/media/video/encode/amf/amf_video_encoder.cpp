@@ -241,6 +241,11 @@ class AmfVideoEncoder final : public MediaCodec {
     surface->SetDuration(timing.duration_100ns);
     const bool key_requested = force_idr_ || frame_number_ % config_.key_frame_interval == 0;
     if (key_requested && !RequestKeyFrame(surface)) return FailEncoder("keyframe request failed");
+    // Request whole-picture QP for the existing budgeted desktop detail
+    // refresh. Older drivers may accept the request but omit the result.
+    const bool request_qp = !key_requested && PrioritizesHevcDetail() &&
+        config_.UseDesktopRealtimeRateControl() &&
+        surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_STATISTICS_FEEDBACK, true) == AMF_OK;
     if (component_->SubmitInput(surface) != AMF_OK) return FailEncoder("input submission failed");
     amf::AMFDataPtr data;
     const auto deadline = Clock::now() + std::chrono::milliseconds(250);
@@ -269,6 +274,11 @@ class AmfVideoEncoder final : public MediaCodec {
     if (codec_ == VideoCodecType::H264) {
       h264_parser_.ParseBitstream(bytes, buffer->GetSize());
       if (const auto qp = h264_parser_.GetLastSliceQp()) encoded.SetQp(*qp, 0, 51, false);
+    } else if (request_qp) {
+      amf_int64 qp = -1;
+      if (buffer->GetProperty(AMF_VIDEO_ENCODER_HEVC_STATISTIC_AVERAGE_QP, &qp) == AMF_OK &&
+          qp >= 0 && qp <= 51)
+        encoded.SetQp(static_cast<int>(qp), 0, 51, true);
     }
     consecutive_failures_ = 0;
     force_idr_ = false;
@@ -342,7 +352,25 @@ class AmfVideoEncoder final : public MediaCodec {
     return FitVideoResolution(width, height, 0, 0, resolution_limits_, 8192 * 8192);
   }
 
+  bool PrioritizesHevcDetail() const {
+    return codec_ == VideoCodecType::H265 &&
+           config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
+           config_.video_degradation_preference ==
+               MiniRtcVideoDegradationPreferenceMaintainResolution;
+  }
+
   bool Configure(int width, int height, bool fit_initial_size = false) {
+    bool preset_applied = false;
+    if (ConfigureComponent(width, height, fit_initial_size, &preset_applied)) return true;
+    // Some drivers accept the quality preset but cannot start it at the
+    // requested size/rate. Retry once with the original usage defaults.
+    if (!preset_applied) return false;
+    LOG_WARN("AMD AMF HEVC could not start with the quality preset at {}x{}; retrying with defaults",
+             width, height);
+    return ConfigureComponent(width, height, fit_initial_size, nullptr);
+  }
+
+  bool ConfigureComponent(int width, int height, bool fit_initial_size, bool* preset_applied) {
     if (!context_ || width < 2 || height < 2 || config_.key_frame_interval <= 0 ||
         config_.max_frame_rate <= 0 || config_.max_frame_rate > 240) return false;
     ResetComponent();
@@ -372,6 +400,10 @@ class AmfVideoEncoder final : public MediaCodec {
       return false;
     const int fps = config_.av1_level.FrameRate(width, height, config_.max_frame_rate);
     const int bitrate = ClampEncoderTargetBitrate(config_.init_bitrate, config_.max_bitrate);
+    if (preset_applied && PrioritizesHevcDetail()) {
+      *preset_applied = SetProperty(component, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
+                                    amf_int64(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_QUALITY));
+    }
     // AVC and HEVC document a maximum automatic period of 1000. For longer
     // intervals, Encode() already forces each IDR and inserts its headers.
     const int gop = codec_ != VideoCodecType::AV1 && config_.key_frame_interval > 1000
