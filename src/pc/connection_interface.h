@@ -9,10 +9,13 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "direct_ice_policy.h"
 #include "bitrate_limits.h"
@@ -61,7 +64,11 @@ inline bool ConnectionIceConfigFresh(const ConnectionInfo& info) {
              : info.ice_config && info.ice_config->Fresh();
 }
 
+struct VideoUpdateCallbacks;
+class VideoNegotiation;
+
 struct ConnectionCallbacks {
+  std::shared_ptr<VideoUpdateCallbacks> video_updates;
   MiniRtcOnReceiveVideoFrame on_receive_video_frame;
   MiniRtcOnReceiveBuffer on_receive_audio_buffer;
   MiniRtcOnReceiveBuffer on_receive_data_buffer;
@@ -84,6 +91,7 @@ struct IceWorkMsg {
     Answer,
     NewCandidate,
     NewCandidateMid,
+    VideoUpdate,
     RetryWithTurn
   };
 
@@ -93,16 +101,32 @@ struct IceWorkMsg {
   std::string transmission_id;
   std::string remote_user_id;
   std::string new_candidate;
-  std::string candidate_ufrag;
+  std::string ice_ufrag;
   std::string candidate;
   std::string mid;
   std::string remote_sdp;
+  // Initial capabilities on Offer/Answer or the update body on VideoUpdate.
+  nlohmann::json video_update;
+
+  bool ReadVideoUpdate(const nlohmann::json& signal) {
+    const auto tag = signal.find("ufrag");
+    const auto body = signal.find("update");
+    if (tag == signal.end() || !tag->is_string() || tag->get_ref<const std::string&>().empty() ||
+        tag->get_ref<const std::string&>().size() > 256 ||
+        body == signal.end() || !body->is_object()) return false;
+    type = VideoUpdate;
+    ice_ufrag = tag->get<std::string>();
+    video_update = *body;
+    return true;
+  }
 };
 
 class ConnectionInterface {
  public:
   // Set once before Init. Invoked only after verifying this transport is current.
   std::function<void(MiniRtcSessionEvent)> observe_session;
+  // Bound on Ready under the peer's connection map lock. The transport owns it.
+  std::weak_ptr<VideoNegotiation> video_updates;
   ConnectionInterface() {}
   virtual ~ConnectionInterface() {}
 

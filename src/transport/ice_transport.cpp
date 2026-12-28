@@ -1051,6 +1051,7 @@ bool IceTransport::HandleExtendedReport(const RtcpCommonHeader& block) {
 
 int IceTransport::DestroyIceTransmission() {
   LOG_INFO("Destroy ICE transmission");
+  if (ice_transport_controller_) ice_transport_controller_->StopVideoUpdates();
   is_closed_ = true;
   {
     std::lock_guard<std::mutex> lock(local_candidate_mutex_);
@@ -1104,7 +1105,7 @@ int IceTransport::GatherCandidates() {
   return ret;
 }
 
-int IceTransport::SetRemoteSdp(const std::string& remote_sdp) {
+int IceTransport::SetRemoteSdp(const std::string& remote_sdp, const json& video_update) {
   const std::string remote_ufrag = GetIceUsername(remote_sdp);
   if (remote_ufrag.empty()) {
     LOG_ERROR("Remote SDP has no ICE username fragment");
@@ -1133,11 +1134,17 @@ int IceTransport::SetRemoteSdp(const std::string& remote_sdp) {
     ice_transport_controller_->UseDataOnly();
     LOG_INFO("Negotiated data-only transport");
   }
+  update_remote_ = video_updates_ && video_update.is_object() &&
+                   video_update.contains("version") && video_update["version"] == 1;
   std::string media_stream_sdp = GetRemoteCapabilities(remote_sdp);
   if (media_stream_sdp.empty()) {
     LOG_ERROR("Set remote sdp failed due to negotiation failed");
     return -1;
   }
+  update_remote_receives_ = update_remote_ &&
+      ((video_update.contains("receive") && video_update["receive"] == true) ||
+       (!offer_peer_ && negotiated_video_pt_ == rtp::H264 &&
+        video_update.contains("receive_h264") && video_update["receive_h264"] == true));
 
   // Capability extraction keeps only the video section, while the extension
   // can occur in any section of the full offer/answer.
@@ -1276,6 +1283,7 @@ int IceTransport::SendOffer() {
                   {"user_id", user_id_},
                   {"remote_user_id", remote_user_id_},
                   {"sdp", local_sdp_.c_str()}};
+  AddVideoUpdateCapability(message);
   LOG_DEBUG("Generated offer SDP: {} bytes", local_sdp_.size());
   if (ice_ws_transport_) {
     if (ice_ws_transport_->Send(message.dump()) != 0) return -1;
@@ -1317,6 +1325,7 @@ int IceTransport::SendAnswer() {
                   {"user_id", user_id_},
                   {"remote_user_id", remote_user_id_},
                   {"sdp", local_sdp_.c_str()}};
+  AddVideoUpdateCapability(message);
   LOG_DEBUG("Generated answer SDP: {} bytes", local_sdp_.size());
   if (ice_ws_transport_) {
     ice_ws_transport_->Send(message.dump());
@@ -1619,6 +1628,32 @@ void IceTransport::ParseSsrcFromSdpAndRemove(
   }
 
   sdp_block = new_sdp_block.str();
+}
+
+bool IceTransport::CanReceiveVideoUpdates() const {
+  return on_receive_video_ || (on_receive_encoded_video_ && negotiated_video_pt_ == rtp::H264);
+}
+
+void IceTransport::AddVideoUpdateCapability(json& message) {
+  if (!video_updates_ || data_only_ || !enable_srtp_ || (!offer_peer_ && !update_remote_)) return;
+  message["video_update"] = {{"version", 1}, {"receive", CanReceiveVideoUpdates()}};
+  // An offer has no selected codec yet. The encoded callback only accepts H.264.
+  if (offer_peer_ && !on_receive_video_ && on_receive_encoded_video_)
+    message["video_update"]["receive_h264"] = true;
+}
+
+void IceTransport::StartVideoUpdates() {
+  if (!video_updates_ || !ice_transport_controller_ || updates_started_.exchange(true)) return;
+  auto signal = MakeVideoSignal(ice_ws_transport_, transmission_id_, user_id_, remote_user_id_,
+                                local_ice_username_);
+  ice_transport_controller_->StartVideoUpdates(video_updates_, std::move(signal),
+                                               update_remote_receives_,
+                                               update_remote_ && CanReceiveVideoUpdates());
+}
+
+void IceTransport::ReceiveVideoUpdate(const std::string& ufrag, const json& message) {
+  if (update_remote_ && ice_transport_controller_ && ufrag == remote_ice_username_)
+    ice_transport_controller_->ReceiveVideoUpdate(message);
 }
 
 void IceTransport::AppendAudioDataSrtpCapability() {

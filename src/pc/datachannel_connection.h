@@ -54,7 +54,7 @@ class DataChannelConnection : public ConnectionInterface {
       std::weak_ptr<SignalSender> wws, bool offer_peer,
       std::string transmission_id, std::string remote_user_id);
 
-  std::shared_ptr<Stream> AddVideo(
+  static std::shared_ptr<Stream> AddVideo(
       const std::shared_ptr<::rtc::PeerConnection> peer_connection,
       const uint32_t ssrc, const std::string cname, const std::string msid,
       MiniRtcVideoCodec preferred_codec,

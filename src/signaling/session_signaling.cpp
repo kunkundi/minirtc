@@ -306,7 +306,8 @@ bool SessionSignaling::Receive(const Json& message, const std::string& wire) try
   } else if (type == "offer") {
     if (!callbacks_.route) Admit(message, true);
   } else if (callbacks_.route &&
-             (type == "answer" || type == "new_candidate" || type == "new_candidate_mid")) {
+             (type == "answer" || type == "video_update" || type == "new_candidate" ||
+              type == "new_candidate_mid")) {
     Forward(message, wire);
   } else if (type == "turn_credentials") {
     std::lock_guard lock(mutex_);
@@ -453,7 +454,7 @@ void SessionSignaling::Admit(const Json& message, bool offer) {
         ? "" : pending->second.at("token").get<std::string>()});
     if (deliveries_.size() > 256) deliveries_.pop_front();
   }
-  SessionNegotiation setup{remote, tx, {}, {}};
+  SessionNegotiation setup{remote, tx, {}, {}, {}};
   if (offer) {
     if (tracked_join_.id &&
         (tracked_join_.target != tx || !tracked_join_.AcceptsOffer(remote) ||
@@ -466,6 +467,7 @@ void SessionSignaling::Admit(const Json& message, bool offer) {
       return;
     }
     setup.offer = message["sdp"].get<std::string>();
+    if (message.contains("video_update")) setup.video_update = message["video_update"];
   }
   if (message.contains("ice"))
     setup.ice = message["ice"];

@@ -11,7 +11,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <nlohmann/json_fwd.hpp>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -31,6 +33,7 @@
 #include "video_frame_cadence.h"
 #include "web/web_media_handler.h"
 #include "web_video_limits.h"
+#include "video_negotiation.h"
 
 namespace minirtc {
 
@@ -119,6 +122,12 @@ class DataChannelTransport
   void AddDataStream(std::string stream_id,
                      std::shared_ptr<::rtc::DataChannel> stream);
 
+  using TrackFactory = std::function<std::shared_ptr<Stream>(
+      const std::string& mid, const std::string& stream_id)>;
+  nlohmann::json EnableVideoUpdates(const std::shared_ptr<VideoUpdateCallbacks>& callbacks,
+                                    bool hardware, TrackFactory make_track, VideoSignal signal);
+  void StartVideoUpdates(bool receive);
+  void ReceiveVideoUpdate(const std::string& ufrag, const nlohmann::json& message);
   void ConfigureVideoFromAnswer(const ::rtc::Description& answer,
                                 bool hardware_acceleration);
 
@@ -136,6 +145,15 @@ class DataChannelTransport
                            const ::rtc::Candidate& remote);
 
  private:
+  VideoManifest WebStreams();
+  void PruneWebStreams(const std::set<std::string>* active = nullptr);
+  nlohmann::json WebOffer(uint64_t tx, VideoManifest& target, const TrackFactory& make_track);
+  bool ApplyWebAnswer(const std::string& sdp, VideoManifest& accepted, bool hardware);
+  void FinishWebUpdate(bool commit);
+  std::shared_ptr<VideoNegotiation> updates_;
+  // Keep inactive media sections reusable without retaining codecs or QoS state.
+  std::map<std::string, std::shared_ptr<::rtc::Track>> inactive_video_;
+  std::map<std::string, ::rtc::Description::Media> web_removals_;
   std::unordered_map<std::string, std::shared_ptr<Stream>> video_streams_;
   std::unordered_map<std::string, std::shared_ptr<Stream>> audio_streams_;
   std::unordered_map<std::string, std::shared_ptr<::rtc::DataChannel>>

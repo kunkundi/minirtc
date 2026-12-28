@@ -30,6 +30,7 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
   void Stop();
   void RegisterStream(
       uint32_t ssrc, std::shared_ptr<::rtc::RtcpSrReporter> reporter = nullptr);
+  void UnregisterStream(uint32_t ssrc);
   bool CanEncode(uint32_t ssrc, bool force_keyframe = false);
   void RequestRefresh(uint32_t ssrc);
   void SetFrameDeadline(int deadline_ms);

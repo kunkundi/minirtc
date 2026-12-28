@@ -46,6 +46,7 @@ struct SessionNegotiation {
   nlohmann::json ice;
   // Empty for an incoming admission that needs us to generate the offer.
   std::optional<std::string> offer;
+  nlohmann::json video_update;
 };
 
 class SessionSignaling : public std::enable_shared_from_this<SessionSignaling> {

@@ -14,6 +14,7 @@
 #include "ice_agent.h"
 #include "log.h"
 #include "minirtc.h"
+#include "video_negotiation.h"
 #include "native_video_frame.h"
 #include "network_proxy.h"
 #include "ws_client.h"
@@ -100,6 +101,10 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
   InitLogger(*directory ? directory : "logs");
 
   auto peer_ptr = std::make_unique<MiniRtcPeerPtr>();
+  if (params->enable_renegotiation) {
+    peer_ptr->pc_params.enable_renegotiation = true;
+    peer_ptr->pc_params.on_renegotiation = params->on_renegotiation;
+  }
   peer_ptr->pc_params.use_cfg_file = params->use_cfg_file;
   if (params->use_cfg_file) {
     peer_ptr->pc_params.cfg_path = params->cfg_path;
@@ -622,4 +627,38 @@ int MiniRtcReconnectSignal(MiniRtcPeerPtr* peer_ptr) {
     return -1;
   }
   return peer_ptr->peer_connection->ForceSignalReconnect();
+}
+
+namespace {
+template <typename Operation>
+int WithVideoUpdates(MiniRtcPeerPtr* peer, const char* remote_id, size_t size,
+                     Operation operation) noexcept {
+  if (!peer || !peer->peer_connection || !remote_id || !size) return -1;
+  if (!peer->pc_params.on_renegotiation) return -1;
+  try {
+    auto updates = peer->peer_connection->VideoUpdates(std::string(remote_id, size));
+    return updates ? operation(*updates) : -1;
+  } catch (...) {
+    return MiniRtcRenegotiationRetry;
+  }
+}
+}  // namespace
+
+int MiniRtcAddVideoStreamToPeer(MiniRtcPeerPtr* peer, const char* remote_id, size_t size,
+                                const char* stream) {
+  if (!stream || !*stream) return -1;
+  return WithVideoUpdates(peer, remote_id, size,
+                          [stream](VideoNegotiation& video) { return video.Edit(stream, true); });
+}
+
+int MiniRtcRemoveVideoStreamFromPeer(MiniRtcPeerPtr* peer, const char* remote_id, size_t size,
+                                     const char* stream) {
+  if (!stream || !*stream) return -1;
+  return WithVideoUpdates(peer, remote_id, size,
+                          [stream](VideoNegotiation& video) { return video.Edit(stream, false); });
+}
+
+int MiniRtcRenegotiate(MiniRtcPeerPtr* peer, const char* remote_id, size_t size) {
+  return WithVideoUpdates(peer, remote_id, size,
+                          [](VideoNegotiation& video) { return video.Renegotiate(); });
 }

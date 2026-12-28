@@ -209,6 +209,27 @@ MINIRTC_API int MiniRtcDisconnectPeerConnection(
  */
 MINIRTC_API int MiniRtcAddVideoStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id);
 
+/**
+ * Edit the desired outgoing video streams of the current connection to remote_id.
+ * Updates use the session's signal sender. Direct integrations must continue
+ * forwarding video_update messages after the initial offer and answer.
+ * Use the exact ID and byte count from Ready, without a trailing NUL. A reconnect
+ * can reuse the ID. Discard queued edits on disconnect.
+ *
+ * Add and Remove copy the stream name and return 0 for a successful edit,
+ * including an existing addition or removal. Only Renegotiate sends an offer.
+ * It returns 0 for an asynchronous request or MiniRtcRenegotiationNoChanges (1)
+ * with no callback if the set is unchanged. Applied reports the actual streams.
+ * All three return MiniRtcRenegotiationRetry (-2) for a temporary failure or
+ * -1 for other errors. A refused offer preserves the latest edits.
+ */
+MINIRTC_API int MiniRtcAddVideoStreamToPeer(MiniRtcPeerPtr* peer, const char* remote_id,
+                                            size_t remote_id_size, const char* stream_id);
+MINIRTC_API int MiniRtcRemoveVideoStreamFromPeer(MiniRtcPeerPtr* peer, const char* remote_id,
+                                                 size_t remote_id_size, const char* stream_id);
+MINIRTC_API int MiniRtcRenegotiate(MiniRtcPeerPtr* peer, const char* remote_id,
+                                    size_t remote_id_size);
+
 /// Register an outgoing audio stream with the legacy Speech profile.
 /// Naming, timing, ownership, and return values follow MiniRtcAddVideoStream.
 MINIRTC_API int MiniRtcAddAudioStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id);

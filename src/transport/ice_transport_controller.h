@@ -41,6 +41,7 @@
 #include "rtp_fec.h"
 #include "srtp_engine.h"
 #include "task_queue.h"
+#include "video_negotiation.h"
 #include "task_queue_lock_free.h"
 #include "transport_feedback_adapter.h"
 #include "video_channel_receive.h"
@@ -112,6 +113,10 @@ class IceTransportController
   bool IsSrtpActive() const { return dtls_ready_.load(); }
   void PopulateVideoCodecStats(MiniRtcNetTrafficStats& stats);
 
+  void StartVideoUpdates(const std::shared_ptr<VideoUpdateCallbacks>&,
+                         VideoSignal signal, bool send, bool receive);
+  void ReceiveVideoUpdate(const nlohmann::json& message);
+  void StopVideoUpdates();
   uint32_t AddVideoSendChannel(const std::string& channel_name);
   uint32_t GetVideoRtxSsrc(const std::string& channel_name);
   uint32_t AddAudioSendChannel(const std::string& channel_name,
@@ -307,6 +312,8 @@ class IceTransportController
 
   class StreamContext {
    public:
+    std::atomic<bool> retired{false};
+    std::shared_ptr<void> video_reservation;
     std::string name;
     std::optional<uint32_t> ssrc;
     std::optional<uint32_t> rtx_ssrc;
@@ -690,6 +697,25 @@ class IceTransportController
                      const EncodedFrame& encoded_frame,
                      uint64_t settings_generation);
 
+  using ChannelTable = std::map<std::string, std::shared_ptr<StreamContext>>;
+  using SrtpTable = std::map<uint32_t, std::shared_ptr<SrtpEngine::SrtpSession>>;
+  struct VideoChange {
+    ChannelTable additions;
+    std::set<std::string> removals;
+    SrtpTable protection;
+    std::map<uint32_t, std::string> routes;
+  };
+  VideoChange pending_send_, pending_receive_;
+  std::shared_ptr<VideoNegotiation> updates_;
+  std::shared_mutex protection_mutex_;
+  rtp::PAYLOAD_TYPE video_pt_ = rtp::UNDEFINED;
+  rtp::PAYLOAD_TYPE rtx_pt_ = rtp::UNDEFINED;
+  std::set<uint32_t> used_ssrcs_;
+  std::shared_ptr<StreamContext> MakeVideoSender(const std::string&);
+  std::shared_ptr<StreamContext> MakeVideoReceiver(const std::string&,uint32_t,uint32_t);
+  void ConfigureVideo(const std::shared_ptr<StreamContext>&);
+  VideoUpdateError PrepareVideoUpdate(VideoManifest&, bool);
+  void FinishVideoUpdate(bool, bool);
   std::map<std::string, std::shared_ptr<StreamContext>> stream_senders_;
   std::map<std::string, std::shared_ptr<StreamContext>> stream_receivers_;
   std::shared_mutex stream_senders_mutex_;

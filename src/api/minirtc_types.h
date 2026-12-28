@@ -652,6 +652,31 @@ typedef void (*MiniRtcOnNetStatusReport)(const char* peer_id, const size_t peer_
 // Peer configuration
 // -----------------------------------------------------------------------------
 
+// Nonstandard return values for the three live video update functions.
+enum { MiniRtcRenegotiationNoChanges = 1, MiniRtcRenegotiationRetry = -2 };
+
+typedef enum MiniRtcRenegotiationStatus {
+  MiniRtcRenegotiationReady,
+  MiniRtcRenegotiationApplied,
+  MiniRtcRenegotiationFailed,
+  MiniRtcRenegotiationClosed
+} MiniRtcRenegotiationStatus;
+
+typedef struct MiniRtcRenegotiationEvent {
+  MiniRtcRenegotiationStatus status;
+  const char* remote_id;
+  size_t remote_id_size;
+  bool supported;  ///< Whether this peer can change its outgoing video streams.
+  const char* const* stream_ids;
+  size_t stream_count;
+} MiniRtcRenegotiationEvent;
+
+/// The event and its NUL-terminated stream IDs are valid only during the call.
+/// IDs describe the confirmed outgoing set, even after failure. Applied may
+/// contain only a subset of the requested streams.
+/// Closed ends the current session. Do not destroy the peer in this callback.
+typedef void (*MiniRtcOnRenegotiation)(const MiniRtcRenegotiationEvent* event, void* user_data);
+
 /**
  * @brief Peer configuration. Zero-initialize the structure and set the required fields.
  *
@@ -746,6 +771,11 @@ typedef struct {
   /// Zero initialization selects MiniRtcDesktopEncodingModeLowLoad.
   /// INI mode reads [video encoding] disable_desktop_realtime_rate_control.
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
+
+  /// Negotiate video updates through the existing session signaling path.
+  bool enable_renegotiation;
+  /// Required to initiate changes. Receive-only applications may leave this NULL.
+  MiniRtcOnRenegotiation on_renegotiation;
 } MiniRtcParams;
 
 /// Parameters updated together by MiniRtcUpdateConnectionParams.

@@ -66,6 +66,10 @@ class IceTransport {
                            bool disable_receiver_padding_probing = false,
                            bool desktop_realtime_rate_control = true);
 
+  void SetVideoUpdates(std::shared_ptr<VideoUpdateCallbacks> callbacks) {
+    video_updates_ = std::move(callbacks);
+  }
+  void StartVideoUpdates();
   void SetDataOnlyMode(MiniRtcDataOnlyMode mode) { data_only_mode_ = mode; }
   bool IsDataOnly() const { return data_only_; }
   bool DataOnlyRejected() const { return data_only_rejected_; }
@@ -135,7 +139,8 @@ class IceTransport {
 
   int SendLocalStreamSdp();
 
-  int SetRemoteSdp(const std::string& remote_sdp);
+  int SetRemoteSdp(const std::string& remote_sdp, const nlohmann::json& video_update = {});
+  void ReceiveVideoUpdate(const std::string& ufrag, const nlohmann::json& message);
 
   int AddRemoteCandidate(const std::string& candidate_sdp,
                          const std::string& candidate_ufrag = "");
@@ -176,6 +181,12 @@ class IceTransport {
 
  private:
   void AppendAudioDataSrtpCapability();
+  void AddVideoUpdateCapability(nlohmann::json& message);
+  bool CanReceiveVideoUpdates() const;
+  std::shared_ptr<VideoUpdateCallbacks> video_updates_;
+  bool update_remote_ = false;
+  bool update_remote_receives_ = false;
+  std::atomic<bool> updates_started_{false};
   bool NegotiateSrtp(const std::string& remote_sdp, bool remote_has_fingerprint);
 
   uint8_t CheckIsRtpPacket(const char* buffer, size_t size);

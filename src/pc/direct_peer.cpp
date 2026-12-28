@@ -41,6 +41,8 @@ int PeerConnection::InitDirect(PeerConnectionParams params,
   user_data_ = params.user_data;
   on_connection_status_ = params.on_connection_status;
   on_net_status_report_ = params.on_net_status_report;
+  enable_renegotiation_ = params.enable_renegotiation;
+  on_renegotiation_ = params.on_renegotiation;
   connection_callbacks_.on_receive_video_frame = params.on_receive_video_frame;
   connection_callbacks_.on_receive_encoded_video = params.on_receive_encoded_video;
   connection_callbacks_.on_receive_audio_buffer =
@@ -129,10 +131,7 @@ int PeerConnection::ReceiveDirect(const char* message, size_t size) {
     ReportDirectError(MiniRtcDirectInvalidSignal);
     return -1;
   };
-  if (!message || !size || size > 256 * 1024 ||
-      ++direct_received_messages_ > 256 ||
-      (direct_received_bytes_ += size) > 1024 * 1024)
-    return fail();
+  if (!message || !size || size > 256 * 1024) return fail();
   const auto j = nlohmann::json::parse(message, message + size, nullptr, false);
   if (!j.is_object() || !j.contains("type") || !j["type"].is_string() ||
       !j.contains("session_id") || j["session_id"] != local_transmission_id_ ||
@@ -142,7 +141,18 @@ int PeerConnection::ReceiveDirect(const char* message, size_t size) {
   IceWorkMsg msg{};
   msg.transmission_id = local_transmission_id_;
   msg.remote_user_id = remote_user_id_;
+  // The setup budget applies to the initial exchange and candidates. Updates
+  // share the active session and use its bounded work queues.
+  if (type == "video_update") {
+    if (!enable_renegotiation_ || !direct_remote_sdp_ || size > 16 * 1024 ||
+        !msg.ReadVideoUpdate(j) || msg.ice_ufrag != direct_remote_ufrag_) return 0;
+    PushIceWorkMsg(msg);
+    return 0;
+  }
+  if (++direct_received_messages_ > 256 ||
+      (direct_received_bytes_ += size) > 1024 * 1024) return fail();
   if (type == "offer" || type == "answer") {
+    if (j.contains("video_update")) msg.video_update = j["video_update"];
     if (direct_remote_sdp_ || (type == "answer") != direct_offerer_ ||
         !j.contains("sdp") || !j["sdp"].is_string())
       return fail();
@@ -161,14 +171,14 @@ int PeerConnection::ReceiveDirect(const char* message, size_t size) {
     if (direct_remote_end_ || (!direct_offerer_ && !direct_remote_sdp_) ||
         !j.contains("ufrag") || !j["ufrag"].is_string())
       return fail();
-    msg.candidate_ufrag = j["ufrag"].get<std::string>();
-    if (msg.candidate_ufrag.empty() || msg.candidate_ufrag.size() > 256 ||
+    msg.ice_ufrag = j["ufrag"].get<std::string>();
+    if (msg.ice_ufrag.empty() || msg.ice_ufrag.size() > 256 ||
         (!direct_remote_ufrag_.empty() &&
-         msg.candidate_ufrag != direct_remote_ufrag_))
+         msg.ice_ufrag != direct_remote_ufrag_))
       return fail();
     // This protocol has one ICE generation. Candidates received before SDP
     // must agree with each other as well as with the eventual SDP credentials.
-    direct_remote_ufrag_ = msg.candidate_ufrag;
+    direct_remote_ufrag_ = msg.ice_ufrag;
     const bool end = j.contains("end_of_candidates");
     if (end) {
       if (j["end_of_candidates"] != true || j.contains("candidate"))

@@ -37,7 +37,7 @@
 
 namespace minirtc {
 
-typedef struct {
+struct PeerConnectionParams {
   bool use_cfg_file;
   std::string cfg_path;
 
@@ -75,7 +75,9 @@ typedef struct {
   int relay_start_bitrate_bps;
   bool disable_receiver_padding_probing;
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
-} PeerConnectionParams;
+  bool enable_renegotiation = false;
+  MiniRtcOnRenegotiation on_renegotiation = nullptr;
+};
 
 class PeerConnection {
  public:
@@ -125,6 +127,7 @@ class PeerConnection {
   int RequestRemoteVideoKeyFrame(const std::string& remote_id, const char* stream_id);
   int RequestVideoKeyFrame(const char* stream_id);
   int RequestAllVideoKeyFrames();
+  std::shared_ptr<VideoNegotiation> VideoUpdates(const std::string& remote_id);
   int UpdateVideoBitrateLimit(const std::string& remote_id, int max_bitrate_bps);
   void SetDataOnlyMode(MiniRtcDataOnlyMode mode) { media_stream_ids_.data_only = mode; }
   bool IsDataOnly(const std::string& remote_id);
@@ -200,8 +203,11 @@ class PeerConnection {
       const std::string& remote_user_id, ConnectionOrigin origin,
       const ConnectionInfo& info, std::function<void(MiniRtcSessionEvent)> observe = {},
       const SessionSignaling::Binding& binding = {});
-  void QueueTransportCleanup(const std::shared_ptr<ConnectionInterface>& connection);
-  void DrainConnectionStatuses(std::unique_lock<std::shared_mutex>& lock);
+  void QueueTransportCleanup(const std::string& id,
+                             const std::shared_ptr<ConnectionInterface>& connection);
+  void QueueConnectionStatus(MiniRtcConnectionStatus status, const std::string& id,
+                             MiniRtcIceFailure failure = MiniRtcIceFailureUnknown);
+  void DrainConnectionCallbacks(std::unique_lock<std::shared_mutex>& lock);
   void ClearPeerConnections(const char* reason);
 
  private:
@@ -325,24 +331,19 @@ class PeerConnection {
   std::shared_mutex peer_connection_map_mutex_;
   std::atomic<std::chrono::steady_clock::time_point> next_missing_video_warning_{};
   std::atomic<std::chrono::steady_clock::time_point> next_missing_audio_warning_{};
-  // Ordered with map updates, delivered without holding the map lock.
-  struct PendingStatus {
-    PendingStatus(MiniRtcConnectionStatus status, const std::string& id,
-                  MiniRtcIceFailure failure = MiniRtcIceFailureUnknown)
-        : status(status), id(id), failure(failure) {}
-    MiniRtcConnectionStatus status;
-    std::string id;
-    MiniRtcIceFailure failure;
-  };
+  bool enable_renegotiation_ = false;
+  MiniRtcOnRenegotiation on_renegotiation_ = nullptr;
   MiniRtcOnIceFailure on_ice_failure_ = nullptr;
-  std::deque<PendingStatus> pending_statuses_;
-  bool dispatching_statuses_ = false;
+  // Keep status and negotiation events ordered, including a replacement with the same ID.
+  std::deque<std::function<void()>> pending_callbacks_;
+  bool dispatching_callbacks_ = false;
   bool destroying_ = false;
   const std::unordered_set<std::string> internal_signal_types_{
       "transmission_id",
       "answer",
       "new_candidate",
-      "new_candidate_mid"};
+      "new_candidate_mid",
+      "video_update"};
 };
 }  // namespace minirtc
 

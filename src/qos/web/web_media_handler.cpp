@@ -130,6 +130,13 @@ void WebMediaHandler::RegisterStream(
   streams_.try_emplace(ssrc).first->second.reporter = std::move(reporter);
 }
 
+void WebMediaHandler::UnregisterStream(uint32_t ssrc) {
+  std::lock_guard lock(mutex_);
+  if (!streams_.count(ssrc)) return;
+  DiscardStreamPacketsLocked(ssrc);
+  streams_.erase(ssrc);
+}
+
 int WebMediaHandler::QueueDelayLocked(int64_t now_ms) const {
   if (!queued_bytes_) return 0;
   // Each media queue is FIFO. Repairs are prepended to the keyframe queue.
@@ -587,7 +594,7 @@ void WebMediaHandler::Run() {
       }
       lock.lock();
       if (!failed) qos_.OnPacketSent(cost);
-      if (failed) RecoverLocked(packet.ssrc, now, false);
+      if (failed && streams_.count(packet.ssrc)) RecoverLocked(packet.ssrc, now, false);
     }
     if (now - last_log >= 5000 && !streams_.empty()) {
       LOG_DEBUG(

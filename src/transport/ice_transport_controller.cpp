@@ -112,6 +112,7 @@ IceTransportController::IceTransportController(
 }
 
 IceTransportController::~IceTransportController() {
+  StopVideoUpdates();
   is_running_.store(false);
   if (task_queue_audio_) task_queue_audio_->Stop();
   if (paced_sender_) {
@@ -175,6 +176,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
       ? std::make_shared<std::function<void()>>(std::move(first_video_frame)) : nullptr);
   offer_peer_ = offer_peer;
   remote_user_id_ = remote_user_id;
+  video_pt_ = video_codec_payload_type;
+  rtx_pt_ = video_rtx_pt;
   video_rtx_enabled_ = video_rtx_pt != rtp::UNDEFINED;
   video_abs_send_time_ext_id_ = video_abs_send_time_ext_id;
   video_abs_recv_time_ext_id_ = video_abs_recv_time_ext_id;
@@ -200,17 +203,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     for (auto& [channel_name, context] : stream_senders_) {
       if (context) {
         if (context->type == StreamType::kVideo) {
-          context->transceiver->SetFecEnabled(video_fec_.enabled);
-          context->transceiver->SetAbsoluteSendTimeExtensionId(
-              video_abs_send_time_ext_id_);
-          std::static_pointer_cast<VideoChannelSend>(context->transceiver)
-              ->Initialize(video_codec_payload_type, paced_sender_,
-                           video_rtx_pt, hevc_aggregation_);
-          // No repair generation before the first connection allocation.
-          FecProtectionConfig initial;
-          initial.source_ratio = 0;
-          initial.fec_bitrate_bps = 0;
-          context->transceiver->SetFecProtection(initial);
+          ConfigureVideo(context);
         } else if (context->type == StreamType::kAudio) {
           context->transceiver->SetSendPacketFunc(
               CreateUnpacedSendFunction(context->type));
@@ -235,12 +228,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     for (auto& [channel_name, context] : stream_receivers_) {
       if (context) {
         if (context->type == StreamType::kVideo) {
-          std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
-              ->SetFecCapabilities(video_fec_);
-          context->transceiver->SetAbsoluteSendTimeExtensionId(
-              video_abs_recv_time_ext_id_);
-          std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
-              ->Initialize(video_codec_payload_type, video_rtx_pt);
+          ConfigureVideo(context);
         } else if (context->type == StreamType::kAudio) {
           context->transceiver->SetFecEnabled(audio_red_negotiated_);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
@@ -261,6 +249,26 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   }
 
   UpdateMediaTransportState();
+}
+
+void IceTransportController::ConfigureVideo(const std::shared_ptr<StreamContext>& context) {
+  if (context->direction == StreamDirection::kSend) {
+    context->transceiver->SetFecEnabled(video_fec_.enabled);
+    context->transceiver->SetAbsoluteSendTimeExtensionId(video_abs_send_time_ext_id_);
+    std::static_pointer_cast<VideoChannelSend>(context->transceiver)
+        ->Initialize(video_pt_, paced_sender_, rtx_pt_, hevc_aggregation_);
+    // No repair generation before the first connection allocation.
+    FecProtectionConfig initial;
+    initial.source_ratio = 0;
+    initial.fec_bitrate_bps = 0;
+    context->transceiver->SetFecProtection(initial);
+  } else {
+    std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
+        ->SetFecCapabilities(video_fec_);
+    context->transceiver->SetAbsoluteSendTimeExtensionId(video_abs_recv_time_ext_id_);
+    std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
+        ->Initialize(video_pt_, rtx_pt_);
+  }
 }
 
 void IceTransportController::CreateMediaPipeline(
@@ -536,6 +544,7 @@ void IceTransportController::CreateMediaPipeline(
 }
 
 void IceTransportController::Destroy() {
+  StopVideoUpdates();
   is_running_.store(false);
   if (task_queue_audio_) task_queue_audio_->Stop();
 
@@ -611,24 +620,27 @@ uint32_t IceTransportController::AddVideoSendChannel(
     return ssrc;
   }
 
-  auto& context = stream_senders_[channel_name];
-  if (!context) {
-    context = std::make_shared<StreamContext>();
-    context->name = channel_name;
-    context->type = StreamType::kVideo;
-    context->direction = StreamDirection::kSend;
-  }
+  auto context = MakeVideoSender(channel_name);
+  stream_senders_.emplace(channel_name, context);
+  return context->ssrc.value_or(0);
+}
+
+std::shared_ptr<IceTransportController::StreamContext> IceTransportController::MakeVideoSender(
+    const std::string& channel_name) {
+  auto context = std::make_shared<StreamContext>();
+  context->name = channel_name;
+  context->type = StreamType::kVideo;
+  context->direction = StreamDirection::kSend;
+
+  context->transceiver =
+      std::make_shared<VideoChannelSend>(channel_name, clock_, ice_agent_, ice_io_statistics_);
   if (!context->transceiver) {
-    context->transceiver = std::make_shared<VideoChannelSend>(
-        channel_name, clock_, ice_agent_, ice_io_statistics_);
-    if (!context->transceiver) {
-      LOG_ERROR("Video stream sender [{}] create failed", channel_name);
-      return -1;
-    }
-    context->ssrc = context->transceiver->GetSsrc();
-    context->rtx_ssrc = context->transceiver->GetRtxSsrc();
+    LOG_ERROR("Video stream sender [{}] create failed", channel_name);
+    return {};
   }
-  return context->transceiver ? context->transceiver->GetSsrc() : 0;
+  context->ssrc = context->transceiver->GetSsrc();
+  context->rtx_ssrc = context->transceiver->GetRtxSsrc();
+  return context;
 }
 
 uint32_t IceTransportController::GetVideoRtxSsrc(
@@ -727,60 +739,57 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
               channel_name, ssrc);
     return ssrc;
   }
-  auto& context = stream_receivers_[channel_name];
-  if (!context) {
-    context = std::make_shared<StreamContext>();
-    context->name = channel_name;
-    context->type = StreamType::kVideo;
-    context->direction = StreamDirection::kReceive;
-    context->ssrc = ssrc;
-    if (rtx_ssrc != 0 && rtx_ssrc != ssrc) {
-      context->rtx_ssrc = rtx_ssrc;
-    }
-    ssrc_to_name_[ssrc] = channel_name;
-    if (context->rtx_ssrc.has_value()) {
-      ssrc_to_name_[*context->rtx_ssrc] = channel_name;
-    }
-  }
-
-  if (!context->transceiver) {
-    std::weak_ptr<IceTransportController> weak_self = weak_from_this();
-    auto backlog = std::make_shared<DecodeBacklog>();
-    auto video_channel = std::make_shared<VideoChannelReceive>(
-        channel_name, ssrc, context->rtx_ssrc.value_or(0), clock_, ice_agent_,
-        ice_io_statistics_,
-        [weak_self, channel_name, backlog](std::unique_ptr<ReceivedFrame> frame) {
-          if (auto self = weak_self.lock()) {
-            backlog->last_submission_ms = self->clock_->CurrentTimeMs();
-            auto slot = std::make_shared<DecodeReservation>(
-                backlog, frame->IsKeyFrame());
-            self->OnReceiveCompleteFrame(std::move(frame), channel_name, std::move(slot));
-          }
-        });
-    backlog->channel = video_channel;
-    video_channel->SetFrameAdmissionFunc([weak_self, backlog](bool keyframe) {
-      auto self = weak_self.lock();
-      if (!self || !self->task_queue_decode_) return false;
-      // Arm before checking pending so a concurrent completion cannot
-      // disappear between a failed admission and the wait.
-      backlog->waiting.store(true);
-      const int queued = self->task_queue_decode_->PendingTasks();
-      if (queued >= kMaxQueuedDecodes) return false;
-      const int limit = self->MaxPendingDecodes();
-      const int pending = backlog->pending.load();
-      // A decoder which lost its output callbacks needs a fresh IDR to
-      // reset. Allow one recovery task after the normal output timeout.
-      const bool recover = keyframe && queued == 0 && pending == limit &&
-          self->clock_->CurrentTimeMs() - backlog->last_submission_ms >=
-              video_recovery::kDecodeOutputTimeoutMs;
-      if (pending >= limit && !recover) return false;
-      backlog->waiting.store(false);
-      return true;
-    });
-    context->transceiver = std::move(video_channel);
-  }
-
+  auto context = MakeVideoReceiver(channel_name, ssrc, rtx_ssrc);
+  ssrc_to_name_[ssrc] = channel_name;
+  if (context->rtx_ssrc) ssrc_to_name_[*context->rtx_ssrc] = channel_name;
+  stream_receivers_.emplace(channel_name, context);
   return ssrc;
+}
+
+std::shared_ptr<IceTransportController::StreamContext> IceTransportController::MakeVideoReceiver(
+    const std::string& channel_name, uint32_t ssrc, uint32_t rtx_ssrc) {
+  auto context = std::make_shared<StreamContext>();
+  context->name = channel_name;
+  context->type = StreamType::kVideo;
+  context->direction = StreamDirection::kReceive;
+  context->ssrc = ssrc;
+  if (rtx_ssrc != 0 && rtx_ssrc != ssrc) {
+    context->rtx_ssrc = rtx_ssrc;
+  }
+
+  std::weak_ptr<IceTransportController> weak_self = weak_from_this();
+  auto backlog = std::make_shared<DecodeBacklog>();
+  auto video_channel = std::make_shared<VideoChannelReceive>(
+      channel_name, ssrc, context->rtx_ssrc.value_or(0), clock_, ice_agent_, ice_io_statistics_,
+      [weak_self, channel_name, backlog](std::unique_ptr<ReceivedFrame> frame) {
+        if (auto self = weak_self.lock()) {
+          backlog->last_submission_ms = self->clock_->CurrentTimeMs();
+          auto slot = std::make_shared<DecodeReservation>(backlog, frame->IsKeyFrame());
+          self->OnReceiveCompleteFrame(std::move(frame), channel_name, std::move(slot));
+        }
+      });
+  backlog->channel = video_channel;
+  video_channel->SetFrameAdmissionFunc([weak_self, backlog](bool keyframe) {
+    auto self = weak_self.lock();
+    if (!self || !self->task_queue_decode_) return false;
+    // Arm before checking pending so a concurrent completion cannot
+    // disappear between a failed admission and the wait.
+    backlog->waiting.store(true);
+    const int queued = self->task_queue_decode_->PendingTasks();
+    if (queued >= kMaxQueuedDecodes) return false;
+    const int limit = self->MaxPendingDecodes();
+    const int pending = backlog->pending.load();
+    // A decoder which lost its output callbacks needs a fresh IDR to
+    // reset. Allow one recovery task after the normal output timeout.
+    const bool recover = keyframe && queued == 0 && pending == limit &&
+                         self->clock_->CurrentTimeMs() - backlog->last_submission_ms >=
+                             video_recovery::kDecodeOutputTimeoutMs;
+    if (pending >= limit && !recover) return false;
+    backlog->waiting.store(false);
+    return true;
+  });
+  context->transceiver = std::move(video_channel);
+  return context;
 }
 
 uint32_t IceTransportController::AddAudioReceiveChannel(
@@ -1192,6 +1201,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       RawFrame frame;
       {
         std::unique_lock lock(self->stream_senders_mutex_);
+        if (context->retired || !context->queued_frame) return;
         frame = std::move(context->queued_frame->frame);
         context->queued_frame.reset();
         if (self->video_send_paused_ ||
@@ -3017,7 +3027,7 @@ int IceTransportController::ProtectOutgoingPacket(
       size > static_cast<size_t>(std::numeric_limits<int>::max() - 16)) {
     return -static_cast<int>(srtp_err_status_bad_param);
   }
-  // The maps remain immutable after this acquire observes publication.
+  // Preserve the lifetime of the selected session across channel retirement.
   if (!dtls_ready_.load()) {
     return -static_cast<int>(srtp_err_status_no_ctx);
   }
@@ -3025,6 +3035,7 @@ int IceTransportController::ProtectOutgoingPacket(
   const uint32_t ssrc = (static_cast<uint32_t>(bytes[8]) << 24) |
                         (static_cast<uint32_t>(bytes[9]) << 16) |
                         (static_cast<uint32_t>(bytes[10]) << 8) | bytes[11];
+  std::shared_lock protection(protection_mutex_);
   auto it = ssrc_to_srtp_sender_.find(ssrc);
   if (it == ssrc_to_srtp_sender_.end() || !it->second ||
       !it->second->valid()) {
@@ -3062,6 +3073,7 @@ int IceTransportController::DecryptIncomingPacket(uint8_t* buffer, int* size,
   if (!dtls_ready_.load()) {
     return -static_cast<int>(srtp_err_status_no_ctx);
   }
+  std::shared_lock protection(protection_mutex_);
   auto it = ssrc_to_srtp_receiver_.find(ssrc);
   if (it == ssrc_to_srtp_receiver_.end() || !it->second ||
       !it->second->valid()) {
@@ -3112,29 +3124,25 @@ int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
 
 int IceTransportController::OnReceiveDataRtpPacket(const char* data,
                                                    size_t size, uint32_t ssrc) {
-  if (ssrc_to_name_.find(ssrc) != ssrc_to_name_.end()) {
-    std::string channel_name = ssrc_to_name_[ssrc];
-    std::shared_lock lock(stream_receivers_mutex_);
-    if (stream_receivers_.find(channel_name) != stream_receivers_.end()) {
-      return stream_receivers_[channel_name]->transceiver->OnReceiveRtpPacket(
-          data, size);
-    }
-  } else {
-    LOG_ERROR("Can not find ssrc {}", ssrc);
-  }
-
-  return -1;
+  std::shared_lock lock(stream_receivers_mutex_);
+  auto name = ssrc_to_name_.find(ssrc);
+  if (name == ssrc_to_name_.end()) return -1;
+  auto it = stream_receivers_.find(name->second);
+  if (it == stream_receivers_.end() || it->second->type != StreamType::kData) return -1;
+  auto channel = it->second->transceiver;
+  lock.unlock();
+  return channel->OnReceiveRtpPacket(data, size);
 }
 
 int IceTransportController::OnReceiveDataAckRtpPacket(
     const char* data, size_t size, uint32_t ssrc,
     const std::string& channel_name) {
-  if (stream_senders_.find(channel_name) != stream_senders_.end()) {
-    auto data_sender_context = stream_senders_[channel_name];
-    data_sender_context->transceiver->OnReceiveRtpPacket(data, size);
-  }
-
-  return -1;
+  std::shared_lock lock(stream_senders_mutex_);
+  auto it = stream_senders_.find(channel_name);
+  if (it == stream_senders_.end() || it->second->type != StreamType::kData) return -1;
+  auto channel = it->second->transceiver;
+  lock.unlock();
+  return channel->OnReceiveRtpPacket(data, size);
 }
 
 void IceTransportController::OnReceiveCompleteFrame(
@@ -3183,6 +3191,7 @@ void IceTransportController::OnReceiveCompleteFrame(
       user_data = self->user_data_;
     }
 
+    if (stream_context->retired) return;
     if (self->on_receive_encoded_video_ &&
         self->video_codec_type_ == VideoCodecType::H264 && received_frame &&
         self->on_receive_encoded_video_(
@@ -3223,7 +3232,7 @@ void IceTransportController::OnReceiveCompleteFrame(
          user_data, weak_context = std::weak_ptr<StreamContext>(stream_context),
          reservation](const DecodedFrame* decoded_frame) {
           auto stream_context = weak_context.lock();
-          if (!stream_context) return;
+          if (!stream_context || stream_context->retired) return;
           if (!decoded_frame) {
             if (reservation->Invalidate()) {
               if (auto channel = reservation->backlog->channel.lock())
@@ -3486,6 +3495,7 @@ bool IceTransportController::InstallSrtpSessions() {
     }
   }
 
+  std::unique_lock protection(protection_mutex_);
   ssrc_to_srtp_sender_.swap(senders);
   ssrc_to_srtp_receiver_.swap(receivers);
   return true;

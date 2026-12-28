@@ -97,8 +97,7 @@ int DataChannelConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     return -1;
   }
 
-  dc_transport_->SendVideoFrame(video_frame, stream_id);
-  return 0;
+  return dc_transport_->SendVideoFrame(video_frame, stream_id);
 }
 
 int DataChannelConnection::RequestVideoKeyFrame(const char* stream_id) {
@@ -262,8 +261,11 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
 
       break;
     }
+    case IceWorkMsg::Type::VideoUpdate:
+      if (dc_transport_) dc_transport_->ReceiveVideoUpdate(msg.ice_ufrag, msg.video_update);
+      break;
     case IceWorkMsg::Type::Answer: {
-      if (!dc_transport_) break;
+      if (!dc_transport_ || dc_transport_->GetPeerConnection()->remoteDescription()) break;
       if (!msg.transmission_id.empty() &&
           msg.transmission_id != active_transmission_id_) break;
       std::string remote_user_id = msg.remote_user_id;
@@ -276,6 +278,10 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         dc_transport_->ConfigureVideoFromAnswer(remote_sdp,
                                                 info_.hardware_acceleration);
         pc->setRemoteDescription(remote_sdp);
+        const auto& capability = msg.video_update;
+        dc_transport_->StartVideoUpdates(capability.is_object() &&
+            capability.contains("version") && capability["version"] == 1 &&
+            capability.contains("receive") && capability["receive"] == true);
         FlushRemoteIceCandidates();
 
         // New hosts gather immediately after the offer. Keep this fallback for
@@ -302,7 +308,7 @@ void DataChannelConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
   const auto signal = ParseIceCandidateSignal(
       msg.type == IceWorkMsg::Type::NewCandidateMid ? msg.candidate
                                                    : msg.new_candidate,
-      msg.candidate_ufrag);
+      msg.ice_ufrag);
   if (!signal) {
     LOG_WARN("Reject malformed DataChannel ICE candidate");
     return;
@@ -320,7 +326,7 @@ void DataChannelConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
     for (const auto& pending : pending_ice_candidates_) {
       const auto& candidate = pending.type == IceWorkMsg::Type::NewCandidateMid
                                   ? pending.candidate : pending.new_candidate;
-      if (candidate == signal->sdp && pending.candidate_ufrag == signal->ufrag &&
+      if (candidate == signal->sdp && pending.ice_ufrag == signal->ufrag &&
           pending.mid == mid && pending.transmission_id == msg.transmission_id)
         return;
     }
@@ -331,7 +337,7 @@ void DataChannelConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
       } else {
         pending.new_candidate = signal->sdp;
       }
-      pending.candidate_ufrag = signal->ufrag;
+      pending.ice_ufrag = signal->ufrag;
       pending.mid = mid;
       pending_ice_candidates_.push_back(std::move(pending));
     } else {
@@ -650,15 +656,26 @@ DataChannelConnection::CreateDataChannelConnection(
     }
 
     dc_transport->GetPeerConnection()->setLocalDescription();
-    std::string offer = dc_transport->GetPeerConnection()
-                            ->localDescription()
-                            .value()
-                            .generateSdp();
+    const auto local = peer_connection->localDescription().value();
+    const auto offer = local.generateSdp();
     json message = {{"type", "offer"},
                     {"transmission_id", transmission_id},
                     {"user_id", info_.user_id},
                     {"remote_user_id", remote_user_id},
                     {"sdp", offer.c_str()}};
+
+    if (callbacks_.video_updates && callbacks_.video_updates->notify && local.iceUfrag()) {
+      auto signal = MakeVideoSignal(wws, transmission_id, info_.user_id, remote_user_id,
+                                    *local.iceUfrag());
+      message["video_update"] = dc_transport->EnableVideoUpdates(
+          callbacks_.video_updates, info_.hardware_acceleration,
+          [weak = make_weak_ptr(peer_connection), preferred_codec](
+              const std::string& mid, const std::string& name) {
+            auto pc = weak.lock();
+            return pc ? AddVideo(pc, GenerateUniqueSsrc(), mid, name, preferred_codec, [] {})
+                      : std::shared_ptr<Stream>{};
+          }, std::move(signal));
+    }
 
     if (auto ws = wws.lock()) {
       ws->Send(message.dump());

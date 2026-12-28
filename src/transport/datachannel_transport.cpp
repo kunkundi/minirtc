@@ -177,6 +177,8 @@ int DataChannelTransport::UpdateVideoSettings(
 }
 
 void DataChannelTransport::Shutdown() {
+  auto video = std::atomic_exchange(&updates_, std::shared_ptr<VideoNegotiation>{});
+  if (video) video->Close();
   std::lock_guard settings_lock(video_settings_mutex_);
   bool expected = false;
   if (!shutdown_.compare_exchange_strong(expected, true)) {
@@ -477,6 +479,11 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
          stream_id](const EncodedFrame& encoded_frame) -> int {
           auto self_track = weak_self.lock();
           if (!self_track) return -1;
+          // A late encoder callback must never use a recycled track's packetizer.
+          std::shared_lock lock(self_track->video_streams_mutex_);
+          auto current = self_track->video_streams_.find(stream_id);
+          if (current == self_track->video_streams_.end() ||
+              current->second->track_ != track_shared) return -1;
 
           if (!track_shared || !track_shared->isOpen()) {
             LOG_WARN("[{}] Track closed, drop encoded frame size {}", stream_id,
@@ -772,9 +779,14 @@ void DataChannelTransport::ConfigureVideoFromAnswer(
     if (remote.isRemoved() || remote.direction() == Direction::Inactive ||
         remote.direction() == Direction::SendOnly)
       continue;
-    const auto it = video_streams_.find(remote.mid());
+    const auto it = std::find_if(video_streams_.begin(), video_streams_.end(),
+        [&](const auto& entry) {
+          return entry.second && entry.second->track_ && entry.second->track_->mid() == remote.mid();
+        });
     if (it == video_streams_.end()) continue;
     auto& stream = *it->second;
+    // Unchanged MIDs keep their packetizer, sequence numbers, QoS and codec.
+    if (stream.codec_) continue;
     const auto offer = stream.track_->description();
     // Each screen has its own MID. Try our preferred format first, and only
     // fall back to H.264 if the browser accepted it on this track too.

@@ -76,6 +76,7 @@ int MiniRtcConnection::Init() {
       callbacks_.on_connection_status(MiniRtcConnectionConnected,
                                       user_id.data(), user_id.size(),
                                       callbacks_.user_data);
+      if (ice_transport_) ice_transport_->StartVideoUpdates();
     } else if ("closed" == ice_status) {
       is_ice_transport_ready_ = false;
       LOG_INFO("Ice closed");
@@ -270,6 +271,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       ice_transport_->SetOnReceiveNetStatusReportFunc(
           callbacks_.on_net_status_report);
 
+      ice_transport_->SetVideoUpdates(callbacks_.video_updates);
       ice_transport_->SetDataOnlyMode(media_stream_ids_.data_only);
       ice_transport_->SetDirectPolicy(info_.direct_policy, info_.direct_error);
       if (ice_transport_->InitIceTransmission(
@@ -341,6 +343,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       ice_transport_->SetOnReceiveNetStatusReportFunc(
           callbacks_.on_net_status_report);
 
+      ice_transport_->SetVideoUpdates(callbacks_.video_updates);
       ice_transport_->SetDataOnlyMode(media_stream_ids_.data_only);
       ice_transport_->SetDirectPolicy(info_.direct_policy, info_.direct_error);
       if (ice_transport_->InitIceTransmission(
@@ -365,7 +368,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       }
 
       std::string remote_sdp = msg.remote_sdp;
-      int ret = ice_transport_->SetRemoteSdp(remote_sdp);
+      int ret = ice_transport_->SetRemoteSdp(remote_sdp, msg.video_update);
       if (0 != ret) {
         LOG_ERROR("Set remote sdp failed");
         on_ice_status_change_("failed", remote_user_id,
@@ -387,7 +390,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       std::string remote_sdp = msg.remote_sdp;
 
       if (ice_transport_) {
-        int ret = ice_transport_->SetRemoteSdp(remote_sdp);
+        int ret = ice_transport_->SetRemoteSdp(remote_sdp, msg.video_update);
         if (0 != ret) {
           LOG_ERROR("Set remote sdp failed");
           if (ice_transport_->DataOnlyRejected())
@@ -404,6 +407,9 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
 
       break;
     }
+    case IceWorkMsg::Type::VideoUpdate:
+      if (ice_transport_) ice_transport_->ReceiveVideoUpdate(msg.ice_ufrag, msg.video_update);
+      break;
     case IceWorkMsg::Type::NewCandidate: {
       ApplyRemoteIceCandidate(msg);
       break;
@@ -416,7 +422,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
 
 void MiniRtcConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
   const auto signal =
-      ParseIceCandidateSignal(msg.new_candidate, msg.candidate_ufrag);
+      ParseIceCandidateSignal(msg.new_candidate, msg.ice_ufrag);
   if (!signal) {
     LOG_WARN("Reject malformed ICE candidate");
     return;
@@ -430,7 +436,7 @@ void MiniRtcConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
   // processes its offer/join message. Preserve early candidates and EOC in order.
   for (const auto& pending : pending_ice_candidates_) {
     if (pending.new_candidate == signal->sdp &&
-        pending.candidate_ufrag == signal->ufrag) return;
+        pending.ice_ufrag == signal->ufrag) return;
   }
   if (pending_ice_candidates_.size() >= 256) {
     LOG_WARN("ICE candidate queue limit reached before transport creation");
@@ -438,7 +444,7 @@ void MiniRtcConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
   }
   auto pending = msg;
   pending.new_candidate = signal->sdp;
-  pending.candidate_ufrag = signal->ufrag;
+  pending.ice_ufrag = signal->ufrag;
   pending_ice_candidates_.push_back(std::move(pending));
 }
 
