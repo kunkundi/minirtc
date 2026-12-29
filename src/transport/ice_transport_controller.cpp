@@ -2422,8 +2422,14 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       return;
     }
 
-    LOG_INFO("Resolution upgrade probe started: channel={} {}x{} -> {}x{}",
-             channel_name, bw, bh, nw, nh);
+    // Keep the budget for subsequent steps and rollback. Match encoder output
+    // against the same aspect-ratio and NV12 fit that SendVideo requests.
+    context->target_width = nw;
+    context->target_height = nh;
+    const auto [probe_width, probe_height] =
+        context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
+    LOG_INFO("Resolution upgrade probe started: channel={} {}x{} -> {}x{} fitted={}x{}",
+             channel_name, bw, bh, nw, nh, probe_width, probe_height);
     if (nw == context->source_width && nh == context->source_height) {
       context->native_resolution_probe_attempted = true;
     }
@@ -2431,13 +2437,11 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     context->resolution_upgrade_probe_fast = fast_recovery;
     context->resolution_upgrade_probe_base_width = bw;
     context->resolution_upgrade_probe_base_height = bh;
-    context->resolution_upgrade_probe_target_width = nw;
-    context->resolution_upgrade_probe_target_height = nh;
+    context->resolution_upgrade_probe_target_width = probe_width;
+    context->resolution_upgrade_probe_target_height = probe_height;
     context->resolution_upgrade_probe_sample_count = 0;
     context->resolution_upgrade_probe_started_ms = now_ms;
     context->resolution_upgrade_probe_measurement_started_ms = 0;
-    context->target_width = nw;
-    context->target_height = nh;
     context->encode_below_threshold_count = 0;
     context->last_resolution_change_ms = now_ms;
     context->ResetEncodedFrameRateTracking();
