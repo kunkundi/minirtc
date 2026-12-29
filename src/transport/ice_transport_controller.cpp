@@ -2431,13 +2431,16 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     context->resolution_upgrade_probe_fast = fast_recovery;
     context->resolution_upgrade_probe_base_width = bw;
     context->resolution_upgrade_probe_base_height = bh;
-    context->resolution_upgrade_probe_target_width = nw;
-    context->resolution_upgrade_probe_target_height = nh;
+    // Keep the ladder's budget, but measure the exact even-sized frame
+    // requested from the encoder. Fitting the budget twice can shrink it.
+    context->target_width = nw;
+    context->target_height = nh;
+    std::tie(context->resolution_upgrade_probe_target_width,
+             context->resolution_upgrade_probe_target_height) =
+        context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
     context->resolution_upgrade_probe_sample_count = 0;
     context->resolution_upgrade_probe_started_ms = now_ms;
     context->resolution_upgrade_probe_measurement_started_ms = 0;
-    context->target_width = nw;
-    context->target_height = nh;
     context->encode_below_threshold_count = 0;
     context->last_resolution_change_ms = now_ms;
     context->ResetEncodedFrameRateTracking();
