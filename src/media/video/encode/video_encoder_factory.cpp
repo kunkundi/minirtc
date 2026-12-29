@@ -1,5 +1,8 @@
 #include "video_encoder_factory.h"
 
+#include <cstdlib>
+#include <cstring>
+
 #include <exception>
 
 #ifdef MINIRTC_USE_VAAPI
@@ -143,8 +146,14 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
     std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config,
     bool hardware_acceleration, VideoCodecType codec_type) {
 #ifdef MINIRTC_USE_VAAPI
-  if (hardware_acceleration && (codec_type == VideoCodecType::H264 ||
-                                codec_type == VideoCodecType::H265)) {
+  const char* disable_hw = std::getenv("MINIRTC_DISABLE_HW_ENCODE");
+  const bool hw_disabled_by_env =
+      disable_hw && *disable_hw && std::strcmp(disable_hw, "0") != 0;
+  if (hw_disabled_by_env)
+    LOG_INFO("Hardware encoding disabled by MINIRTC_DISABLE_HW_ENCODE");
+  if (!hw_disabled_by_env && hardware_acceleration &&
+      (codec_type == VideoCodecType::H264 ||
+       codec_type == VideoCodecType::H265)) {
     if (auto codec = TryInitEncoder(vaapi::Encoder(clock, codec_type), config))
       return codec;
     return CreateLinuxFallbackEncoder(clock, config, codec_type);
