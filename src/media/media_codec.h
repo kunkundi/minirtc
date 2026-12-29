@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -102,6 +103,12 @@ class MediaCodecConfig {
 
   bool desktop_realtime_rate_control = true;
   bool audio_fec_enabled = false;
+#ifdef MINIRTC_USE_VAAPI
+  // A transport copies its configuration for each display and live settings
+  // change. Share the fault only within that connection, never with decoders.
+  std::shared_ptr<std::atomic_bool> vaapi_encode_failed =
+      std::make_shared<std::atomic_bool>(false);
+#endif
   Av1EncoderLevel av1_level;
   int init_width;
   int init_height;

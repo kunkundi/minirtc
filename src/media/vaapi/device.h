@@ -10,6 +10,8 @@
 #include <va/va.h>
 #include <va/va_drm.h>
 
+#include <atomic>
+
 #include "vaapi.h"
 
 namespace minirtc::vaapi {
@@ -41,9 +43,15 @@ class Device {
   int width = 0, height = 0;
   VideoResolutionLimits limits{4096, 4096};
   VAProfile profile = VAProfileNone;
+  VAEntrypoint entrypoint = VAEntrypointVLD;
+  // Read by the encoder while its worker may be blocked inside libva.
+  std::atomic<const char*> stage{"idle"};
   std::string path;
   unsigned rate_control = 0;
   unsigned ctu_size = 64;
+  bool hevc_smoothing = true;
+  bool hevc_amp = true;
+  bool hevc_cu_qp_delta = true;
 
  private:
   bool Select(VideoCodecType codec, bool encode);

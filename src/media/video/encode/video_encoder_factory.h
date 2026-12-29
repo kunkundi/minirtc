@@ -47,7 +47,7 @@ class VideoEncoderFactory {
 #endif
 
 #ifdef MINIRTC_USE_VAAPI
-  // Also used after a driver fails on the first picture of a stream.
+  // Preserve the negotiated format after VA-API startup or runtime failures.
   static std::unique_ptr<MediaCodec> CreateLinuxFallbackEncoder(
       std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config,
       VideoCodecType codec_type);
@@ -56,6 +56,10 @@ class VideoEncoderFactory {
   static bool CheckIsHardwareAccelerationSupported(VideoCodecType codec_type);
 
  private:
+#ifdef MINIRTC_USE_VAAPI
+  static std::unique_ptr<MediaCodec> CreateKvazaarEncoder(
+      std::shared_ptr<SystemClock> clock);
+#endif
 #ifdef _WIN32
   static std::unique_ptr<MediaCodec> CreateWindowsCaptureEncoder(
       std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config, VideoCodecType codec_type);

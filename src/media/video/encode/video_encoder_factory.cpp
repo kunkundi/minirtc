@@ -86,7 +86,13 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
       return std::make_unique<VideoToolboxEncoder>(clock, codec_type);
 #endif
   }
-  if (codec_type == VideoCodecType::H265) return nullptr;
+  if (codec_type == VideoCodecType::H265) {
+#ifdef MINIRTC_USE_VAAPI
+    return CreateKvazaarEncoder(clock);
+#else
+    return nullptr;
+#endif
+  }
   if (codec_type == VideoCodecType::AV1) {
     LOG_INFO("Using the SVT-AV1 software encoder");
     return std::make_unique<SvtAv1Encoder>(clock);
@@ -145,8 +151,12 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
 #ifdef MINIRTC_USE_VAAPI
   if (hardware_acceleration && (codec_type == VideoCodecType::H264 ||
                                 codec_type == VideoCodecType::H265)) {
-    if (auto codec = TryInitEncoder(vaapi::Encoder(clock, codec_type), config))
-      return codec;
+    if (!config.vaapi_encode_failed->load()) {
+      if (auto va = vaapi::Encoder(clock, codec_type)) {
+        if (auto codec = TryInitEncoder(std::move(va), config)) return codec;
+        config.vaapi_encode_failed->store(true);
+      }
+    }
     return CreateLinuxFallbackEncoder(clock, config, codec_type);
   }
 #endif
@@ -237,8 +247,14 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateLinuxFallbackEncoder(
       return codec;
   }
 #endif
-  if (codec_type != VideoCodecType::H264) return nullptr;
-  return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
+  if (codec_type != VideoCodecType::H264 && codec_type != VideoCodecType::H265)
+    return nullptr;
+  auto encoder =
+      TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
+  if (encoder)
+    LOG_INFO("Linux {} software fallback: {}", VideoCodecMime(codec_type),
+             encoder->GetEncoderName());
+  return encoder;
 }
 #endif
 

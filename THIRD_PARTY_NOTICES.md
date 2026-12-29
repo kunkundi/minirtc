@@ -16,6 +16,11 @@ libxml2, libpsl, nghttp2 and SQLite, with platform-dependent support libraries.
 MiniRTC publishes source only; packages downloaded by xmake are not copied into
 this repository, so their license texts are not duplicated here.
 
+Linux builds with `USE_VAAPI` link [Kvazaar 2.3.2](https://github.com/ultravideo/kvazaar/tree/v2.3.2)
+(BSD-3-Clause). The package in `thirdparty/kvazaar` initializes CPU dispatch
+once across concurrent 8-bit encoders and installs the upstream license in
+`share/licenses/kvazaar/LICENSE`.
+
 Binary products embedding MiniRTC, including CrossDesk, must provide the
 applicable dependency licenses and notices at the product release layer and
 satisfy LGPL/MPL source-availability and relinking obligations.

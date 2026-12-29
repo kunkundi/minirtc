@@ -183,16 +183,31 @@ bool Device::Select(VideoCodecType codec, bool encode) {
         continue;
       config_ = config;
       profile = p;
+      entrypoint = entry;
       auto limit = [](unsigned v) { return v && v <= 16384 ? int(v) : 4096; };
       limits = {limit(attrs[3].value), limit(attrs[4].value)};
       if (encode && codec == VideoCodecType::H265) {
+        // Intel Gen12 LP requires AMP and CU QP deltas but does not
+        // support strong intra smoothing. Mirror the same flags in the
+        // packed SPS/PPS. Keep the old defaults on pre-1.12 drivers.
+        VAConfigAttrib features{VAConfigAttribEncHEVCFeatures};
+        if (Va().GetConfigAttributes(display_, p, entry, &features, 1) ==
+                VA_STATUS_SUCCESS && features.value != VA_ATTRIB_NOT_SUPPORTED) {
+          VAConfigAttribValEncHEVCFeatures caps{};
+          caps.value = features.value;
+          hevc_smoothing =
+              caps.bits.strong_intra_smoothing != VA_FEATURE_NOT_SUPPORTED;
+          hevc_amp = caps.bits.amp != VA_FEATURE_NOT_SUPPORTED;
+          hevc_cu_qp_delta = caps.bits.cu_qp_delta != VA_FEATURE_NOT_SUPPORTED;
+        }
         VAConfigAttrib attr{VAConfigAttribEncHEVCBlockSizes};
         if (Va().GetConfigAttributes(display_, p, entry, &attr, 1) ==
                 VA_STATUS_SUCCESS &&
             attr.value != VA_ATTRIB_NOT_SUPPORTED) {
           VAConfigAttribValEncHEVCBlockSizes blocks{};
           blocks.value = attr.value;
-          ctu_size = 8u << blocks.bits.log2_max_coding_tree_block_size_minus3;
+          if (blocks.bits.log2_max_coding_tree_block_size_minus3)
+            ctu_size = 8u << blocks.bits.log2_max_coding_tree_block_size_minus3;
         }
       }
       return true;
@@ -246,30 +261,22 @@ bool Device::Configure(int w, int h, int count) {
 }
 
 bool Device::Upload(const RawFrame& frame) {
-  const uint8_t *y = frame.Buffer(), *uv = nullptr;
-  int sy = width, suv = width;
-  if (const auto* native = frame.NativeFrame()) {
-    if (native->type != MiniRtcNativeVideoFrameCpuNv12) return false;
-    const auto& planes = native->payload.cpu_nv12;
-    y = planes.y_plane;
-    uv = planes.uv_plane;
-    sy = planes.y_stride;
-    suv = planes.uv_stride;
-    if (!y || !uv || sy < width || suv < width) return false;
-  } else {
-    if (!y || frame.Size() < size_t(width) * height * 3 / 2) return false;
-    uv = y + size_t(width) * height;
-  }
+  MiniRtcCpuNv12Frame planes;
+  if (!frame.GetCpuNv12(planes)) return false;
+  stage = "vaMapBuffer (upload)";
   void* addr = nullptr;
   if (Va().MapBuffer(display_, image_.buf, &addr) != VA_STATUS_SUCCESS)
     return false;
   auto* data = static_cast<uint8_t*>(addr);
-  int result = libyuv::NV12Copy(y, sy, uv, suv, data + image_.offsets[0],
-                                image_.pitches[0], data + image_.offsets[1],
-                                image_.pitches[1], width, height);
-  return Va().UnmapBuffer(display_, image_.buf) == VA_STATUS_SUCCESS &&
-         result == 0 &&
-         Va().PutImage(display_, surfaces.front(), image_.image_id, 0, 0, width,
+  int result = libyuv::NV12Copy(
+      planes.y_plane, planes.y_stride, planes.uv_plane, planes.uv_stride,
+      data + image_.offsets[0], image_.pitches[0], data + image_.offsets[1],
+      image_.pitches[1], width, height);
+  stage = "vaUnmapBuffer (upload)";
+  if (Va().UnmapBuffer(display_, image_.buf) != VA_STATUS_SUCCESS || result)
+    return false;
+  stage = "vaPutImage";
+  return Va().PutImage(display_, surfaces.front(), image_.image_id, 0, 0, width,
                        height, 0, 0, width, height) == VA_STATUS_SUCCESS;
 }
 
@@ -308,20 +315,28 @@ VABufferID Device::Add(VABufferType type, const void* data, unsigned bytes) {
 
 bool Device::Submit(VASurfaceID surface) {
   if (failed_ || buffers_.empty()) return false;
+  stage = "vaBeginPicture";
   auto status = Va().BeginPicture(display_, context_, surface);
   if (status == VA_STATUS_SUCCESS) {
+    stage = "vaRenderPicture";
     status = Va().RenderPicture(display_, context_, buffers_.data(),
                                 buffers_.size());
+    if (status == VA_STATUS_SUCCESS) stage = "vaEndPicture";
     auto end = Va().EndPicture(display_, context_);
     if (status == VA_STATUS_SUCCESS) status = end;
   }
-  if (status == VA_STATUS_SUCCESS) status = Va().SyncSurface(display_, surface);
+  if (status == VA_STATUS_SUCCESS) {
+    stage = "vaSyncSurface";
+    status = Va().SyncSurface(display_, surface);
+  }
   if (status != VA_STATUS_SUCCESS)
-    LOG_WARN("VA-API picture failed on {}: {}", path, Va().ErrorStr(status));
+    LOG_WARN("VA-API picture failed on {} at {}: {}", path, stage.load(),
+             Va().ErrorStr(status));
   return status == VA_STATUS_SUCCESS;
 }
 
 bool Device::ReadBitstream(std::vector<uint8_t>& bytes, int& qp) {
+  stage = "vaMapBuffer (bitstream)";
   void* addr = nullptr;
   if (Va().MapBuffer(display_, coded_, &addr) != VA_STATUS_SUCCESS)
     return false;
@@ -338,6 +353,7 @@ bool Device::ReadBitstream(std::vector<uint8_t>& bytes, int& qp) {
     auto* p = static_cast<uint8_t*>(s->buf);
     bytes.insert(bytes.end(), p, p + s->size);
   }
+  stage = "vaUnmapBuffer (bitstream)";
   return Va().UnmapBuffer(display_, coded_) == VA_STATUS_SUCCESS &&
          !bytes.empty();
 }

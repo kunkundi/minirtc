@@ -253,10 +253,10 @@ inline void HevcHeaders(Device& d,
   s.Ue(seq.log2_diff_max_min_transform_block_size);
   s.Ue(seq.max_transform_hierarchy_depth_inter);
   s.Ue(seq.max_transform_hierarchy_depth_intra);
-  s.Put(4, 4);  // AMP only
+  s.Put(seq.seq_fields.bits.amp_enabled_flag << 2, 4);
   s.Ue(0);      // short term sets carried by the slice
   s.Put(0, 2);
-  s.Put(1);  // strong intra smoothing
+  s.Put(seq.seq_fields.bits.strong_intra_smoothing_enabled_flag);
   s.Put(1);
   s.Put(0, 8);
   s.Put(1);  // VUI timing
@@ -272,8 +272,8 @@ inline void HevcHeaders(Device& d,
   p.Ue(0);
   p.Ue(0);
   p.Ue(0);
-  p.Put(1, 3);
-  p.Ue(0);  // cu_qp_delta_enabled, depth zero
+  p.Put(d.hevc_cu_qp_delta, 3);
+  if (d.hevc_cu_qp_delta) p.Ue(0);  // diff_cu_qp_delta_depth
   p.Ue(0);
   p.Ue(0);
   p.Put(0, 10);  // through lists_modification_present

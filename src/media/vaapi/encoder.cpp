@@ -1,162 +1,70 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <future>
+#include <optional>
 
 #include "device.h"
 #include "headers.h"
+#include "task_queue.h"
 #include "video_encoder_factory.h"
 #include "video_frame_rate.h"
 
 namespace minirtc::vaapi {
 namespace {
 
-class VaEncoder final : public MediaCodec {
+// A driver can block in upload, submission, sync or bitstream mapping and
+// still report success after the kernel resets the GPU. Keep every object
+// used by the driver separate from the transport and its output callback.
+class HardwareEncoder {
  public:
-  VaEncoder(std::shared_ptr<SystemClock> clock, VideoCodecType codec)
-      : clock_(std::move(clock)), codec_(codec) {}
+  explicit HardwareEncoder(VideoCodecType codec) : codec_(codec) {}
 
-  bool Open() { return device_.Open(codec_, true); }
-  int Init(const MediaCodecConfig& config) override {
-    config_ = config;
-    index_ = 0;
-    max_bitrate_ = config.max_bitrate;
-    interval_ = std::clamp(config.key_frame_interval, 1, 32767);
-    auto [w, h] =
-        PrepareEncodeResolution(config.init_width, config.init_height);
-    if (SetTargetBitrate(config.init_bitrate) ||
-        SetTargetFrameRate(config.max_frame_rate) ||
-        !device_.Configure(w, h, 3))
-      return -1;
-    LOG_INFO("Using {} encoder on {}", GetEncoderName(), device_.path);
-    return 0;
-  }
-
-  std::string GetEncoderName() const override {
-    if (auto codec = std::atomic_load(&fallback_))
-      return codec->GetEncoderName();
-    return codec_ == VideoCodecType::H264 ? "VA-API (H.264)" : "VA-API (H.265)";
-  }
-
-  VideoResolutionLimits GetEncoderResolutionLimits() const override {
-    if (auto codec = std::atomic_load(&fallback_))
-      return codec->GetEncoderResolutionLimits();
-    return device_.limits;
-  }
-  int GetResolution(int* width, int* height) const override {
-    if (auto codec = std::atomic_load(&fallback_))
-      return codec->GetResolution(width, height);
-    if (!index_) return -1;
-    *width = device_.width;
-    *height = device_.height;
-    return 0;
-  }
-  bool SupportsNativeFrameInput(
-      MiniRtcNativeVideoFrameType type) const override {
-    if (auto codec = std::atomic_load(&fallback_))
-      return codec->SupportsNativeFrameInput(type);
-    return type == MiniRtcNativeVideoFrameCpuNv12;
-  }
-  int ForceIdr() override {
-    if (auto codec = std::atomic_load(&fallback_)) return codec->ForceIdr();
-    force_ = true;
-    return 0;
-  }
-  int SetTargetBitrate(int bitrate) override {
-    if (auto codec = std::atomic_load(&fallback_))
-      return codec->SetTargetBitrate(bitrate);
-    if (bitrate <= 0 || max_bitrate_ <= 0) return -1;
-    bitrate_ = ClampEncoderTargetBitrate(bitrate, max_bitrate_);
-    return 0;
-  }
-  int SetTargetFrameRate(int fps) override {
-    if (auto codec = std::atomic_load(&fallback_))
-      return codec->SetTargetFrameRate(fps);
-    if (fps < 1 || fps > kMaxVideoFrameRate) return -1;
-    fps_ = fps;
-    return 0;
-  }
-  bool SupportsDetailRepeat() const override {
-    if (auto codec = std::atomic_load(&fallback_))
-      return codec->SupportsDetailRepeat();
-    return true;
-  }
-
-  int Encode(const RawFrame& input,
-             std::function<int(const EncodedFrame&)> callback) override {
-    auto codec = std::atomic_load(&fallback_);
-    if (!codec) {
-      if (!input.Width() || !input.Height() ||
-          uint64_t(input.Width()) * input.Height() > kMaxVideoPixels ||
-          ((input.Width() | input.Height()) & 1) ||
-          (!input.NativeFrame() &&
-           (!input.Buffer() ||
-            input.Size() < size_t(input.Width()) * input.Height() * 3 / 2)))
-        return -1;
-      if (!EncodeHardware(input, callback)) return 0;
-      config_.init_width = input.Width();
-      config_.init_height = input.Height();
-      config_.init_bitrate = bitrate_;
-      config_.max_frame_rate = fps_;
-      codec = VideoEncoderFactory::CreateLinuxFallbackEncoder(clock_, config_,
-                                                              codec_);
-      if (!codec) return -1;
-      LOG_WARN("VA-API encode failed, switching to {}",
-               codec->GetEncoderName());
-      std::atomic_store(&fallback_, codec);
-      device_.Close();
-    }
-    if (auto* native = input.NativeFrame();
-        native && !codec->SupportsNativeFrameInput(native->type)) {
-      RawFrame cpu = input;
-      if (!cpu.MaterializeNativeFrame()) return -1;
-      return codec->Encode(cpu, callback);
-    }
-    return codec->Encode(input, callback);
-  }
-
- private:
-  int EncodeHardware(const RawFrame& input,
-                     const std::function<int(const EncodedFrame&)>& callback) {
+  std::optional<EncodedFrame> Encode(const RawFrame& input, int bitrate, int fps,
+                                     bool force, const std::atomic_bool& failed) {
     const int w = input.Width(), h = input.Height();
     const bool resize = w != device_.width || h != device_.height;
-    if (input.IsDetailRepeat() &&
-        (resize || force_ || !index_ || index_ >= interval_))
-      return 0;
+    if (input.IsDetailRepeat() && (resize || !index_ || index_ >= interval_))
+      return EncodedFrame{};
     if (resize) {
-      if (PrepareEncodeResolution(w, h) != std::make_pair(w, h) ||
+      device_.stage = "resize";
+      if (FitVideoResolution(w, h, 0, 0, device_.limits) != std::make_pair(w, h) ||
           !device_.Configure(w, h, 3))
-        return -1;
+        return std::nullopt;
       index_ = 0;
     }
-    if (force_.exchange(false) || index_ >= interval_) index_ = 0;
+    bitrate_ = bitrate;
+    fps_ = fps;
+    if (force || index_ >= interval_) index_ = 0;
     const bool key = !index_;
-    if (!device_.Upload(input)) return -1;
+    if (failed || !device_.Upload(input)) return std::nullopt;
+    device_.stage = "parameters";
     device_.ClearBuffers();
     auto output = device_.Add(VAEncCodedBufferType, nullptr, w * h * 2 + 65536);
     if (codec_ == VideoCodecType::H264)
       H264(output);
     else
       Hevc(output);
+    if (failed || !device_.Submit(device_.surfaces[0])) return std::nullopt;
     int qp = 0;
-    if (!device_.Submit(device_.surfaces[0]) ||
-        !device_.ReadBitstream(bytes_, qp)) {
-      index_ = 0;
-      return -1;
-    }
+    if (failed || !device_.ReadBitstream(bytes_, qp)) return std::nullopt;
     if (key && codec_ == VideoCodecType::H265 &&
         !Header::FixHevcWindow(bytes_, w, h))
-      return -1;
+      return std::nullopt;
     ++index_;
     EncodedFrame frame(bytes_.data(), bytes_.size(), w, h);
     frame.SetFrameType(key ? kVideoFrameKey : kVideoFrameDelta);
     frame.SetEncodedWidth(w);
     frame.SetEncodedHeight(h);
     frame.SetCapturedTimestamp(input.CapturedTimestamp());
-    frame.SetEncodedTimestamp(clock_->CurrentTime());
     if (qp > 0 && qp <= 51) frame.SetQp(qp, 0, 51, true);
-    if (callback) callback(frame);
-    return 0;
+    return frame;
   }
 
+  Device device_;
+  int interval_ = 0;
+
+ private:
   template <typename T>
   void Misc(VAEncMiscParameterType type, const T& value) {
     struct {
@@ -258,8 +166,10 @@ class VaEncoder final : public MediaCodec {
       seq.pic_width_in_luma_samples = (w + 7) & ~7;
       seq.pic_height_in_luma_samples = (h + 7) & ~7;
       seq.seq_fields.bits.chroma_format_idc = 1;
-      seq.seq_fields.bits.strong_intra_smoothing_enabled_flag = 1;
-      seq.seq_fields.bits.amp_enabled_flag = 1;
+      seq.seq_fields.bits.low_delay_seq = 1;
+      seq.seq_fields.bits.strong_intra_smoothing_enabled_flag =
+          device_.hevc_smoothing;
+      seq.seq_fields.bits.amp_enabled_flag = device_.hevc_amp;
       seq.log2_diff_max_min_luma_coding_block_size =
           ctu == 64 ? 3 : (ctu == 32 ? 2 : 1);
       seq.log2_diff_max_min_transform_block_size = 3;
@@ -292,7 +202,7 @@ class VaEncoder final : public MediaCodec {
     pic.pic_fields.bits.idr_pic_flag = !index_;
     pic.pic_fields.bits.coding_type = index_ ? 2 : 1;
     pic.pic_fields.bits.reference_pic_flag = 1;
-    pic.pic_fields.bits.cu_qp_delta_enabled_flag = 1;
+    pic.pic_fields.bits.cu_qp_delta_enabled_flag = device_.hevc_cu_qp_delta;
     device_.Add(VAEncPictureParameterBufferType, pic);
 
     VAEncSliceParameterBufferHEVC slice{};
@@ -307,17 +217,194 @@ class VaEncoder final : public MediaCodec {
     device_.Add(VAEncSliceParameterBufferType, slice);
   }
 
-  std::shared_ptr<SystemClock> clock_;
-  MediaCodecConfig config_;
-  std::shared_ptr<MediaCodec> fallback_;
   VideoCodecType codec_;
-  Device device_;
-  int max_bitrate_ = 0, interval_ = 0, index_ = 0, idr_id_ = 0;
-  std::atomic<int> bitrate_{0}, fps_{0};
-  std::atomic<bool> force_{false};
+  int bitrate_ = 0, fps_ = 0, index_ = 0, idr_id_ = 0;
   VAPictureH264 previous_h264_{};
   VAPictureHEVC previous_hevc_{};
   std::vector<uint8_t> bytes_;
+};
+
+class VaEncoder final : public MediaCodec {
+ public:
+  VaEncoder(std::shared_ptr<SystemClock> clock, VideoCodecType codec)
+      : clock_(std::move(clock)), codec_(codec),
+        hardware_(std::make_shared<HardwareEncoder>(codec)) {}
+
+  bool Open() { return hardware_->device_.Open(codec_, true); }
+  int Init(const MediaCodecConfig& config) override {
+    if (!hardware_ || worker_ || config.vaapi_encode_failed->load()) return -1;
+    config_ = config;
+    auto& device = hardware_->device_;
+    limits_ = device.limits;
+    hardware_->interval_ = std::clamp(config.key_frame_interval, 1, 32767);
+    const auto [w, h] =
+        PrepareEncodeResolution(config.init_width, config.init_height);
+    if (SetTargetBitrate(config.init_bitrate) ||
+        SetTargetFrameRate(config.max_frame_rate) ||
+        !device.Configure(w, h, 3))
+      return -1;
+    worker_ = std::make_unique<TaskQueue>("VA-API encode");
+    LOG_INFO("Using {} encoder on {}: {}x{} at {} fps, {} bps, {} {}, CTU={}",
+             GetEncoderName(), device.path, w, h, config.max_frame_rate,
+             bitrate_.load(), device.entrypoint == VAEntrypointEncSliceLP
+                 ? "EncSliceLP" : "EncSlice",
+             device.rate_control == VA_RC_VBR ? "VBR" : "CBR",
+             codec_ == VideoCodecType::H265 ? device.ctu_size : 16);
+    return 0;
+  }
+
+  std::string GetEncoderName() const override {
+    if (auto codec = std::atomic_load(&fallback_))
+      return codec->GetEncoderName();
+    return codec_ == VideoCodecType::H264 ? "VA-API (H.264)" : "VA-API (H.265)";
+  }
+
+  VideoResolutionLimits GetEncoderResolutionLimits() const override {
+    if (auto codec = std::atomic_load(&fallback_))
+      return codec->GetEncoderResolutionLimits();
+    return limits_;
+  }
+  int GetResolution(int* width, int* height) const override {
+    if (auto codec = std::atomic_load(&fallback_))
+      return codec->GetResolution(width, height);
+    if (!width_) return -1;
+    *width = width_;
+    *height = height_;
+    return 0;
+  }
+  bool SupportsNativeFrameInput(
+      MiniRtcNativeVideoFrameType type) const override {
+    if (auto codec = std::atomic_load(&fallback_))
+      return codec->SupportsNativeFrameInput(type);
+    return type == MiniRtcNativeVideoFrameCpuNv12;
+  }
+  int ForceIdr() override {
+    if (auto codec = std::atomic_load(&fallback_)) return codec->ForceIdr();
+    force_ = true;
+    return 0;
+  }
+  int SetTargetBitrate(int bitrate) override {
+    if (auto codec = std::atomic_load(&fallback_))
+      return codec->SetTargetBitrate(bitrate);
+    if (bitrate <= 0 || config_.max_bitrate <= 0) return -1;
+    bitrate_ = ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
+    return 0;
+  }
+  int SetTargetFrameRate(int fps) override {
+    if (auto codec = std::atomic_load(&fallback_))
+      return codec->SetTargetFrameRate(fps);
+    if (fps < 1 || fps > kMaxVideoFrameRate) return -1;
+    fps_ = fps;
+    return 0;
+  }
+  bool SupportsDetailRepeat() const override {
+    if (auto codec = std::atomic_load(&fallback_))
+      return codec->SupportsDetailRepeat();
+    return true;
+  }
+
+  int Encode(const RawFrame& input,
+             std::function<int(const EncodedFrame&)> callback) override {
+    auto codec = std::atomic_load(&fallback_);
+    if (!codec) {
+      MiniRtcCpuNv12Frame planes;
+      if (!input.GetCpuNv12(planes) ||
+          uint64_t(input.Width()) * input.Height() > kMaxVideoPixels)
+        return -1;
+      if (input.IsDetailRepeat() && force_) return 0;
+      if (!config_.vaapi_encode_failed->load()) {
+        if (!worker_) return -1;
+        if (auto frame = EncodeHardware(input)) {
+          if (frame->Size()) {
+            width_ = frame->EncodedWidth();
+            height_ = frame->EncodedHeight();
+            frame->SetEncodedTimestamp(clock_->CurrentTime());
+            if (callback) callback(*frame);
+          }
+          return 0;
+        }
+        // Even if no replacement can be opened, never resubmit to this
+        // device after a reset or re-enable it on a live settings change.
+        config_.vaapi_encode_failed->store(true);
+      }
+      if (worker_) {
+        // Both joining the worker and closing its VA display can block
+        // until the kernel resets the GPU. Keep disconnect independent.
+        std::thread([queue = std::move(worker_),
+                     hw = std::move(hardware_)]() mutable {
+          queue.reset();
+          hw.reset();
+        }).detach();
+      }
+      if (clock_->CurrentTimeMs() < retry_fallback_ms_) return -1;
+      config_.init_width = input.Width();
+      config_.init_height = input.Height();
+      config_.init_bitrate = config_.average_bitrate = bitrate_;
+      config_.max_frame_rate = fps_;
+      codec = VideoEncoderFactory::CreateLinuxFallbackEncoder(clock_, config_,
+                                                              codec_);
+      if (!codec) {
+        retry_fallback_ms_ = clock_->CurrentTimeMs() + 1000;
+        LOG_ERROR("No Linux fallback for {}", GetEncoderName());
+        return -1;
+      }
+      LOG_WARN("VA-API encode failed, switching to {}", codec->GetEncoderName());
+      std::atomic_store(&fallback_, codec);
+      if (input.IsDetailRepeat()) return 0;
+    }
+    if (auto* native = input.NativeFrame();
+        native && !codec->SupportsNativeFrameInput(native->type)) {
+      RawFrame cpu = input;
+      if (!cpu.MaterializeNativeFrame()) return -1;
+      return codec->Encode(cpu, std::move(callback));
+    }
+    return codec->Encode(input, std::move(callback));
+  }
+
+ private:
+  std::optional<EncodedFrame> EncodeHardware(const RawFrame& input) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const auto deadline = start + std::chrono::seconds(1);
+    hardware_->device_.stage = "queued";
+    std::packaged_task<std::optional<EncodedFrame>()> task(
+        [hw = hardware_, input, bitrate = bitrate_.load(), fps = fps_.load(),
+         force = force_.exchange(false), failed = config_.vaapi_encode_failed] {
+          return hw->Encode(input, bitrate, fps, force, *failed);
+        });
+    auto result = task.get_future();
+    if (!worker_->PostTask(std::move(task))) return std::nullopt;
+    const bool ready = result.wait_until(deadline) == std::future_status::ready;
+    const auto now = Clock::now();
+    const bool timeout = !ready || now >= deadline;
+    if (!timeout) {
+      try {
+        auto frame = result.get();
+        if (frame) return frame;
+      } catch (const std::exception& error) {
+        LOG_WARN("VA-API encode task failed: {}", error.what());
+      }
+    }
+    LOG_WARN("{} {} on {} at {} ({}x{}, {} ms), disabling VA-API encoding "
+             "for this connection",
+             GetEncoderName(), timeout ? "timed out" : "failed",
+             hardware_->device_.path, hardware_->device_.stage.load(), input.Width(),
+             input.Height(), std::chrono::duration_cast<std::chrono::milliseconds>(
+                 now - start).count());
+    return std::nullopt;
+  }
+
+  std::shared_ptr<SystemClock> clock_;
+  VideoCodecType codec_;
+  std::shared_ptr<HardwareEncoder> hardware_;
+  std::unique_ptr<TaskQueue> worker_;
+  MediaCodecConfig config_;
+  std::shared_ptr<MediaCodec> fallback_;
+  VideoResolutionLimits limits_;
+  int64_t retry_fallback_ms_ = 0;
+  int width_ = 0, height_ = 0;
+  std::atomic<int> bitrate_{0}, fps_{0};
+  std::atomic<bool> force_{false};
 };
 }  // namespace
 

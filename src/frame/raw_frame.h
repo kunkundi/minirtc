@@ -52,6 +52,23 @@ class RawFrame : public VideoFrame {
     return native_frame_.Get();
   }
 
+  // Both packed and native CPU views borrow the lifetime of this frame.
+  bool GetCpuNv12(MiniRtcCpuNv12Frame& planes) const {
+    if (const auto* frame = NativeFrame()) {
+      if (frame->type != MiniRtcNativeVideoFrameCpuNv12 ||
+          frame->width != Width() || frame->height != Height())
+        return false;
+      planes = frame->payload.cpu_nv12;
+      return planes.y_stride <= INT32_MAX && planes.uv_stride <= INT32_MAX;
+    }
+    size_t size = 0;
+    if (!GetNv12FrameSize(Width(), Height(), &size) || !Buffer() ||
+        Size() < size || Width() > INT32_MAX)
+      return false;
+    planes = {Buffer(), Buffer() + size_t(Width()) * Height(), Width(), Width()};
+    return true;
+  }
+
   bool TryScaleNativeFrame(uint32_t width, uint32_t height) {
     const auto* source = NativeFrame();
     if (!source || source->type != MiniRtcNativeVideoFrameD3D11Nv12 ||
