@@ -26,7 +26,6 @@
 #include "audio_decoder.h"
 #include "audio_encoder.h"
 #include "audio_jitter_buffer.h"
-#include "balanced_desktop_admission.h"
 #include "bitrate_prober.h"
 #include "clock/system_clock.h"
 #include "congestion_control.h"
@@ -222,7 +221,7 @@ class IceTransportController
                    std::optional<webrtc::TimeDelta> route_burst = std::nullopt);
   void UpdateVideoBitrateAllocation();
   void UpdateFecProtection();
-  void ResetRouteAdaptation(bool reset_feedback = true);
+  void ResetFecAdaptation(bool reset_feedback = true);
   void UpdateControlState();
   void UpdateCongestedState();
   bool CanProbeWithoutMedia();
@@ -336,7 +335,6 @@ class IceTransportController
     VideoSendDiagnostics video_send_diagnostics;
     EncoderInputCadence encoder_input_cadence;
     std::optional<int> admission_frame_rate;
-    BalancedDesktopAdmission balanced_admission;
     int affordable_delta_fps = 0;
     int applied_input_frame_rate = 0;
     FecAdaptationController fec_controller;
@@ -530,12 +528,6 @@ class IceTransportController
       return startup.pending &&
              ((!startup.pixel_limit && resolution_upgrade_network_blocked) ||
               now_ms - startup.started_ms >= DesktopStartup::kEncodeTimeoutMs);
-    }
-
-    void ResetAdmission() {
-      balanced_admission = {};
-      admission_frame_rate.reset();
-      affordable_delta_fps = 0;
     }
 
     void ResetStartup() {

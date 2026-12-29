@@ -192,7 +192,8 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
   const bool clean_recovery =
       clean_routed_since_.IsFinite() &&
       msg.at_time - clean_routed_since_ >= TimeDelta::Seconds(1) &&
-      HasRecentFeedback(msg.at_time) &&
+      msg.at_time >= last_feedback_time_ &&
+      msg.at_time - last_feedback_time_ < kRoutedFeedbackTimeout &&
       msg.at_time >= last_video_send_ &&
       msg.at_time - last_video_send_ < kRoutedFeedbackTimeout &&
       !loss_tracker_.recent().lost && !last_estimated_fraction_loss_ &&
@@ -346,11 +347,6 @@ void CongestionControl::UpdatePacketLoss(Timestamp at_time) {
     expected_packets_since_last_loss_update_ = 0;
     lost_packets_since_last_loss_update_ = 0;
   }
-}
-
-bool CongestionControl::HasRecentFeedback(Timestamp now) const {
-  return last_feedback_time_.IsFinite() && now >= last_feedback_time_ &&
-         now - last_feedback_time_ < kRoutedFeedbackTimeout;
 }
 
 NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(

@@ -18,7 +18,6 @@
 
 #include "audio_decoder.h"
 #include "audio_encoder.h"
-#include "balanced_desktop_admission.h"
 #include "clock/system_clock.h"
 #include "media_channel.h"
 #include "media_codec.h"
@@ -49,9 +48,6 @@ class Stream {
   std::mutex audio_encode_mutex_;
   std::mutex video_admission_mutex_;
   VideoFrameCadence video_frame_cadence_;
-  BalancedDesktopAdmission balanced_admission_;  // Encode queue only.
-  std::atomic<uint64_t> admission_drops_{0};
-  std::atomic<bool> route_changed_{false};
   int network_frame_rate_ = 0;  // Encode queue, before decoder pressure.
   std::atomic<int> adapted_frame_rate_{60};
   uint64_t audio_sample_count_ = 0;
@@ -146,7 +142,6 @@ class DataChannelTransport
       data_streams_;
 
   std::shared_mutex video_streams_mutex_;
-  std::string selected_candidate_pair_;  // Guarded by video_streams_mutex_.
   std::shared_mutex audio_streams_mutex_;
   std::shared_mutex data_streams_mutex_;
 
