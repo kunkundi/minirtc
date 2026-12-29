@@ -57,6 +57,8 @@ class CongestionControl {
 
   PacerConfig GetPacingRates(Timestamp at_time) const;
 
+  bool HasRecentFeedback(Timestamp now) const;
+
   bool IsOverusing() const {
     return delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
   }

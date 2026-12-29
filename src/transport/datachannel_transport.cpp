@@ -143,17 +143,19 @@ int DataChannelTransport::UpdateVideoSettings(
               preference == MiniRtcVideoDegradationPreferenceMaintainResolution
                   ? 1000
                   : 250);
-          const int admission_fps = adapter.MaxAdmissionFrameRate();
+          const int admission_fps = adapter.DefaultAdmissionFrameRate();
           for (auto& [stream, codec] : encoders) {
             stream->codec_.swap(codec);
             stream->applied_bitrate_ = stream->requested_frame_rate_ = 0;
             stream->network_frame_rate_ = 0;
+            stream->balanced_admission_ = {};
             stream->adapted_frame_rate_ = admission_fps;
             stream->adapted_width_ = stream->adapted_height_ = 0;
             std::lock_guard admission_lock(stream->video_admission_mutex_);
             stream->video_frame_cadence_ = VideoFrameCadence();
           }
-          self->video_frame_rate_limit_ = admission_fps;
+          self->video_frame_rate_limit_ = adapter.IsBalancedDesktop()
+              ? std::min(frame_rate, BalancedDesktopAdmission::kMaxFps) : frame_rate;
           lock.unlock();
           self->RequestAllVideoKeyFrames();
           // Release replaced encoders outside the stream lock.
@@ -248,7 +250,10 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     std::lock_guard lock(force_i_frame_streams_mutex_);
     refresh_pending = force_i_frame_streams_.count(stream_id) != 0;
   }
-  if (!media_handler_->CanEncode(stream->ssrc_, refresh_pending)) return 0;
+  if (!media_handler_->CanEncode(stream->ssrc_, refresh_pending)) {
+    ++stream->admission_drops_;
+    return 0;
+  }
   const auto budget = media_handler_->Budget(stream->ssrc_);
   // Each controller negotiates its own cap on the shared capture stream.
   {
@@ -261,7 +266,10 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     }
   }
   // Bound the backlog per screen so simultaneous captures can both progress.
-  if (stream->video_encode_pending_.exchange(true)) return 0;
+  if (stream->video_encode_pending_.exchange(true)) {
+    ++stream->admission_drops_;
+    return 0;
+  }
 
   RawFrame raw_frame = native_frame
                            ? RawFrame(*native_frame)
@@ -299,6 +307,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     // Another encode may have published a large keyframe after admission.
     // Skip this stale input before it can create a dependent delta.
     if (!self->media_handler_->CanEncode(stream->ssrc_, should_force_i_frame)) {
+      ++stream->admission_drops_;
       if (should_force_i_frame) self->RequestVideoKeyFrame(stream_id);
       return 0;
     }
@@ -325,9 +334,41 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     const auto budget_size = stream->video_limits_.Resolution(
         raw_frame.Width(), raw_frame.Height(), 1, codec->GetEncoderResolutionLimits(),
         self->resolution_adapter_->GetMaxPixelsForQuality());
-    const int network_fps = self->resolution_adapter_->FrameRateForBudget(
+    const bool balanced = self->resolution_adapter_->IsBalancedDesktop();
+    int network_fps = self->resolution_adapter_->FrameRateForBudget(
         budget.video_bps, budget_size.first, budget_size.second,
         stream->network_frame_rate_);
+    if (balanced) {
+      using Health = BalancedDesktopAdmission::Health;
+      // Honour decoder pixel throughput without trading spatial detail for FPS.
+      const auto baseline = stream->video_limits_.Resolution(
+          raw_frame.Width(), raw_frame.Height(),
+          self->resolution_adapter_->DefaultAdmissionFrameRate(),
+          codec->GetEncoderResolutionLimits(),
+          self->resolution_adapter_->GetMaxPixelsForQuality());
+      const auto pixels = int64_t(baseline.first) * baseline.second;
+      if (pixels <= 0) return -1;
+      const int max_fps = std::min<int64_t>(
+          fps_limit, stream->video_limits_.pixels_per_second / pixels);
+      if (stream->route_changed_.exchange(false) ||
+          stream->source_width_ != baseline.first || stream->source_height_ != baseline.second)
+        stream->balanced_admission_ = {};
+      const auto queue_ms = self->media_handler_->QueueDelayMs();
+      Health health = Health::kHold;
+      if (budget.feedback_age_ms >= 1500 || budget.decode_scale < 0.95 ||
+          budget.keyframe_scale < 1 || queue_ms >= BalancedDesktopAdmission::kBackOffQueueMs ||
+          budget.loss_ratio > VideoAdaptationPolicy::kStaticContentMaxLossRate ||
+          budget.rtt_ms >= VideoAdaptationPolicy::kStaticContentCriticalRttMs ||
+          stream->adapted_width_ < baseline.first || stream->adapted_height_ < baseline.second) {
+        health = Health::kBackOff;
+      } else if (budget.loss_ratio == 0 &&
+                 budget.rtt_ms <= VideoAdaptationPolicy::kStaticContentMaxRttMs &&
+                 queue_ms < BalancedDesktopAdmission::kUpgradeQueueMs) {
+        health = Health::kClean;
+      }
+      network_fps = stream->balanced_admission_.Update(
+          now_ms, max_fps, network_fps, health, stream->admission_drops_.load());
+    }
     stream->network_frame_rate_ = network_fps;
     const int effective_fps = keep_resolution
         ? std::min(network_fps, std::max(1, static_cast<int>(fps_limit * budget.decode_scale)))
@@ -337,7 +378,10 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
       // Optional encoder hint: unsupported/failed settings must not be retried
       // on every frame. Admission still enforces FPS, regardless of support.
       stream->requested_frame_rate_ = effective_fps;
-      codec->SetTargetFrameRate(effective_fps);
+      if (balanced && codec->SupportsInputFrameRateUpdates())
+        codec->SetInputFrameRate(effective_fps);
+      else
+        codec->SetTargetFrameRate(effective_fps);
     }
     // Estimate bandwidth for the frames admitted to this stream.
     // Keep the negotiated preference intact. MaintainResolution already maps
@@ -606,7 +650,7 @@ void DataChannelTransport::AddVideoStream(std::string stream_id,
 }
 
 void DataChannelTransport::ReportSelectedRoute() {
-  if (!on_selected_route_ || shutdown_.load()) return;
+  if (shutdown_.load()) return;
   ::rtc::Candidate local, remote;
   if (peer_connection_->getSelectedCandidatePair(&local, &remote))
     ReportSelectedRoute(local, remote);
@@ -614,11 +658,19 @@ void DataChannelTransport::ReportSelectedRoute() {
 
 void DataChannelTransport::ReportSelectedRoute(const ::rtc::Candidate& local,
                                                const ::rtc::Candidate& remote) {
-  if (!on_selected_route_) return;
   using Type = ::rtc::Candidate::Type;
   const bool relay = local.type() == Type::Relayed || remote.type() == Type::Relayed;
-  if (relay || (local.type() != Type::Unknown && remote.type() != Type::Unknown))
-    on_selected_route_(relay);
+  if (!relay && (local.type() == Type::Unknown || remote.type() == Type::Unknown)) return;
+  const auto pair = local.candidate() + "\n" + remote.candidate();
+  {
+    std::unique_lock lock(video_streams_mutex_);
+    if (selected_candidate_pair_ != pair) {
+      selected_candidate_pair_ = pair;
+      for (const auto& [_, stream] : video_streams_)
+        if (stream) stream->route_changed_ = true;
+    }
+  }
+  if (on_selected_route_) on_selected_route_(relay);
 }
 
 void DataChannelTransport::ProcessBrowserFeedback(const std::string& message) {

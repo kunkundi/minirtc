@@ -51,7 +51,8 @@ class ResolutionAdapter {
  public:
   std::vector<ResolutionBitrateLimits> GetBitrateLimits() const;
   int GetMaxPixelsForQuality() const;
-  int MaxAdmissionFrameRate() const;
+  bool IsBalancedDesktop() const;
+  int DefaultAdmissionFrameRate() const;
   int FrameRateForBudget(int media_bps, int width, int height, int previous_fps,
                          int affordable_delta_fps = 0) const;
   int MaxMediaBitrate(int width, int height) const;
