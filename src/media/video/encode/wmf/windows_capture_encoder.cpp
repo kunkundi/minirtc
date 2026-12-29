@@ -203,9 +203,13 @@ class WindowsCaptureEncoder final : public MediaCodec {
     return true;
   }
 
-  // Only move down the chain: capture AMF, capture WMF, default encoder.
+  // Capture AMF, capture WMF, then the default adapter. A failed default
+  // HEVC encoder (including WMF behind NVENC) gets one software replacement.
   bool TryFallback(int w, int h) {
-    if (!using_capture_adapter_) return false;
+    if (!using_capture_adapter_) {
+      if (codec_ != VideoCodecType::H265 || using_software_hevc_) return false;
+      return RestoreDefault(w, h, true);
+    }
     if (using_amf_ && ActivateCaptureAdapter(observed_device_.Get(), w, h, false))
       return true;
     if (feedback_) feedback_->RequestCpuFrames();
@@ -232,7 +236,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
     if (pending.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready)
       return pending.get();
     // Do not accumulate opens on a hung adapter or destroy a late result
-    // on the encode queue. The session can continue with software AVC.
+    // on the encode queue. Continue with the negotiated software codec.
     LOG_WARN("Windows {} encoder open stalled for 1500 ms", VideoCodecMime(codec_));
     retiring_ = StartCodecTask([late = std::move(pending)]() mutable { (void)late.get(); });
     return {};
@@ -243,11 +247,14 @@ class WindowsCaptureEncoder final : public MediaCodec {
     auto open = [clock = clock_, config, codec = codec_]() -> std::shared_ptr<MediaCodec> {
       return VideoEncoderFactory::CreateWindowsDefaultEncoder(clock, config, codec);
     };
-    if (!IsDesktopH26x(config)) return open();
+    if (!IsDesktopH26x(config) && codec_ != VideoCodecType::H265) return open();
+    using_software_hevc_ = false;
     if (!software_only) {
-      if (auto hardware = OpenHardware(open)) return hardware;
+      if (auto encoder = IsDesktopH26x(config) ? OpenHardware(open) : open())
+        return encoder;
     }
-    if (codec_ != VideoCodecType::H264) return {};
+    if (codec_ != VideoCodecType::H264 && codec_ != VideoCodecType::H265) return {};
+    using_software_hevc_ = codec_ == VideoCodecType::H265;
     return VideoEncoderFactory::CreateInitializedVideoEncoder(clock_, config, false, codec_);
   }
 
@@ -256,12 +263,13 @@ class WindowsCaptureEncoder final : public MediaCodec {
     feedback_.Reset();
   }
 
-  static int EncodeWith(MediaCodec& encoder, const RawFrame& raw,
-                        const std::function<int(const EncodedFrame&)>& callback) {
+  int EncodeWith(MediaCodec& encoder, const RawFrame& raw,
+                 const std::function<int(const EncodedFrame&)>& callback) const {
     const auto* native = raw.NativeFrame();
     if (native && !encoder.SupportsNativeFrameInput(native->type)) {
       RawFrame cpu(raw);
-      if (!cpu.MaterializeNativeFrame()) return -1;
+      // A stale capture texture says nothing about the active encoder.
+      if (!cpu.MaterializeNativeFrame()) return codec_ == VideoCodecType::H265 ? 0 : -1;
       return encoder.Encode(cpu, callback);
     }
     return encoder.Encode(raw, callback);
@@ -424,11 +432,12 @@ class WindowsCaptureEncoder final : public MediaCodec {
     LOG_INFO("Using capture-adapter encoder [{}]", candidate->GetEncoderName());
     Publish(std::move(candidate));
     using_capture_adapter_ = true;
+    using_software_hevc_ = false;
     using_amf_ = is_amf;
     retry_capture_after_ = {};
   }
 
-  bool RestoreDefault(int w, int h, bool stalled = false) {
+  bool RestoreDefault(int w, int h, bool software_only = false) {
     if (using_capture_adapter_) ScheduleCaptureRetry();
     ReleaseFeedback();
     using_capture_adapter_ = false;
@@ -437,12 +446,10 @@ class WindowsCaptureEncoder final : public MediaCodec {
     auto config = config_;
     config.init_width = w;
     config.init_height = h;
-    if (stalled) {
+    if (software_only) {
       Retire(std::atomic_exchange(&active_, std::shared_ptr<MediaCodec>{}));
     }
-    // HEVC has no software encoder. Skip expired inputs until cleanup
-    // finishes and a new hardware session can be opened.
-    auto next = OpenDefault(config, stalled);
+    auto next = OpenDefault(config, software_only);
     if (next) {
       next->SetInputFrameRate(input_fps_);
       next->ForceIdr();
@@ -463,6 +470,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
   ComPtr<D3D11CaptureFeedback> feedback_;
   int input_fps_ = 0;
   bool using_capture_adapter_ = false;
+  bool using_software_hevc_ = false;
   bool using_amf_ = false;
   using Clock = std::chrono::steady_clock;
   Clock::time_point last_texture_{}, retry_default_after_{};

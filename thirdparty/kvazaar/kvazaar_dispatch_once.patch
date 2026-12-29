@@ -1,16 +1,32 @@
 --- a/src/kvazaar.c
 +++ b/src/kvazaar.c
-@@ -89,8 +89,17 @@
-+#include <pthread.h>
-+
+@@ -89,8 +89,33 @@
 +// MiniRTC uses CPU autodetection and 8-bit input for every session.
 +// Other displays may still be encoding when a stream is reopened.
-+static pthread_once_t strategies_once = PTHREAD_ONCE_INIT;
++#if defined(_WIN32)
++#include <windows.h>
++static BOOL CALLBACK init_strategies(PINIT_ONCE once, PVOID parameter, PVOID *context)
++{
++  return kvz_strategyselector_init(1, KVZ_BIT_DEPTH, 0);
++}
++static int ensure_strategies(void)
++{
++  static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++  return InitOnceExecuteOnce(&once, init_strategies, NULL, NULL);
++}
++#else
++#include <pthread.h>
 +static int strategies_ready;
 +static void init_strategies(void)
 +{
 +  strategies_ready = kvz_strategyselector_init(1, KVZ_BIT_DEPTH, 0);
 +}
++static int ensure_strategies(void)
++{
++  static pthread_once_t once = PTHREAD_ONCE_INIT;
++  return pthread_once(&once, init_strategies) == 0 && strategies_ready;
++}
++#endif
 +
  static kvz_encoder * kvazaar_open(const kvz_config *cfg)
  {
@@ -20,5 +36,5 @@
 -  // TODO: Make strategies non-global
 -  if (!kvz_strategyselector_init(cfg->cpuid, KVZ_BIT_DEPTH, cfg->enable_logging_output)) {
 +
-+  if (pthread_once(&strategies_once, init_strategies) != 0 || !strategies_ready) {
++  if (!ensure_strategies()) {
      fprintf(stderr, "Failed to initialize strategies.\n");

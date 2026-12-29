@@ -1,0 +1,2 @@
+# Xmake verifies the patch checksum on every platform.
+*.patch text eol=lf

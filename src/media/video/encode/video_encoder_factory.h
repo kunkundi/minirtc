@@ -56,7 +56,7 @@ class VideoEncoderFactory {
   static bool CheckIsHardwareAccelerationSupported(VideoCodecType codec_type);
 
  private:
-#ifdef MINIRTC_USE_VAAPI
+#ifdef MINIRTC_USE_KVAZAAR
   static std::unique_ptr<MediaCodec> CreateKvazaarEncoder(
       std::shared_ptr<SystemClock> clock);
 #endif

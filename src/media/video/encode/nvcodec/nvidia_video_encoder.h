@@ -45,13 +45,15 @@ class NvidiaVideoEncoder : public MediaCodec {
   }
   bool SupportsInputFrameRateUpdates() const override;
   int SetInputFrameRate(int fps) override;
-  int SetTargetFrameRate(int fps) override;
 #endif
+  int SetTargetFrameRate(int fps) override;
 
   int SetTargetBitrate(int bitrate) override;
 
   bool SupportsNativeFrameInput(
       MiniRtcNativeVideoFrameType frame_type) const override {
+    if (auto fallback = std::atomic_load(&fallback_))
+      return fallback->SupportsNativeFrameInput(frame_type);
 #ifdef _WIN32
     if (frame_type == MiniRtcNativeVideoFrameD3D11Nv12) return directx_ != nullptr;
 #endif

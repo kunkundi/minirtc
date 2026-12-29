@@ -16,10 +16,15 @@ option_end()
 
 local use_vaapi = is_plat("linux") and is_config("USE_VAAPI", true)
 if use_vaapi then
-    includes("thirdparty/libva-headers", "thirdparty/kvazaar")
+    includes("thirdparty/libva-headers")
     add_requires("libva-headers 2.21.0", {system = false})
-    add_requires("kvazaar v2.3.2", {system = false, configs = {shared = false}})
     add_defines("MINIRTC_USE_VAAPI=1", {public = true})
+end
+
+local use_kvazaar = is_plat("windows", "macosx", "linux")
+if use_kvazaar then
+    includes("thirdparty/kvazaar")
+    add_requires("kvazaar v2.3.2", {system = false, configs = {shared = false}})
 end
 
 option("MINIRTC_ENABLE_AOM")
@@ -300,10 +305,13 @@ target("media")
     add_includedirs("src/shared")
     if use_vaapi then
         add_packages("libva-headers")
-        add_packages("kvazaar", {public = true})
         add_files("src/media/vaapi/*.cpp")
-        add_files("src/media/video/encode/kvazaar/*.cpp")
         add_syslinks("dl", {public = true})
+    end
+    if use_kvazaar then
+        add_defines("MINIRTC_USE_KVAZAAR=1", {public = true})
+        add_packages("kvazaar", {public = true})
+        add_files("src/media/video/encode/kvazaar/*.cpp")
     end
     if is_harmony then
         add_files("src/media/video/decode/harmony/*.cpp")

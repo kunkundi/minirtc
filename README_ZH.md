@@ -28,15 +28,15 @@ MiniRTC 是轻量级跨平台实时音视频传输引擎，支持相机视频、
 
 | 平台 | 编码 | 解码 |
 | --- | --- | --- |
-| Windows x64 | H.264：NVENC、WMF 或 OpenH264；H.265：NVENC 或 WMF；AV1：NVENC、WMF 或 SVT-AV1 | H.264：NVDEC、D3D11VA 或 OpenH264；H.265：NVDEC 或 WMF（D3D11VA）；AV1：NVDEC、D3D11VA 或 dav1d |
+| Windows x64 | H.264 NVENC / WMF → OpenH264，H.265 NVENC / WMF / AMF → Kvazaar，AV1 NVENC / WMF → SVT-AV1 | H.264：NVDEC、D3D11VA 或 OpenH264；H.265：NVDEC 或 WMF（D3D11VA）；AV1：NVDEC、D3D11VA 或 dav1d |
 | Linux x86-64 | H.264 VA-API → NVENC → OpenH264，H.265 VA-API → NVENC → Kvazaar，AV1 NVENC → SVT-AV1 | H.264 VA-API → NVDEC → OpenH264，H.265 VA-API → NVDEC，AV1 NVDEC → dav1d |
 | Linux arm64 | H.264 VA-API → OpenH264，H.265 VA-API → Kvazaar，AV1 SVT-AV1 | H.264 VA-API → OpenH264，H.265 VA-API，AV1 dav1d |
-| macOS | H.264：VideoToolbox 或 OpenH264；H.265：VideoToolbox；AV1：SVT-AV1 | H.264：VideoToolbox 或 OpenH264；H.265：VideoToolbox；AV1：VideoToolbox 或 dav1d |
+| macOS | H.264 VideoToolbox → OpenH264，H.265 VideoToolbox → Kvazaar，AV1 SVT-AV1 | H.264：VideoToolbox 或 OpenH264；H.265：VideoToolbox；AV1：VideoToolbox 或 dav1d |
 | iOS | H.264：VideoToolbox；AV1：SVT-AV1 | H.264 / H.265：VideoToolbox；AV1：VideoToolbox 或 dav1d |
 | Android arm64 | H.264 / AV1：MediaCodec，失败回退 OpenH264 / SVT-AV1 | H.265：MediaCodec 硬解。H.264 / AV1：MediaCodec，失败回退 OpenH264 / dav1d |
 | HarmonyOS arm64（开发版） | H.264：OpenH264；AV1：SVT-AV1 | H.265：OHCodec 硬解。H.264 / AV1 原生解码，失败回退 OpenH264 / dav1d |
 
-启用 `USE_VAAPI` 的 Linux 构建可在协商 H.265 后使用 Kvazaar 作为最后的软编回退。若 VA-API 编码报错或单帧耗时达到 1 秒，本次连接将停用 VA-API 编码。替代编码器会以原格式的关键帧继续发送，重连后重新检测硬件。
+Windows、macOS 和 Linux 构建均包含 Kvazaar，即使关闭 `USE_CUDA` 或 `USE_VAAPI` 也可使用。双方协商 H.265 后，若硬编无法启动或运行中出错，Kvazaar 可接管编码，以 H.265 关键帧继续发送。Linux 上若 VA-API 编码报错或单帧耗时达到 1 秒，本次连接将停用 VA-API 编码，重连后重新检测硬件。
 
 创建原生连接时，向 `MiniRtcCreatePeerWithVideoCodec` 传入 `MiniRtcVideoCodecH265` 即可优先使用 HEVC Main（8 位 4:2:0）。要将后续连接切换到 HEVC，可调用 `MiniRtcUpdateConnectionParams`，在参数中指定 `video_codec = MiniRtcVideoCodecH265`，启用硬件加速，并传入所需的 TURN 模式和桌面编码模式。协商时会检查发送端的 HEVC 硬编和接收端的 HEVC 硬解能力。Windows 可使用 Media Foundation 硬件编码器和支持 D3D11 的 HEVC 解码器（如 HEVC 视频扩展），启用 CUDA 构建时也可使用 NVENC/NVDEC。macOS 使用 VideoToolbox，Linux 优先使用 VA-API，其次使用 NVENC/NVDEC。默认使用 H.264，与旧版对端协商时也可回退到 H.264。若要固定使用 H.264，可传入 `MiniRtcVideoCodecH264Only`，即使对端优先选择 HEVC 或 AV1 也会使用 H.264。
 

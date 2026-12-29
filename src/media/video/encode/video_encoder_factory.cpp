@@ -87,7 +87,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
 #endif
   }
   if (codec_type == VideoCodecType::H265) {
-#ifdef MINIRTC_USE_VAAPI
+#ifdef MINIRTC_USE_KVAZAAR
     return CreateKvazaarEncoder(clock);
 #else
     return nullptr;
@@ -165,7 +165,6 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
       codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
     if (hardware_acceleration)
       return CreateWindowsCaptureEncoder(clock, config, codec_type);
-    if (codec_type == VideoCodecType::H265) return nullptr;
     return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
   }
 #endif
@@ -179,9 +178,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
   // iOS has no software H.264 backend to fall back to.
   return nullptr;
 #else
-  if (!hardware_acceleration || codec_type == VideoCodecType::H265) {
-    return nullptr;
-  }
+  if (!hardware_acceleration) return nullptr;
 
   return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
 #endif
@@ -224,12 +221,15 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsFallbackEncoder(
           std::make_unique<WmfVideoEncoder>(clock, codec_type), config)) {
     return encoder;
   }
+  // The capture selector owns the final HEVC software transition, including
+  // when this chain runs behind NVENC or a hardware open times out.
+  if (codec_type == VideoCodecType::H265) {
 #if defined(MINIRTC_USE_AMF)
-  // HEVC has no software encoder. Allow the negotiated stream to start
-  // before we receive the first texture from the capture adapter.
-  if (codec_type == VideoCodecType::H265)
     return CreateAmfVideoEncoder(clock, codec_type, nullptr, config);
+#else
+    return nullptr;
 #endif
+  }
   // For CPU H.264 and AV1, WmfVideoEncoder tries AMF both during Init and
   // after a running MFT fails, keeping a software fallback for AMF failures.
   return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);

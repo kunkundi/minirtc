@@ -225,6 +225,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       av1_sequence_ = {};
     } else if (codec_ == VideoCodecType::H265) {
       auto& hevc = encodeConfig.encodeCodecConfig.hevcConfig;
+      encodeConfig.rcParams.lookaheadDepth = 0;
       encodeConfig.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
       hevc.chromaFormatIDC = 1;
       hevc.pixelBitDepthMinus8 = 0;
@@ -323,7 +324,7 @@ int NvidiaVideoEncoder::Encode(
       if (was_directx && InitBackend(config, false) == 0)
         return Encode(raw_frame, std::move(on_encoded_image));
 #else
-      if (codec_ != VideoCodecType::AV1) return -1;
+      if (codec_ != VideoCodecType::AV1 && codec_ != VideoCodecType::H265) return -1;
       ReleaseEncoderResources();
 #endif
     }
@@ -343,7 +344,7 @@ int NvidiaVideoEncoder::Encode(
       return -1;
     }
 #else
-    if (codec_ != VideoCodecType::AV1) return -1;
+    if (codec_ != VideoCodecType::AV1 && codec_ != VideoCodecType::H265) return -1;
     std::shared_ptr<MediaCodec> replacement =
         VideoEncoderFactory::CreateInitializedVideoEncoder(clock_, config, false, codec_);
     if (!replacement) return -1;
@@ -396,7 +397,8 @@ int NvidiaVideoEncoder::EncodeHardware(
 #ifdef _WIN32
   if (directx_) {
     // An unreadable capture surface is a dropped input, not a failed encoder.
-    if (!directx_->Prepare(raw_frame)) return raw_frame.IsDetailRepeat() ? 0 : -1;
+    if (!directx_->Prepare(raw_frame))
+      return raw_frame.IsDetailRepeat() || codec_ == VideoCodecType::H265 ? 0 : -1;
   } else
 #endif
   {
@@ -443,6 +445,9 @@ int NvidiaVideoEncoder::EncodeHardware(
 #endif
 
   if (encoded_packets_.size() < 1) {
+    // HEVC uses no B frames, lookahead or output delay.
+    if (codec_ == VideoCodecType::H265)
+      NVENC_THROW_ERROR("NVENC produced no HEVC packet", NV_ENC_ERR_GENERIC);
     return -1;
   }
 
@@ -542,10 +547,11 @@ bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates() const {
 int NvidiaVideoEncoder::SetInputFrameRate(int fps) {
   return fallback_ ? fallback_->SetInputFrameRate(fps) : -1;
 }
+#endif
+
 int NvidiaVideoEncoder::SetTargetFrameRate(int fps) {
   return fallback_ ? fallback_->SetTargetFrameRate(fps) : -1;
 }
-#endif
 
 MediaCodecConfig NvidiaVideoEncoder::CurrentConfig(unsigned width, unsigned height) const {
   auto config = initial_config_;
@@ -610,6 +616,8 @@ int NvidiaVideoEncoder::ResetEncodeResolution(unsigned int width,
   reconfig_params.forceIDR = 1;
 
   if (!encoder_->Reconfigure(&reconfig_params)) {
+    if (codec_ == VideoCodecType::H265)
+      NVENC_THROW_ERROR("Could not resize the HEVC encoder", NV_ENC_ERR_GENERIC);
     LOG_ERROR("Failed to reset resolution");
     return -1;
   }

@@ -1989,7 +1989,7 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
         state->reconfigure_ = state->consecutive_hevc_timeouts_ < 2;
         if (!state->reconfigure_) {
           state->hevc_timed_out_ = true;
-          LOG_ERROR("HEVC hardware encoding stopped after repeated timeouts; switch to AV1 and reconnect");
+          LOG_WARN("Media Foundation HEVC encoding stopped after repeated timeouts");
         }
         return -1;
       }

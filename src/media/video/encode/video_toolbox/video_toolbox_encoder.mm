@@ -1,5 +1,9 @@
 #include "video_toolbox_encoder.h"
 #include "video_frame_rate.h"
+#if TARGET_OS_OSX && defined(MINIRTC_USE_KVAZAAR)
+#include "video_encoder_factory.h"
+#include <dispatch/dispatch.h>
+#endif
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -29,6 +33,11 @@ class VideoToolboxEncoder::Impl {
   ~Impl();
 
   int Init(const MediaCodecConfig& config);
+  bool NeedsFallback() const;
+  void InvalidateSession();
+#if TARGET_OS_OSX && defined(MINIRTC_USE_KVAZAAR)
+  std::shared_ptr<MediaCodec> StartSoftware(int width, int height);
+#endif
 #if TARGET_OS_OSX
   bool TryScaleNativeFrame(RawFrame& frame, uint32_t width, uint32_t height);
 #endif
@@ -80,6 +89,7 @@ class VideoToolboxEncoder::Impl {
   bool TakeFrameCallback(void* source_frame_ref_con,
                          FrameCallbackContext* context);
   void CancelFrameCallback(void* context);
+  void RevokeOutput();
   void CancelPendingFrameCallbacks();
   void FinishActiveCallback();
   void WaitForActiveCallbacks();
@@ -126,6 +136,7 @@ class VideoToolboxEncoder::Impl {
   // Publish both dimensions together so a resize cannot expose a mixed pair.
   atomic<uint64_t> resolution_snapshot_{0};
   atomic<uint64_t> failed_generation_{0};
+  atomic<int64_t> waiting_since_ms_{-1};
   int64_t next_recovery_attempt_ms_ = 0;
 
   mutex callback_lock_;
@@ -174,24 +185,63 @@ VideoToolboxEncoder::Impl::~Impl() {
     file_h264_ = nullptr;
   }
 #endif
+  RevokeOutput();
+  InvalidateSession();
+}
+
+void VideoToolboxEncoder::Impl::RevokeOutput() {
   {
     lock_guard<mutex> callback_guard(callback_lock_);
     shutting_down_ = true;
     session_generation_.fetch_add(1);
+    pending_frame_callbacks_.clear();
   }
-
-  {
-    lock_guard<mutex> guard(lock_);
-    if (session_) {
-      VTCompressionSessionInvalidate(session_);
-      CFRelease(session_);
-      session_ = nullptr;
-    }
-  }
-
-  CancelPendingFrameCallbacks();
   WaitForActiveCallbacks();
 }
+
+void VideoToolboxEncoder::Impl::InvalidateSession() {
+  lock_guard<mutex> guard(lock_);
+  if (session_) {
+    VTCompressionSessionInvalidate(session_);
+    CFRelease(session_);
+    session_ = nullptr;
+  }
+}
+
+bool VideoToolboxEncoder::Impl::NeedsFallback() const {
+#if TARGET_OS_OSX && defined(MINIRTC_USE_KVAZAAR)
+  if (!hevc_) return false;
+  const int64_t since = waiting_since_ms_.load();
+  const auto generation = session_generation_.load();
+  return (generation && failed_generation_.load() == generation) ||
+         (since >= 0 && clock_->CurrentTimeMs() - since >= 1000);
+#else
+  return false;
+#endif
+}
+
+#if TARGET_OS_OSX && defined(MINIRTC_USE_KVAZAAR)
+std::shared_ptr<MediaCodec> VideoToolboxEncoder::Impl::StartSoftware(int width, int height) {
+  MediaCodecConfig config;
+  {
+    lock_guard<mutex> guard(lock_);
+    config.init_width = width;
+    config.init_height = height;
+    config.init_bitrate = config.average_bitrate = average_bitrate_;
+    config.max_bitrate = max_bitrate_;
+    config.max_frame_rate = max_fps_;
+    config.key_frame_interval = keyframe_interval_;
+  }
+  auto encoder = VideoEncoderFactory::CreateInitializedVideoEncoder(
+      clock_, config, false, VideoCodecType::H265);
+  if (!encoder) return nullptr;
+  // Revoke pending tokens and drain callbacks before the first software IDR.
+  RevokeOutput();
+  LOG_WARN("VideoToolbox HEVC failed or stopped producing frames, switching to {}",
+           encoder->GetEncoderName());
+  return encoder;
+}
+#endif
 
 int VideoToolboxEncoder::Impl::Init(const MediaCodecConfig& config) {
   lock_guard<mutex> guard(lock_);
@@ -438,6 +488,7 @@ int VideoToolboxEncoder::Impl::ResetEncodeResolution(int width, int height) {
   // frames from the replacement session.
   session_generation_.fetch_add(1);
   speed_priority_supported_.store(false);
+  waiting_since_ms_.store(-1);
   CancelPendingFrameCallbacks();
   if (session_) {
     VTCompressionSessionInvalidate(session_);
@@ -448,6 +499,7 @@ int VideoToolboxEncoder::Impl::ResetEncodeResolution(int width, int height) {
   VTCompressionSessionRef new_session = nullptr;
   const int status = CreateCompressionSession(width, height, !retry_failed_session, &new_session);
   if (status != noErr) {
+    if (hevc_) failed_generation_.store(session_generation_.load());
     next_recovery_attempt_ms_ = clock_->CurrentTimeMs() + 1000;
     return status;
   }
@@ -850,6 +902,11 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
   const bool limited = costly && force_keyframe && !frame_qp_option_ &&
       low_latency_active_ && SetMinimumFrameQP(session_, RefreshQp()) == noErr;
   const CMTime duration = raw_frame.IsDetailRepeat() ? CMTimeMake(1, 15) : kCMTimeInvalid;
+  if (hevc_ && !raw_frame.IsDetailRepeat()) {
+    // Arm before submission since the output callback can run synchronously.
+    int64_t idle = -1;
+    waiting_since_ms_.compare_exchange_strong(idle, clock_->CurrentTimeMs());
+  }
   OSStatus status = VTCompressionSessionEncodeFrame(
       session_, pixel_buffer, pts, duration, frame_options,
       frame_callback, nullptr);
@@ -962,7 +1019,7 @@ void VideoToolboxEncoder::Impl::RecordSessionFailure(OSStatus status,
   while (failed < generation) {
     if (failed_generation_.compare_exchange_weak(failed, generation)) {
       LOG_ERROR("VideoToolbox encoder session failed: status={}, generation={}; "
-                "recreating on the encode queue", status, generation);
+                "recovering on the encode queue", status, generation);
       return;
     }
   }
@@ -1061,6 +1118,12 @@ void VideoToolboxEncoder::Impl::CompressionOutputCallback(void* outputCallbackRe
     // Never rebuild or acquire lock_ from an output callback: EncodeFrame and
     // session invalidation can be waiting for this callback to return.
     encoder->RecordSessionFailure(status, context.generation);
+    return;
+  }
+  if (encoder->hevc_ && (infoFlags & kVTEncodeInfo_FrameDropped)) {
+    // A deliberate realtime drop followed by an idle desktop is not a stall.
+    if (context.generation == encoder->session_generation_.load())
+      encoder->waiting_since_ms_.store(-1);
     return;
   }
   if (!sampleBuffer ||
@@ -1180,6 +1243,7 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
   if (context.callback &&
       context.generation == session_generation_.load()) {
     if (hevc_) {
+      waiting_since_ms_.store(-1);
       if (isKeyframe) last_keyframe_bytes_.store(frame.Size());
       last_delta_bytes_.store(isKeyframe ? 0 : frame.Size());
     }
@@ -1215,45 +1279,96 @@ int VideoToolboxEncoder::Init(const MediaCodecConfig& config) { return impl_->In
 
 #if TARGET_OS_OSX
 bool VideoToolboxEncoder::TryScaleNativeFrame(RawFrame& frame, uint32_t width, uint32_t height) {
-  return impl_->TryScaleNativeFrame(frame, width, height);
+  return !Software() && impl_->TryScaleNativeFrame(frame, width, height);
 }
 #endif
 
+std::shared_ptr<MediaCodec> VideoToolboxEncoder::StartSoftware(int width, int height) {
+#if TARGET_OS_OSX && defined(MINIRTC_USE_KVAZAAR)
+  auto sw = impl_->StartSoftware(width, height);
+  if (!sw) return nullptr;
+  std::atomic_store(&software_, sw);
+  // Invalidation can wait for the same unresponsive hardware. Keep its
+  // callback context alive until it returns, off the encode queue.
+  auto retired = impl_;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    retired->InvalidateSession();
+  });
+  return sw;
+#else
+  return nullptr;
+#endif
+}
+
 std::pair<int, int> VideoToolboxEncoder::PrepareEncodeResolution(int width, int height) {
-  return impl_->PrepareEncodeResolution(width, height);
+  auto sw = Software();
+  if (!sw && !impl_->NeedsFallback()) {
+    auto size = impl_->PrepareEncodeResolution(width, height);
+    if (size.first || !impl_->NeedsFallback()) return size;
+  }
+  if (!sw) sw = StartSoftware(width, height);
+  return sw ? sw->PrepareEncodeResolution(width, height) : std::pair<int, int>{};
 }
 
 int VideoToolboxEncoder::Encode(const RawFrame& raw_frame,
                                 function<int(const EncodedFrame&)> on_encoded_image) {
-  return impl_->Encode(raw_frame, on_encoded_image);
+  auto sw = Software();
+  if (!sw && !impl_->NeedsFallback()) {
+    const int result = impl_->Encode(raw_frame, on_encoded_image);
+    if (result == 0 || !impl_->NeedsFallback()) return result;
+  }
+  if (raw_frame.IsDetailRepeat()) return 0;
+  if (!sw) sw = StartSoftware(raw_frame.Width(), raw_frame.Height());
+  if (!sw) return -1;
+  // The failed submission may still carry a native ScreenCaptureKit surface.
+  if (const auto* native = raw_frame.NativeFrame();
+      native && !sw->SupportsNativeFrameInput(native->type)) {
+    RawFrame cpu = raw_frame;
+    if (!cpu.MaterializeNativeFrame()) return -1;
+    return sw->Encode(cpu, std::move(on_encoded_image));
+  }
+  return sw->Encode(raw_frame, std::move(on_encoded_image));
 }
 
-int VideoToolboxEncoder::ForceIdr() { return impl_->ForceIdr(); }
+int VideoToolboxEncoder::ForceIdr() {
+  if (auto sw = Software()) return sw->ForceIdr();
+  return impl_->ForceIdr();
+}
 
-int VideoToolboxEncoder::SetTargetBitrate(int bitrate) { return impl_->SetTargetBitrate(bitrate); }
+int VideoToolboxEncoder::SetTargetBitrate(int bitrate) {
+  if (auto sw = Software()) return sw->SetTargetBitrate(bitrate);
+  return impl_->SetTargetBitrate(bitrate);
+}
 
 int VideoToolboxEncoder::SetTargetFrameRate(int frame_rate) {
+  if (auto sw = Software()) return sw->SetTargetFrameRate(frame_rate);
   return impl_->SetTargetFrameRate(frame_rate);
 }
 
 #if TARGET_OS_OSX
 int VideoToolboxEncoder::SetInputFrameRate(int frame_rate) {
+  if (auto sw = Software()) return sw->SetInputFrameRate(frame_rate);
   return impl_->SetInputFrameRate(frame_rate);
 }
 #endif
 
 bool VideoToolboxEncoder::SupportsDynamicEncodingSpeedPriority() const {
-  return impl_->SupportsDynamicEncodingSpeedPriority();
+  return !Software() && impl_->SupportsDynamicEncodingSpeedPriority();
 }
 
 int VideoToolboxEncoder::SetPrioritizeEncodingSpeedOverQuality(
     bool prioritize_speed) {
+  if (Software()) return -1;
   return impl_->SetPrioritizeEncodingSpeedOverQuality(prioritize_speed);
 }
 
 int VideoToolboxEncoder::GetResolution(int* width, int* height) const {
+  if (auto sw = Software()) return sw->GetResolution(width, height);
   return impl_->GetResolution(width, height);
 }
 
-std::string VideoToolboxEncoder::GetEncoderName() const { return impl_->GetEncoderName(); }
+std::string VideoToolboxEncoder::GetEncoderName() const {
+  if (auto sw = Software()) return sw->GetEncoderName();
+  return impl_->GetEncoderName();
+}
 }  // namespace minirtc

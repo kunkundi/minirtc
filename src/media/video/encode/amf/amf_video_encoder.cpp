@@ -170,8 +170,7 @@ class AmfVideoEncoder final : public MediaCodec {
   std::string GetEncoderName() const override { return properties_.name; }
 
   bool HasPersistentHevcTimeout() const override {
-    // The capture-adapter selector can still try WMF. Only the final HEVC
-    // fallback needs to tell the transport that the stream cannot progress.
+    // The capture-adapter selector can still try WMF before software HEVC.
     return !capture_device_ && codec_ == VideoCodecType::H265 && consecutive_failures_ >= 2;
   }
 
@@ -470,7 +469,7 @@ class AmfVideoEncoder final : public MediaCodec {
     ++consecutive_failures_;
     LOG_WARN("{}: {}", properties_.name, reason);
     if (HasPersistentHevcTimeout())
-      LOG_ERROR("AMD AMF HEVC encoding stopped after repeated failures; switch to AV1 and reconnect");
+      LOG_WARN("AMD AMF HEVC encoding stopped after repeated failures");
     return -1;
   }
 

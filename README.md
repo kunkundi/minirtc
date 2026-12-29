@@ -28,15 +28,15 @@ The build produces a **C++17 static library** with C function linkage. Applicati
 
 | Platform | Encoding | Decoding |
 | --- | --- | --- |
-| Windows x64 | H.264: NVENC, WMF or OpenH264; H.265: NVENC or WMF; AV1: NVENC, WMF or SVT-AV1 | H.264: NVDEC, D3D11VA or OpenH264; H.265: NVDEC or WMF with D3D11VA; AV1: NVDEC, D3D11VA or dav1d |
+| Windows x64 | H.264 NVENC / WMF → OpenH264, H.265 NVENC / WMF / AMF → Kvazaar, AV1 NVENC / WMF → SVT-AV1 | H.264: NVDEC, D3D11VA or OpenH264; H.265: NVDEC or WMF with D3D11VA; AV1: NVDEC, D3D11VA or dav1d |
 | Linux x86-64 | H.264 VA-API → NVENC → OpenH264, H.265 VA-API → NVENC → Kvazaar, AV1 NVENC → SVT-AV1 | H.264 VA-API → NVDEC → OpenH264, H.265 VA-API → NVDEC, AV1 NVDEC → dav1d |
 | Linux arm64 | H.264 VA-API → OpenH264, H.265 VA-API → Kvazaar, AV1 SVT-AV1 | H.264 VA-API → OpenH264, H.265 VA-API, AV1 dav1d |
-| macOS | H.264: VideoToolbox or OpenH264; H.265: VideoToolbox; AV1: SVT-AV1 | H.264: VideoToolbox or OpenH264; H.265: VideoToolbox; AV1: VideoToolbox or dav1d |
+| macOS | H.264 VideoToolbox → OpenH264, H.265 VideoToolbox → Kvazaar, AV1 SVT-AV1 | H.264: VideoToolbox or OpenH264; H.265: VideoToolbox; AV1: VideoToolbox or dav1d |
 | iOS | H.264: VideoToolbox; AV1: SVT-AV1 | H.264 / H.265: VideoToolbox; AV1: VideoToolbox or dav1d |
 | Android arm64 | H.264 / AV1: MediaCodec with OpenH264 / SVT-AV1 fallback | H.265: hardware MediaCodec; H.264 / AV1: MediaCodec with OpenH264 / dav1d fallback |
 | HarmonyOS arm64 (development) | H.264: OpenH264; AV1: SVT-AV1 | H.265: hardware OHCodec; H.264 / AV1: native decoding with OpenH264 / dav1d fallback |
 
-Linux builds with `USE_VAAPI` include Kvazaar as a last resort for negotiated H.265 streams. A VA-API frame error or a one-second timeout disables VA-API encoding for the rest of the connection. The replacement encoder starts with a keyframe in the same format. Reconnecting retries hardware.
+Windows, macOS and Linux builds include Kvazaar even when `USE_CUDA` or `USE_VAAPI` is disabled. After H.265 negotiation, Kvazaar can take over if hardware encoding fails to start or stops working. The replacement encoder starts with an H.265 keyframe. On Linux, a VA-API frame error or a one-second timeout disables VA-API encoding for the rest of the connection. Reconnecting retries hardware.
 
 For native connections, pass `MiniRtcVideoCodecH265` to `MiniRtcCreatePeerWithVideoCodec` to prefer HEVC Main (8-bit 4:2:0). To switch future connections to HEVC, call `MiniRtcUpdateConnectionParams` with `video_codec = MiniRtcVideoCodecH265`, hardware acceleration enabled, and the desired TURN and desktop encoding modes. HEVC negotiation checks hardware encoding for outgoing video and hardware decoding for decoded-frame callbacks. Windows can use a hardware Media Foundation encoder and a D3D11-aware HEVC decoder such as the HEVC Video Extension, or NVENC/NVDEC in CUDA builds. macOS uses VideoToolbox and Linux tries VA-API before NVENC/NVDEC. H.264 remains the default and the fallback for legacy peers. To use H.264 even when the remote peer prefers HEVC or AV1, pass `MiniRtcVideoCodecH264Only`.
 

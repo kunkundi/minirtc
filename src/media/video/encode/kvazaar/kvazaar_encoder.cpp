@@ -70,10 +70,10 @@ class KvazaarEncoder final : public MediaCodec {
     return {8192, 8192};
   }
   int GetResolution(int* width, int* height) const override {
-    if (!encoder_) return -1;
-    *width = width_;
-    *height = height_;
-    return 0;
+    const uint64_t size = resolution_.load();
+    if (width) *width = static_cast<int>(size >> 32);
+    if (height) *height = static_cast<int>(size & 0xffffffffU);
+    return size ? 0 : -1;
   }
   bool SupportsNativeFrameInput(
       MiniRtcNativeVideoFrameType type) const override {
@@ -111,7 +111,7 @@ class KvazaarEncoder final : public MediaCodec {
         (elapsed >= 2000 &&
          (fps != applied_fps_ ||
           std::abs(bitrate - applied_bitrate_) >= applied_bitrate_ / 5));
-    if (!encoder_ || w != width_ || h != height_ ||
+    if (!encoder_ || resolution_.load() != PackSize(w, h) ||
         (!first_ && (refresh || rate_change))) {
       if (!Open(w, h, bitrate, fps)) return -1;
     }
@@ -158,6 +158,10 @@ class KvazaarEncoder final : public MediaCodec {
   }
 
  private:
+  static uint64_t PackSize(int width, int height) {
+    return (static_cast<uint64_t>(width) << 32) | static_cast<uint32_t>(height);
+  }
+
   bool Open(int w, int h, int bitrate, int fps) {
     std::unique_ptr<kvz_config, decltype(api_->config_destroy)> config(
         api_->config_alloc(), api_->config_destroy);
@@ -186,12 +190,12 @@ class KvazaarEncoder final : public MediaCodec {
     if (encoder_) api_->encoder_close(encoder_);
     encoder_ = api_->encoder_open(config.get());
     if (!encoder_) {
+      resolution_.store(0);
       LOG_ERROR("Kvazaar initialization failed for {}x{} at {} fps, {} bps", w,
                 h, fps, bitrate);
       return false;
     }
-    width_ = w;
-    height_ = h;
+    resolution_.store(PackSize(w, h));
     applied_bitrate_ = bitrate;
     applied_fps_ = fps;
     last_open_ms_ = clock_->CurrentTimeMs();
@@ -202,7 +206,8 @@ class KvazaarEncoder final : public MediaCodec {
   std::shared_ptr<SystemClock> clock_;
   const kvz_api* api_ = kvz_api_get(8);
   kvz_encoder* encoder_ = nullptr;
-  int width_ = 0, height_ = 0, max_bitrate_ = 0, interval_ = 0;
+  std::atomic<uint64_t> resolution_{0};
+  int max_bitrate_ = 0, interval_ = 0;
   int applied_bitrate_ = 0, applied_fps_ = 0;
   int64_t last_open_ms_ = 0;
   bool first_ = true;
