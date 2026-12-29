@@ -9,6 +9,7 @@
  */
 
 #include "probe_controller.h"
+#include "clean_recovery_policy.h"
 
 #include <algorithm>
 #include <cassert>
@@ -90,6 +91,7 @@ std::vector<ProbeClusterConfig> ProbeController::OnNetworkAvailability(
   network_available_ = msg.network_available;
   if (!network_available_) {
     initial_retry_deadline_ = Timestamp::MinusInfinity();
+    next_clean_relay_probe_ = Timestamp::MinusInfinity();
     probe_episode_.reset();
     min_valid_probe_id_ = next_probe_cluster_id_;
     last_probe_result_id_ = -1;
@@ -292,6 +294,13 @@ void ProbeController::OnProbeHealthFeedback(
             "adopted_bps={} target_bps={} failures={}", episode.first_id,
             episode.last_id, healthy ? "healthy" : "insufficient_evidence",
             episode.adopted_rate.bps(), bitrate.bps(), probe_failure_count_);
+  // A complete cluster alone does not prove the extra rate is usable.
+  // Resume fast retries only after ordinary traffic sustains the gain.
+  if (healthy && episode.rate_before_clean_probe > DataRate::Zero() &&
+      std::min(bitrate, episode.adopted_rate) >
+          episode.rate_before_clean_probe * (1 + kProbeUncertainty)) {
+    next_clean_relay_probe_ = Timestamp::MinusInfinity();
+  }
   if (healthy && IsRecoveringProbeRisk()) {
     if (probe_failure_count_ > 0) --probe_failure_count_;
     // A low-rate recovery validates only that step. Do not reopen exponential
@@ -416,6 +425,13 @@ void ProbeController::SetAlrEndedTime(Timestamp alr_end_time) {
   alr_end_time_ = alr_end_time;
 }
 
+bool ProbeController::HasPendingDropProbe(Timestamp at_time) const {
+  return bitrate_before_last_large_drop_ > DataRate::Zero() &&
+         time_of_last_large_drop_ > last_bwe_drop_probing_time_ &&
+         at_time >= time_of_last_large_drop_ &&
+         at_time - time_of_last_large_drop_ < kBitrateDropTimeout;
+}
+
 std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
     Timestamp at_time) {
   // Probe for recovery once the estimate returns to normal after a large
@@ -436,12 +452,9 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
           kProbeFractionAfterDrop * bitrate_before_last_large_drop_;
       DataRate min_expected_probe_result =
           (1 - kProbeUncertainty) * suggested_probe;
-      TimeDelta time_since_drop = at_time - time_of_last_large_drop_;
-      TimeDelta time_since_probe = at_time - last_bwe_drop_probing_time_;
       if (min_expected_probe_result > estimated_bitrate_ &&
-          time_since_drop < kBitrateDropTimeout &&
-          time_since_probe > kMinTimeBetweenAlrProbes &&
-          time_of_last_large_drop_ > last_bwe_drop_probing_time_) {
+          HasPendingDropProbe(at_time) &&
+          at_time - last_bwe_drop_probing_time_ > kMinTimeBetweenAlrProbes) {
         LOG_DEBUG("Detected big bandwidth drop, start probing.");
         // Probe padding consumes the reduced pacing budget. A burst near
         // the old rate can delay video for hundreds of milliseconds.
@@ -487,6 +500,7 @@ void ProbeController::Reset(Timestamp at_time) {
   probe_failure_count_ = 0;
   recovery_risk_bitrate_ = DataRate::Zero();
   next_recovery_probe_time_ = Timestamp::MinusInfinity();
+  next_clean_relay_probe_ = Timestamp::MinusInfinity();
   video_started_ = false;
   alr_start_time_.reset();
   bandwidth_limited_cause_ = BandwidthLimitedCause::kDelayBasedLimited;
@@ -514,8 +528,42 @@ bool ProbeController::TimeForAlrProbe(Timestamp at_time) const {
   return false;
 }
 
-std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
-                                                        bool direct_recovery) {
+DataRate ProbeController::RecoveryProbeTarget(Timestamp at_time,
+                                              bool fast_recovery,
+                                              bool direct_recovery) const {
+  // A single step would reset the regular ALR timer and prevent discovery
+  // above the last measured ceiling.
+  if (alr_start_time_ || (!fast_recovery && !direct_recovery))
+    return DataRate::Zero();
+
+  const auto elapsed = at_time - time_last_probing_initiated_;
+  if (!relay_path_ && estimated_bitrate_ < start_bitrate_) {
+    // An early, smaller probe resets the timer and can delay recovery.
+    // Keep the regular direct retry, including discovery above startup.
+    // InitiateProbing still caps the target at the current allocation.
+    const bool below_cap = max_total_allocated_bitrate_.IsZero() ||
+                           estimated_bitrate_ < max_total_allocated_bitrate_;
+    if (elapsed < config_.alr_probing_interval || !video_started_ ||
+        !below_cap ||
+        bandwidth_limited_cause_ != BandwidthLimitedCause::kDelayBasedLimited)
+      return DataRate::Zero();
+    return estimated_bitrate_ * config_.alr_probe_scale;
+  }
+  if (!fast_recovery || (relay_path_ && at_time < next_clean_relay_probe_))
+    return DataRate::Zero();
+
+  return DataRate::BitsPerSec(CleanRecoveryProbeBps({
+      fast_recovery, relay_path_, video_started_, alr_start_time_.has_value(),
+      bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited,
+      IsRecoveringProbeRisk(), estimated_bitrate_.bps_or(0),
+      start_bitrate_.bps_or(0),
+      bitrate_before_last_large_drop_.bps_or(0),
+      (at_time - time_of_last_large_drop_).ms_or(60001),
+      max_total_allocated_bitrate_.bps_or(0), elapsed.ms_or(0)}));
+}
+
+std::vector<ProbeClusterConfig> ProbeController::Process(
+    Timestamp at_time, bool fast_recovery, bool direct_recovery) {
   if (!network_available_ || (require_video_ && !video_started_) ||
       video_paused_ || at_time < probe_hold_until_)
     return {};
@@ -580,22 +628,30 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
   }
   auto recovery = RecoverProbing(at_time);
   if (!recovery.empty()) return recovery;
-  // After a large cut even a few desktop frames can fill the reduced
-  // budget. ALR probes then stop and additive recovery can take minutes.
-  // Test one step at the ordinary ALR interval on clean routed video only.
-  // As with ALR, only a measured result can raise the estimate.
-  const bool retry_direct =
-      direct_recovery && !relay_path_ && video_started_ &&
-      !alr_start_time_ && estimated_bitrate_ < start_bitrate_ &&
-      (max_total_allocated_bitrate_.IsZero() ||
-       estimated_bitrate_ < max_total_allocated_bitrate_) &&
-      at_time - time_last_probing_initiated_ >= config_.alr_probing_interval &&
-      bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited;
-  if (TimeForAlrProbe(at_time) || retry_direct) {
+  const auto target =
+      RecoveryProbeTarget(at_time, fast_recovery, direct_recovery);
+  if (target > estimated_bitrate_) {
+    auto probes = InitiateProbing(at_time, {target}, /*probe_further=*/false);
+    if (!probes.empty()) {
+      if (HasProbeRiskPolicy() && probe_episode_) {
+        // Default to the longer interval even if no result arrives. An
+        // adopted, sustained increase can release this hold early.
+        probe_episode_->rate_before_clean_probe = estimated_bitrate_;
+        next_clean_relay_probe_ = at_time +
+            TimeDelta::Millis(relay_config_.failed_probe_backoff_ms);
+      }
+      // Entering ALR on the next tick must not schedule another burst for
+      // the same drop while this measurement is still in flight.
+      if (HasPendingDropProbe(at_time)) last_bwe_drop_probing_time_ = at_time;
+      LOG_DEBUG("Clean recovery probe: current_bps={} target_bps={} relay={}",
+                estimated_bitrate_.bps(), probes.back().target_data_rate.bps(),
+                relay_path_);
+      return probes;
+    }
+  }
+  if (TimeForAlrProbe(at_time)) {
     return InitiateProbing(
-        at_time,
-        std::vector<DataRate>{estimated_bitrate_ * config_.alr_probe_scale},
-        /*probe_further=*/!retry_direct);
+        at_time, {estimated_bitrate_ * config_.alr_probe_scale}, true);
   }
   // A normal-state transition can arrive just before the cooldown expires.
   // Keep that one recovery opportunity within GCC's original five-second
@@ -735,6 +791,7 @@ void ProbeController::OnVideoPacketSent() { video_started_ = true; }
 void ProbeController::OnVideoSendPaused(bool paused) {
   if (video_paused_ == paused) return;
   video_paused_ = paused;
+  next_clean_relay_probe_ = Timestamp::MinusInfinity();
   probe_episode_.reset();
   video_started_ = false;
   min_valid_probe_id_ = next_probe_cluster_id_;
@@ -831,7 +888,7 @@ void ProbeController::LogState(Timestamp at_time) const {
             initial_retry_deadline_.IsFinite()
                 ? std::max<int64_t>(0, (initial_retry_deadline_ - at_time).ms())
                 : 0,
-            max_total_allocated_bitrate_.bps(),
+            max_total_allocated_bitrate_.bps_or(0),
             failed_probe_ceiling_.IsFinite() &&
                     (at_time < failed_probe_ceiling_expires_ || IsRecoveringProbeRisk())
                 ? failed_probe_ceiling_.bps() : 0,

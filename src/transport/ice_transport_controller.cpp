@@ -4635,8 +4635,27 @@ void IceTransportController::PostUpdates(
           }
 
           ++context->mapping_stability_count;
+          // Do not turn a momentary clean-path bandwidth estimate into a
+          // repeated spatial/keyframe reset. Real loss, sustained latency or
+          // pacer pressure retains the existing shorter confirmation window.
+          const bool quiet_screen_downscale =
+              !raising_ceiling && candidate_area < ceiling_area &&
+              is_screen_content &&
+              media_config_.video_degradation_preference ==
+                  MiniRtcVideoDegradationPreferenceBalanced &&
+              network_estimate.loss_rate_ratio == 0 &&
+              network_rtt_ms > 0 &&
+              network_rtt_ms <= VideoAdaptationPolicy::kStaticContentMaxRttMs &&
+              controller_ && !controller_->IsOverusing() &&
+              !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 &&
+              paced_sender_ &&
+              paced_sender_->ExpectedQueueTime() <
+                  TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
+              paced_sender_->OldestPacketWaitTime() <
+                  TimeDelta::Millis(kDesktopPacerQueueLimitMs);
           if (!VideoAdaptationPolicy::IsBandwidthMappingStable(
-                  now_ms, context->pending_mapped_since_ms)) {
+                  now_ms, context->pending_mapped_since_ms,
+                  quiet_screen_downscale)) {
             continue;
           }
 
@@ -5113,15 +5132,23 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
 
       const int media_bps = static_cast<int>(context->fec_protection.media_bitrate_bps);
       int delta_fps = 0;
-      if (media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
-          media_config_.video_degradation_preference ==
-              MiniRtcVideoDegradationPreferenceMaintainResolution &&
+      const bool clean_transport =
           video_network_estimate_ && video_network_estimate_->loss_rate_ratio == 0 &&
           video_network_estimate_->round_trip_time <=
               TimeDelta::Millis(VideoAdaptationPolicy::kStaticContentMaxRttMs) &&
           !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 && paced_sender_ &&
           paced_sender_->ExpectedQueueTime() < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
-          paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs)) {
+          paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs);
+      // Balanced desktops can also make use of measured tiny delta frames.
+      // The estimator reserves headroom, charges actual keyframes and stops
+      // boosting immediately when deltas grow, stale data or frame drops occur.
+      if (VideoAdaptationPolicy::AllowMeasuredDeltaCadence(
+              media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent,
+              media_config_.video_degradation_preference ==
+                  MiniRtcVideoDegradationPreferenceMaintainResolution,
+              media_config_.video_degradation_preference ==
+                  MiniRtcVideoDegradationPreferenceBalanced,
+              clean_transport)) {
         delta_fps = context->video_rate_control.DeltaFrameRateForBudget(now_ms, media_bps);
         if (relay_path_state_.load() != 0 || !controller_ || controller_->IsOverusing())
           delta_fps = std::min(delta_fps, VideoAdaptationPolicy::kBalancedFrameRate);

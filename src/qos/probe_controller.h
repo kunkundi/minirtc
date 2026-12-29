@@ -115,8 +115,11 @@ class ProbeController {
   // `enable_periodic_alr_probing_`, `network_available_` and the path profile.
   void Reset(Timestamp at_time);
 
+  // Fast recovery requires sustained low queueing across all packets.
+  // Direct recovery preserves the existing periodic retry below startup.
   [[nodiscard]] std::vector<ProbeClusterConfig> Process(
-      Timestamp at_time, bool direct_recovery = false);
+      Timestamp at_time, bool fast_recovery = false,
+      bool direct_recovery = false);
 
  private:
   enum class State {
@@ -134,6 +137,9 @@ class ProbeController {
   [[nodiscard]] std::vector<ProbeClusterConfig> InitiateProbing(
       Timestamp now, const std::vector<DataRate>& bitrates_to_probe,
       bool probe_further);
+  DataRate RecoveryProbeTarget(Timestamp at_time, bool fast_recovery,
+                               bool direct_recovery) const;
+  bool HasPendingDropProbe(Timestamp at_time) const;
   bool TimeForAlrProbe(Timestamp at_time) const;
   std::vector<ProbeClusterConfig> ContinueProbing(Timestamp at_time);
   const char* ProbeResultBlockReason(Timestamp at_time,
@@ -201,6 +207,7 @@ class ProbeController {
     int last_id = -1;
     DataRate highest_target = DataRate::Zero();
     DataRate adopted_rate = DataRate::Zero();
+    DataRate rate_before_clean_probe = DataRate::Zero();
     Timestamp adopted_at = Timestamp::MinusInfinity();
     Timestamp last_feedback = Timestamp::MinusInfinity();
     Timestamp overuse_since = Timestamp::MinusInfinity();
@@ -214,6 +221,10 @@ class ProbeController {
   // until ordinary traffic has exercised that range successfully.
   DataRate recovery_risk_bitrate_ = DataRate::Zero();
   Timestamp next_recovery_probe_time_ = Timestamp::MinusInfinity();
+
+  // Only delays extra clean-path measurements. Ordinary probes and
+  // congestion backoff keep their own schedules.
+  Timestamp next_clean_relay_probe_ = Timestamp::MinusInfinity();
 
   int32_t next_probe_cluster_id_ = 1;
 
