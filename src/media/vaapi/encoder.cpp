@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 
 #include "device.h"
 #include "headers.h"
@@ -8,6 +10,21 @@
 
 namespace minirtc::vaapi {
 namespace {
+
+// Per-frame hardware encode budget. Some i915/iHD combinations hang the GPU
+// for seconds and then report success after a context reset, so VAStatus
+// alone never triggers the software fallback. 0 disables the watchdog.
+int64_t VaapiEncodeTimeoutMs() {
+  static const int64_t timeout = [] {
+    const char* value = std::getenv("MINIRTC_VAAPI_ENCODE_TIMEOUT_MS");
+    if (!value || !*value) return int64_t{500};
+    char* end = nullptr;
+    const long long parsed = std::strtoll(value, &end, 10);
+    if (!end || *end != '\0' || parsed < 0) return int64_t{500};
+    return static_cast<int64_t>(parsed);
+  }();
+  return timeout;
+}
 
 class VaEncoder final : public MediaCodec {
  public:
@@ -18,6 +35,7 @@ class VaEncoder final : public MediaCodec {
   int Init(const MediaCodecConfig& config) override {
     config_ = config;
     index_ = 0;
+    warmup_pending_ = true;
     max_bitrate_ = config.max_bitrate;
     interval_ = std::clamp(config.key_frame_interval, 1, 32767);
     auto [w, h] =
@@ -126,7 +144,9 @@ class VaEncoder final : public MediaCodec {
           !device_.Configure(w, h, 3))
         return -1;
       index_ = 0;
+      warmup_pending_ = true;
     }
+    const auto encode_start = std::chrono::steady_clock::now();
     if (force_.exchange(false) || index_ >= interval_) index_ = 0;
     const bool key = !index_;
     if (!device_.Upload(input)) return -1;
@@ -145,6 +165,24 @@ class VaEncoder final : public MediaCodec {
     if (key && codec_ == VideoCodecType::H265 &&
         !Header::FixHevcWindow(bytes_, w, h))
       return -1;
+    const int64_t timeout_ms = VaapiEncodeTimeoutMs();
+    const int64_t elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - encode_start)
+            .count();
+    // The first frame after init/reconfigure may legitimately be slow
+    // (firmware/context warmup), so allow 4x the budget once. A multi-second
+    // GPU hang still exceeds that and falls back immediately.
+    const int64_t budget_ms =
+        warmup_pending_ ? timeout_ms * 4 : timeout_ms;
+    warmup_pending_ = false;
+    if (timeout_ms > 0 && elapsed_ms > budget_ms) {
+      LOG_WARN(
+          "VA-API encode took {} ms (budget {} ms); assuming GPU hang",
+          elapsed_ms, budget_ms);
+      index_ = 0;
+      return -1;
+    }
     ++index_;
     EncodedFrame frame(bytes_.data(), bytes_.size(), w, h);
     frame.SetFrameType(key ? kVideoFrameKey : kVideoFrameDelta);
@@ -315,6 +353,7 @@ class VaEncoder final : public MediaCodec {
   int max_bitrate_ = 0, interval_ = 0, index_ = 0, idr_id_ = 0;
   std::atomic<int> bitrate_{0}, fps_{0};
   std::atomic<bool> force_{false};
+  bool warmup_pending_ = true;
   VAPictureH264 previous_h264_{};
   VAPictureHEVC previous_hevc_{};
   std::vector<uint8_t> bytes_;
