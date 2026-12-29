@@ -1,0 +1,23 @@
+# 用途：在 fork 上用 GitHub Actions 免费运行器编译验证 VAAPI 看门狗补丁；输入为补丁分支代码，输出为构建成功/失败日志；验证完提 PR 前删除本文件，不进上游。
+name: build-linux
+on:
+  workflow_dispatch:
+  push:
+    branches: [vaapi-encode-watchdog]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libva-dev libdrm-dev pkg-config
+      - name: Install xmake
+        run: |
+          curl -fsSL https://xmake.io/shget.text | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build minirtc (VAAPI on, CUDA off)
+        run: |
+          xmake f -m release --USE_CUDA=false --USE_VAAPI=true -y
+          xmake b minirtc
