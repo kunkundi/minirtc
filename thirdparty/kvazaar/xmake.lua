@@ -20,11 +20,12 @@ package("kvazaar")
             "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_TESTS=OFF",
             "-DBUILD_KVAZAAR_BINARY=OFF", "-DUSE_CRYPTO=OFF"
         })
-        os.cp("LICENSE", package:installdir("share/licenses/kvazaar") .. "/")
+        local licenses = package:installdir("share/licenses/kvazaar")
+        os.cp("LICENSE", path.join(licenses, "LICENSE"))
         if package:is_plat("windows") then
-            os.cp("src/threadwrapper/LICENSE", package:installdir("share/licenses/kvazaar/ThreadWrapper-LICENSE"))
+            os.cp("src/threadwrapper/LICENSE", path.join(licenses, "ThreadWrapper-LICENSE"))
             local notice = assert(io.readfile("src/extras/getopt.c"):match("^/%*.-%*/"))
-            io.writefile(package:installdir("share/licenses/kvazaar/getopt-LICENSE"), notice)
+            io.writefile(path.join(licenses, "getopt-LICENSE"), notice)
         end
     end)
 
