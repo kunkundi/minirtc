@@ -169,6 +169,13 @@ bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
          video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced;
 }
 
+int ResolutionAdapter::RecommendedMediaBitrate(int width, int height) const {
+  const int pixels = video_bitrate::EffectivePixels(video_quality_, width, height);
+  if (video_content_type_ != MiniRtcVideoContentTypeScreenContent)
+    return video_bitrate::RealtimeRate(pixels);
+  return video_bitrate::ScreenRates(pixels, video_frame_rate_).recommended_bps;
+}
+
 int ResolutionAdapter::MaxMediaBitrate(int width, int height) const {
   if (video_content_type_ != MiniRtcVideoContentTypeScreenContent)
     return std::numeric_limits<int>::max();  // Camera uses its transport allocation.
@@ -194,6 +201,7 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
                                           int affordable_delta_fps) const {
   if (video_content_type_ != MiniRtcVideoContentTypeScreenContent ||
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
+      video_degradation_preference_ == MiniRtcVideoDegradationPreferenceDisabled ||
       width <= 0 || height <= 0) {
     return video_frame_rate_;
   }
@@ -304,7 +312,8 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
       std::min(limits.front().width * limits.front().height, max_pixels);
 
   int64_t estimated_pixels = max_pixels;
-  if (video_degradation_preference_ != MiniRtcVideoDegradationPreferenceMaintainResolution) {
+  if (video_degradation_preference_ != MiniRtcVideoDegradationPreferenceMaintainResolution &&
+      video_degradation_preference_ != MiniRtcVideoDegradationPreferenceDisabled) {
     if (video_content_type_ == MiniRtcVideoContentTypeScreenContent) {
       // Invert the same piecewise-linear curve used to build the tier table.
       int previous_pixels = 0, previous_bps = 0;

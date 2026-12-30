@@ -431,7 +431,7 @@ int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
       !remote_id_size || quality < MiniRtcVideoQualityLow ||
       quality > MiniRtcVideoQualityHigh ||
       !minirtc::IsLiveVideoFrameRate(frame_rate) ||
-      preference > MiniRtcVideoDegradationPreferenceBalanced)
+      preference > MiniRtcVideoDegradationPreferenceDisabled)
     return -1;
   return peer_ptr->peer_connection->UpdateVideoSettings(
       std::string(remote_id, remote_id_size), quality, frame_rate, preference);

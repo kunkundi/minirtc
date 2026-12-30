@@ -90,7 +90,7 @@ int DataChannelTransport::UpdateVideoSettings(
     MiniRtcVideoDegradationPreference preference) {
   if (quality < MiniRtcVideoQualityLow || quality > MiniRtcVideoQualityHigh ||
       !minirtc::IsLiveVideoFrameRate(frame_rate) ||
-      preference > MiniRtcVideoDegradationPreferenceBalanced)
+      preference > MiniRtcVideoDegradationPreferenceDisabled)
     return -1;
   std::future<int> result;
   {

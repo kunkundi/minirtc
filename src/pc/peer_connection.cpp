@@ -85,6 +85,9 @@ MiniRtcVideoDegradationPreference ParseVideoDegradationPreference(
   if (value == "balanced") {
     return MiniRtcVideoDegradationPreferenceBalanced;
   }
+  if (value == "disabled" || value == "fixed") {
+    return MiniRtcVideoDegradationPreferenceDisabled;
+  }
   if (value != "maintain_frame_rate" && value != "frame_rate_priority") {
     LOG_WARN(
         "Invalid video degradation preference [{}], using "
@@ -99,7 +102,8 @@ MiniRtcVideoDegradationPreference NormalizeVideoDegradationPreference(
     MiniRtcVideoDegradationPreference value) {
   if (value == MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
       value == MiniRtcVideoDegradationPreferenceMaintainResolution ||
-      value == MiniRtcVideoDegradationPreferenceBalanced) {
+      value == MiniRtcVideoDegradationPreferenceBalanced ||
+      value == MiniRtcVideoDegradationPreferenceDisabled) {
     return value;
   }
   LOG_WARN(
@@ -116,6 +120,8 @@ const char* VideoDegradationPreferenceToString(
       return "maintain_frame_rate";
     case MiniRtcVideoDegradationPreferenceBalanced:
       return "balanced";
+    case MiniRtcVideoDegradationPreferenceDisabled:
+      return "disabled";
     case MiniRtcVideoDegradationPreferenceMaintainResolution:
     default:
       return "maintain_resolution";

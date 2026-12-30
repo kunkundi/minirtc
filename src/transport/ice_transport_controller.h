@@ -229,6 +229,7 @@ class IceTransportController
   void ResetFecAdaptation(bool reset_feedback = true);
   void UpdateControlState();
   void UpdateCongestedState();
+  bool IsFixedRateDirectModeLocked() const;
   bool CanProbeWithoutMedia();
   void UpdateMediaTransportState();
   std::optional<bool> GetCongestedStateUpdate() const;
@@ -772,6 +773,8 @@ class IceTransportController
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
   std::atomic<int> host_direct_path_state_{-1};
+  std::atomic<int64_t> fixed_rate_pacing_bps_{0};
+  int64_t applied_fixed_rate_pacing_bps_ = 0;  // Accessed only on task_queue_cc_.
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.
   double cwnd_reduce_ratio_ = 0;  // Protected by stream_senders_mutex_.
   std::atomic<int64_t> video_transport_bitrate_bps_{MINIRTC_INIT_BITRATE};
