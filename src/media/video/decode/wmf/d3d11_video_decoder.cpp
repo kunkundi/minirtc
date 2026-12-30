@@ -113,6 +113,12 @@ HRESULT ReadNv12(ID3D11Texture2D* texture, UINT subresource, UINT x, UINT y,
   const auto* source = static_cast<const uint8_t*>(mapped.pData);
   CopyNv12Rows(source, pitch, desc.Height, x, y, width, height, destination);
   context->Unmap(staging.Get(), 0);
+  // A zero-filled chroma plane renders green, even on an otherwise black
+  // desktop. Check the visible bytes before range conversion can mask it.
+  const auto* uv = destination + size_t(width) * height;
+  if (std::all_of(uv, uv + size_t(width) * height / 2,
+                  [](uint8_t value) { return value == 0; }))
+    return MF_E_INVALID_STREAM_DATA;
   color.Normalize(destination, width, height);
   return S_OK;
 }
@@ -128,6 +134,7 @@ class DecodedTexture {
     return refs;
   }
   bool Available() const { return refs_.load() == 1; }
+  bool CorruptReadback() const { return corrupt_readback_.load(); }
 
   NativeVideoFrameRef Store(ID3D11Device* device, ID3D11DeviceContext* context,
                             ID3D11Texture2D* source, UINT subresource, UINT x,
@@ -155,6 +162,7 @@ class DecodedTexture {
     x_ = x;
     y_ = y;
     color_ = color;
+    corrupt_readback_ = false;
     frame.owner = this;
     frame.retain = [](void* p) { static_cast<DecodedTexture*>(p)->AddRef(); };
     frame.release = [](void* p) { static_cast<DecodedTexture*>(p)->Release(); };
@@ -162,17 +170,18 @@ class DecodedTexture {
       auto& self = *static_cast<DecodedTexture*>(p);
       if (!dst || size < size_t(self.width_) * self.height_ * 3 / 2) return -1;
       std::lock_guard lock(self.readback_mutex_);
-      return SUCCEEDED(ReadNv12(self.texture_.Get(), 0, self.x_, self.y_,
-                                self.width_, self.height_, self.color_,
-                                self.staging_, dst))
-                 ? 0
-                 : -1;
+      const HRESULT hr = ReadNv12(self.texture_.Get(), 0, self.x_, self.y_,
+                                  self.width_, self.height_, self.color_,
+                                  self.staging_, dst);
+      if (hr == MF_E_INVALID_STREAM_DATA) self.corrupt_readback_ = true;
+      return SUCCEEDED(hr) ? 0 : -1;
     };
     return NativeVideoFrameRef(&frame);
   }
 
  private:
   std::atomic<ULONG> refs_{1};
+  std::atomic<bool> corrupt_readback_{false};
   ComPtr<ID3D11Texture2D> texture_, staging_;
   std::mutex readback_mutex_;
   UINT x_ = 0, y_ = 0, width_ = 0, height_ = 0;
@@ -183,6 +192,7 @@ struct FrameOutput {
   DecodedFrame frame;
   // Retains pooled pixels until the caller has finished its callback.
   NativeVideoFrameRef native;
+  DecodedTexture* texture = nullptr;  // Kept alive by native.
 };
 
 bool HasKeySlice(const ReceivedFrame& frame, bool hevc) {
@@ -219,6 +229,7 @@ class D3D11VideoDecoder::Impl {
     context_.Reset();
     device_.Reset();
     timestamps_.clear();
+    needs_key_frame_ = false;
     width_ = height_ = crop_x_ = crop_y_ = 0;
   }
 
@@ -457,6 +468,7 @@ class D3D11VideoDecoder::Impl {
             slot->Store(device_.Get(), context_.Get(), texture.Get(),
                         subresource, crop_x_, crop_y_, width_, height_, color_);
         native_textures_supported_ = bool(output.native);
+        if (output.native) output.texture = slot.Get();
         if (!native_textures_supported_)
           LOG_WARN("D3D11 decoder texture allocation failed; using CPU frames");
         break;
@@ -493,6 +505,22 @@ class D3D11VideoDecoder::Impl {
     return S_OK;
   }
 
+  // S_FALSE asks the transport for a fresh reference chain without treating
+  // a damaged picture as a permanent hardware decoder failure.
+  HRESULT DiscardCorruptFrame(const char* reason) {
+    // A retained texture may report a bad readback after another output
+    // already triggered recovery or switched to the software decoder.
+    if (!decoder_ || needs_key_frame_) return S_FALSE;
+    LOG_WARN("Discarding corrupt Media Foundation {} frame ({}x{}, {}); "
+             "waiting for a key frame", VideoCodecMime(codec_), width_,
+             height_, reason);
+    needs_key_frame_ = true;
+    const HRESULT hr = decoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    if (FAILED(hr)) return hr;
+    timestamps_.clear();
+    return S_FALSE;
+  }
+
   HRESULT ReadFrames(std::vector<FrameOutput>& output) {
     // Bound retries for malformed streams and repeated driver stream changes.
     for (unsigned i = 0; i < 64; ++i) {
@@ -506,8 +534,13 @@ class D3D11VideoDecoder::Impl {
       }
       if (FAILED(hr)) return hr;
       if (!sample) continue;
+      if (MFGetAttributeUINT32(sample.Get(), MFSampleExtension_FrameCorruption,
+                               FALSE))
+        return DiscardCorruptFrame("FrameCorruption");
       FrameOutput frame;
       const HRESULT copied = CopyFrame(sample.Get(), frame);
+      if (copied == MF_E_INVALID_STREAM_DATA)
+        return DiscardCorruptFrame("invalid NV12 output");
       if (FAILED(copied)) return copied;
       output.push_back(std::move(frame));
     }
@@ -517,6 +550,7 @@ class D3D11VideoDecoder::Impl {
   HRESULT SubmitFrame(const ReceivedFrame& frame,
                       std::vector<FrameOutput>& output, bool clean_point) {
     if (!decoder_) return MF_E_NOT_INITIALIZED;
+    if (needs_key_frame_ && !clean_point) return S_FALSE;
     ComPtr<IMFSample> sample;
     const LONGLONG time = next_time_;
     next_time_ += 166667;
@@ -524,22 +558,24 @@ class D3D11VideoDecoder::Impl {
         wmf::CreateSample(frame.Buffer(), frame.Size(), time, 166667, sample);
     if (FAILED(hr)) return hr;
     if (clean_point) sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
+    if (needs_key_frame_) sample->SetUINT32(MFSampleExtension_Discontinuity, TRUE);
     hr = decoder_->ProcessInput(0, sample.Get(), 0);
     if (hr == MF_E_NOTACCEPTING) {
       hr = ReadFrames(output);
-      if (FAILED(hr)) return hr;
+      if (hr != S_OK) return hr;
       // The rejected input was not consumed. Retry that exact sample.
       hr = decoder_->ProcessInput(0, sample.Get(), 0);
     }
     if (FAILED(hr)) return hr;
+    needs_key_frame_ = false;
     timestamps_[time] = {frame.CapturedTimestamp(), frame.ReceivedTimestamp()};
     if (timestamps_.size() > 64) return MF_E_NOTACCEPTING;
     return ReadFrames(output);
   }
 
   bool StartSoftwareHevc(HRESULT hardware_error) {
-    hevc_needs_key_ = true;
     const HRESULT hr = Initialize(Mode::SoftwareHevc);
+    needs_key_frame_ = true;
     if (FAILED(hr)) {
       LOG_WARN("H.265 D3D11VA failed (0x{:08x}); software decoder unavailable (0x{:08x})",
                static_cast<uint32_t>(hardware_error), static_cast<uint32_t>(hr));
@@ -554,10 +590,10 @@ class D3D11VideoDecoder::Impl {
   int DecodeHevc(const ReceivedFrame& frame, std::vector<FrameOutput>& output) {
     // An established MFT reads picture types from the Annex B stream itself.
     // Only inspect the NAL units when a decoder needs a random-access point.
-    const bool recovery_key = hevc_needs_key_ && HasKeySlice(frame, true);
-    if (hevc_needs_key_ && !recovery_key) return -1;
+    const bool recovery_key = needs_key_frame_ && HasKeySlice(frame, true);
+    if (needs_key_frame_ && !recovery_key) return -1;
     if (!decoder_ && FAILED(Initialize(hevc_mode_))) return -1;
-    HRESULT hr = SubmitFrame(frame, output, recovery_key);
+    HRESULT hr = SubmitFrame(frame, output, recovery_key || frame.IsKeyFrame());
     if (FAILED(hr) && hevc_mode_ == Mode::Hardware) {
       if (!StartSoftwareHevc(hr)) return -1;
       if (!recovery_key && !HasKeySlice(frame, true)) return -1;
@@ -568,11 +604,10 @@ class D3D11VideoDecoder::Impl {
       LOG_WARN("Media Foundation software H.265 decoding failed (0x{:08x})",
                static_cast<uint32_t>(hr));
       Reset();
-      hevc_needs_key_ = true;
+      needs_key_frame_ = true;
       return -1;
     }
-    hevc_needs_key_ = false;
-    return 0;
+    return hr == S_FALSE ? -1 : 0;
   }
 
   int StartFallback() {
@@ -594,7 +629,7 @@ class D3D11VideoDecoder::Impl {
   bool av1_needs_config_ = true;
   bool initialized_ = false;
   Mode hevc_mode_ = Mode::Hardware;
-  bool hevc_needs_key_ = false;
+  bool needs_key_frame_ = false;
   std::shared_ptr<NativeNv12FramePool> pool_;
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3D11DeviceContext> context_;
@@ -633,7 +668,6 @@ int D3D11VideoDecoder::Init() {
     impl_->av1_sequence_ = {};
     impl_->av1_needs_config_ = true;
     impl_->hevc_mode_ = Impl::Mode::Hardware;
-    impl_->hevc_needs_key_ = false;
     const HRESULT hr = impl_->Initialize();
     if (SUCCEEDED(hr)) {
       impl_->initialized_ = true;
@@ -674,8 +708,11 @@ int D3D11VideoDecoder::Decode(
           impl_->av1_needs_config_ = FAILED(hr);
         }
       }
-      if (SUCCEEDED(hr)) hr = impl_->SubmitFrame(*frame, output, av1.key_frame);
-      if (SUCCEEDED(hr)) return 0;
+      const bool key_frame = impl_->codec_ == VideoCodecType::AV1
+                                 ? av1.key_frame
+                                 : frame->IsKeyFrame();
+      if (SUCCEEDED(hr)) hr = impl_->SubmitFrame(*frame, output, key_frame);
+      if (SUCCEEDED(hr)) return hr == S_FALSE ? -1 : 0;
       LOG_WARN("D3D11VA decoding failed (0x{:08x}); using software decoding",
                static_cast<uint32_t>(hr));
       if (impl_->StartFallback() != 0) return -1;
@@ -697,6 +734,12 @@ int D3D11VideoDecoder::Decode(
   for (auto& decoded : output) {
     decoded.frame.SetNativeFrame(decoded.native.Get());
     if (callback) callback(&decoded.frame);
+    // The AMD OpenGL path reads the retained texture inside the callback.
+    // Do not force a GPU readback on renderers that consume it directly.
+    if (decoded.texture && decoded.texture->CorruptReadback()) {
+      impl_->worker_.Call([&] { impl_->DiscardCorruptFrame("zero NV12 chroma"); });
+      return -1;
+    }
   }
   return result;
 }
