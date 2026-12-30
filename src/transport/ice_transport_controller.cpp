@@ -37,6 +37,9 @@ namespace {
 
 constexpr int64_t kDesktopPacerQueueLimitMs = 100;
 constexpr int64_t kDesktopFrameAdmissionQueueMs = 80;
+// Safety-only queue bounds when sender QoS adaptation is disabled on direct/LAN paths.
+constexpr int64_t kFixedRatePacerQueueLimitMs = 300;
+constexpr int64_t kFixedRateAdmissionQueueMs = 250;
 // Rolling window shared by the encode queue delay and the encode stage timings
 // below. File scope so the capture-side copy, which is measured before the
 // frame reaches the encode queue, can use the same window.
@@ -74,7 +77,9 @@ float DetailQpThreshold(VideoCodecType codec, bool average) {
 bool AdaptsDesktopResolution(const MediaCodecConfig& config) {
   return config.video_content_type == MiniRtcVideoContentTypeScreenContent &&
          config.video_degradation_preference !=
-             MiniRtcVideoDegradationPreferenceMaintainResolution;
+             MiniRtcVideoDegradationPreferenceMaintainResolution &&
+         config.video_degradation_preference !=
+             MiniRtcVideoDegradationPreferenceDisabled;
 }
 
 }  // namespace
@@ -971,15 +976,20 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   }
 
   if (task_queue_encode_) {
+    const bool fixed_rate_direct = IsFixedRateDirectModeLocked();
     const auto& startup = context->startup;
     const int64_t now_ms = clock_->CurrentTimeMs();
-    if (now_ms < startup.guard_until_ms) return 0;
-    int admission_fps = context->admission_frame_rate.value_or(media_config_.max_frame_rate);
-    if (startup.retry) {
-      // Do not delay a receiver-requested startup retry at low cadence.
-      admission_fps = std::min(media_config_.max_frame_rate, 30);
-    } else if (now_ms < startup.settle_until_ms) {
-      admission_fps = std::min(admission_fps, 8);
+    if (!fixed_rate_direct && now_ms < startup.guard_until_ms) return 0;
+    int admission_fps = fixed_rate_direct
+        ? media_config_.max_frame_rate
+        : context->admission_frame_rate.value_or(media_config_.max_frame_rate);
+    if (!fixed_rate_direct) {
+      if (startup.retry) {
+        // Do not delay a receiver-requested startup retry at low cadence.
+        admission_fps = std::min(media_config_.max_frame_rate, 30);
+      } else if (now_ms < startup.settle_until_ms) {
+        admission_fps = std::min(admission_fps, 8);
+      }
     }
     VideoSendDiagnostics::AdmissionSample sample{
         0, 0, context->fec_protection.media_bitrate_bps, admission_fps,
@@ -1005,33 +1015,40 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         context->video_rate_control.SetRates(media_config_.init_bitrate,
                                             media_config_.min_bitrate, 0);
       }
-      // Only live captures may resume a stalled AV1 desktop. Detail repeats
-      // use the ordinary dropper in EncodeDesktopDetail.
-      const bool allow_delta_recovery =
-          video_codec_type_ == VideoCodecType::AV1 &&
-          media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
-          media_config_.video_degradation_preference ==
-              MiniRtcVideoDegradationPreferenceBalanced &&
-          resolution_adapter_ && !context->resolution_upgrade_network_blocked &&
-          paced_sender_ && !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01;
-      if (context->video_rate_control.DropFrame(
-              clock_->CurrentTimeUs(), admission_fps, keyframe_pending,
-              allow_delta_recovery)) {
-        context->video_send_diagnostics.OnSkipped(
-            now_ms, VideoSendDiagnostics::SkipReason::kRate, sample);
-        return 0;
+      if (!fixed_rate_direct) {
+        // Only live captures may resume a stalled AV1 desktop. Detail repeats
+        // use the ordinary dropper in EncodeDesktopDetail.
+        const bool allow_delta_recovery =
+            video_codec_type_ == VideoCodecType::AV1 &&
+            media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
+            media_config_.video_degradation_preference ==
+                MiniRtcVideoDegradationPreferenceBalanced &&
+            resolution_adapter_ && !context->resolution_upgrade_network_blocked &&
+            paced_sender_ && !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01;
+        if (context->video_rate_control.DropFrame(
+                clock_->CurrentTimeUs(), admission_fps, keyframe_pending,
+                allow_delta_recovery)) {
+          context->video_send_diagnostics.OnSkipped(
+              now_ms, VideoSendDiagnostics::SkipReason::kRate, sample);
+          return 0;
+        }
       }
     }
     if (media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
         paced_sender_) {
       const auto backlog = paced_sender_->GetVideoBacklog();
       // Coalesce refreshes until the preceding IDR has left the pacer.
-      if (backlog.keyframe_ssrc && backlog.keyframe_ssrc == context->ssrc.value_or(0) &&
+      if (!fixed_rate_direct && backlog.keyframe_ssrc &&
+          backlog.keyframe_ssrc == context->ssrc.value_or(0) &&
           (keyframe_pending || now_ms < startup.recovery_until_ms)) return 0;
+      const int64_t admission_queue_limit_ms =
+          fixed_rate_direct ? kFixedRateAdmissionQueueMs : kDesktopFrameAdmissionQueueMs;
+      const int64_t pacer_oldest_limit_ms =
+          fixed_rate_direct ? kFixedRatePacerQueueLimitMs : kDesktopPacerQueueLimitMs;
       const bool expected_queue_full =
-          backlog.remaining >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
+          backlog.remaining >= TimeDelta::Millis(admission_queue_limit_ms);
       const bool oldest_packet_expired =
-          backlog.oldest >= TimeDelta::Millis(kDesktopPacerQueueLimitMs);
+          backlog.oldest >= TimeDelta::Millis(pacer_oldest_limit_ms);
       sample.pacing_kbps = backlog.pacing_kbps;
       sample.media_debt_ms = backlog.media_debt_ms;
       context->video_send_diagnostics.OnAdmission(
@@ -1355,17 +1372,22 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
               frame, capture_ms + 100, 2});
         }
         context->video_rate_control.OnEncoderInput(input_time_ms);
-        // Publish a new budget ceiling before its first encode, including an
-        // IDR. Waiting for a measured cadence leaves rate control at the old FPS.
-        input_frame_rate = context->encoder_input_cadence.Observe(
-            input_time_ms, self->media_config_.max_frame_rate,
-            context->admission_frame_rate);
-        // A 1 fps idle measurement gives VideoToolbox a full second of bits
-        // per picture when motion resumes. The resulting drops can keep the
-        // measured rate low even as capture returns to full speed.
-        if (input_frame_rate && use_admission_rate) {
-          input_frame_rate = context->admission_frame_rate.value_or(
-              self->media_config_.max_frame_rate);
+        if (self->IsFixedRateDirectModeLocked()) {
+          if (context->applied_input_frame_rate != self->media_config_.max_frame_rate)
+            input_frame_rate = self->media_config_.max_frame_rate;
+        } else {
+          // Publish a new budget ceiling before its first encode, including an
+          // IDR. Waiting for a measured cadence leaves rate control at the old FPS.
+          input_frame_rate = context->encoder_input_cadence.Observe(
+              input_time_ms, self->media_config_.max_frame_rate,
+              context->admission_frame_rate);
+          // A 1 fps idle measurement gives VideoToolbox a full second of bits
+          // per picture when motion resumes. The resulting drops can keep the
+          // measured rate low even as capture returns to full speed.
+          if (input_frame_rate && use_admission_rate) {
+            input_frame_rate = context->admission_frame_rate.value_or(
+                self->media_config_.max_frame_rate);
+          }
         }
       }
       // Already on the encode queue. Feed cadence even when bitrate stayed
@@ -1542,6 +1564,7 @@ void IceTransportController::HoldStartupProbes(int64_t duration_ms) {
 bool IceTransportController::PrepareStartupKeyframe(
     const std::shared_ptr<StreamContext>& context, int64_t frame_bitrate,
     bool* force_keyframe) {
+  if (IsFixedRateDirectModeLocked()) return false;
   // Called under the sender lock, after admission. A stream gets one cold
   // start even when the source or the user's quality preference changes.
   auto& startup = context->startup;
@@ -2055,7 +2078,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
 
   // Resolution priority adapts temporal load through the frame dropper before
   // encoding. Keep its spatial detail while the network budget recovers.
-  if (maintain_resolution || context->startup.pixel_limit) {
+  if (maintain_resolution || IsFixedRateDirectModeLocked() ||
+      context->startup.pixel_limit) {
     return;
   }
 
@@ -3677,8 +3701,12 @@ int IceTransportController::UpdateVideoSettings(
         adapter.GetResolution(config.init_bitrate, width, height, &config.init_width,
                               &config.init_height);
       }
-      config.init_bitrate = config.average_bitrate = std::min(
-          config.init_bitrate, adapter.MaxMediaBitrate(config.init_width, config.init_height));
+      config.init_bitrate = config.average_bitrate =
+          preference == MiniRtcVideoDegradationPreferenceDisabled &&
+                  self->relay_path_state_.load(std::memory_order_acquire) != 1
+              ? adapter.RecommendedMediaBitrate(config.init_width, config.init_height)
+              : std::min(config.init_bitrate,
+                         adapter.MaxMediaBitrate(config.init_width, config.init_height));
       encoders.push_back({name, context, context->codec, config});
     }
     lock.unlock();
@@ -4285,17 +4313,27 @@ void IceTransportController::PostUpdates(
   UpdateFecProtection();
 
   // Audio bypasses video pacing. Refresh the original GCC limits when only
-  // the audio reserve changes, then apply it once, including on route changes.
+  // the audio reserve or fixed-rate floor changes, then apply it once.
+  const int64_t fixed_pacing_bps =
+      fixed_rate_pacing_bps_.load(std::memory_order_acquire);
   if (!update.pacer_config && controller_ &&
-      applied_audio_reserve_bps_ != audio_reserve_bps_)
+      (applied_audio_reserve_bps_ != audio_reserve_bps_ ||
+       applied_fixed_rate_pacing_bps_ != fixed_pacing_bps))
     update.pacer_config = controller_->GetPacingRates(webrtc_clock_->CurrentTime());
   if (update.pacer_config && paced_sender_) {
     applied_audio_reserve_bps_ = audio_reserve_bps_;
+    applied_fixed_rate_pacing_bps_ = fixed_pacing_bps;
     auto& config = *update.pacer_config;
     const auto reserve = std::min(config.data_window / 2,
         DataRate::BitsPerSec(audio_reserve_bps_) * config.time_window);
     config.data_window -= reserve;
     config.pad_window -= std::min(config.pad_window, reserve);
+    if (fixed_pacing_bps > 0) {
+      const DataSize fixed_window =
+          DataRate::BitsPerSec(fixed_pacing_bps) * config.time_window;
+      if (config.data_window < fixed_window) config.data_window = fixed_window;
+      config.pad_window = DataSize::Zero();
+    }
   }
   if (route_burst && paced_sender_) {
     paced_sender_->ApplyRouteChange(webrtc_clock_->CurrentTime(), *route_burst,
@@ -4318,8 +4356,8 @@ void IceTransportController::PostUpdates(
         });
   }
 
-  if (!update.probe_cluster_configs.empty() && task_queue_pacer_ &&
-      paced_sender_) {
+  if (fixed_pacing_bps == 0 && !update.probe_cluster_configs.empty() &&
+      task_queue_pacer_ && paced_sender_) {
     auto probe_cluster_configs = std::move(update.probe_cluster_configs);
     task_queue_pacer_->PostTask([this, probe_cluster_configs = std::move(
                                            probe_cluster_configs)]() mutable {
@@ -4347,7 +4385,9 @@ void IceTransportController::PostUpdates(
             MiniRtcVideoDegradationPreferenceMaintainFrameRate;
         const bool allow_spatial_downgrade =
             media_config_.video_degradation_preference !=
-            MiniRtcVideoDegradationPreferenceMaintainResolution;
+                MiniRtcVideoDegradationPreferenceMaintainResolution &&
+            media_config_.video_degradation_preference !=
+                MiniRtcVideoDegradationPreferenceDisabled;
         const bool is_screen_content =
             media_config_.video_content_type ==
             MiniRtcVideoContentTypeScreenContent;
@@ -4892,6 +4932,8 @@ void IceTransportController::UpdateFecProtection() {
           total_media_demand * 5 / 4 + other));
       probe_limit = probe_limit > 0 ? std::min(probe_limit, demand) : demand;
     }
+    const bool fixed_rate_direct = IsFixedRateDirectModeLocked();
+    int64_t fixed_media_total = 0;
     int64_t video_budget = std::max<int64_t>(0, target_bitrate_ - other);
     const int limit = video_bitrate_limit_bps_;
     if (limit > 0) video_budget = std::min<int64_t>(video_budget, limit);
@@ -4920,11 +4962,22 @@ void IceTransportController::UpdateFecProtection() {
         config.span_window_ms = video_fec_.span && !config.keyframe_only
                                     ? FecSpanWindowMs(rtt_ms) : 0;
         config.interleave = video_fec_.interleave;
-        config = AllocateFecBudget(config, share,
-                                   network.feedback.payload_fraction,
-                                   protection_fraction);
-        config.media_bitrate_bps = std::min<int64_t>(config.media_bitrate_bps,
-            resolution_adapter_->MaxMediaBitrate(c->source_width, c->source_height));
+        if (fixed_rate_direct) {
+          int64_t fixed_share =
+              resolution_adapter_->RecommendedMediaBitrate(c->source_width, c->source_height);
+          if (limit > 0) fixed_share = std::min<int64_t>(fixed_share, limit / std::max(1, videos));
+          config = AllocateFecBudget(config, fixed_share,
+                                     network.feedback.payload_fraction,
+                                     protection_fraction);
+          config.media_bitrate_bps = fixed_share;
+          fixed_media_total += fixed_share;
+        } else {
+          config = AllocateFecBudget(config, share,
+                                     network.feedback.payload_fraction,
+                                     protection_fraction);
+          config.media_bitrate_bps = std::min<int64_t>(config.media_bitrate_bps,
+              resolution_adapter_->MaxMediaBitrate(c->source_width, c->source_height));
+        }
         // A rate cut can delay an in-flight keyframe. Extend the probe
         // guard while it drains without invalidating its reference chain.
         if (ssrc && ssrc == backlog.keyframe_ssrc && now_ms < c->startup.recovery_until_ms &&
@@ -5054,6 +5107,16 @@ void IceTransportController::UpdateFecProtection() {
       media_total = AllocateFecBudget(startup, share, 0.94)
                         .media_bitrate_bps;
     }
+    if (fixed_rate_direct && fixed_media_total > 0) {
+      fixed_rate_pacing_bps_.store(
+          std::min<int64_t>(kMaxScreenNetworkBitrateBps, fixed_media_total * 5 / 2),
+          std::memory_order_release);
+      if (video_rtx_enabled_)
+        rtx_limit = std::max<int64_t>(rtx_limit, fixed_media_total / 2);
+      rtx_bitrate_limit_bps_ = rtx_limit;
+    } else {
+      fixed_rate_pacing_bps_.store(0, std::memory_order_release);
+    }
     video_transport_bitrate_bps_.store(media_total);
     publish = !fec_update_queued_;
     fec_update_queued_ = true;
@@ -5134,33 +5197,39 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
         continue;
       }
 
+      const bool fixed_rate_direct = IsFixedRateDirectModeLocked();
       const int media_bps = static_cast<int>(context->fec_protection.media_bitrate_bps);
       int delta_fps = 0;
-      const bool clean_transport =
-          video_network_estimate_ && video_network_estimate_->loss_rate_ratio == 0 &&
-          video_network_estimate_->round_trip_time <=
-              TimeDelta::Millis(VideoAdaptationPolicy::kStaticContentMaxRttMs) &&
-          !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 && paced_sender_ &&
-          paced_sender_->ExpectedQueueTime() < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
-          paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs);
-      // Balanced desktops can also make use of measured tiny delta frames.
-      // The estimator reserves headroom, charges actual keyframes and stops
-      // boosting immediately when deltas grow, stale data or frame drops occur.
-      if (VideoAdaptationPolicy::AllowMeasuredDeltaCadence(
-              media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent,
-              media_config_.video_degradation_preference ==
-                  MiniRtcVideoDegradationPreferenceMaintainResolution,
-              media_config_.video_degradation_preference ==
-                  MiniRtcVideoDegradationPreferenceBalanced,
-              clean_transport)) {
-        delta_fps = context->video_rate_control.DeltaFrameRateForBudget(now_ms, media_bps);
-        if (relay_path_state_.load() != 0 || !controller_ || controller_->IsOverusing())
-          delta_fps = std::min(delta_fps, VideoAdaptationPolicy::kBalancedFrameRate);
+      if (fixed_rate_direct) {
+        context->affordable_delta_fps = 0;
+        context->admission_frame_rate = media_config_.max_frame_rate;
+      } else {
+        const bool clean_transport =
+            video_network_estimate_ && video_network_estimate_->loss_rate_ratio == 0 &&
+            video_network_estimate_->round_trip_time <=
+                TimeDelta::Millis(VideoAdaptationPolicy::kStaticContentMaxRttMs) &&
+            !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 && paced_sender_ &&
+            paced_sender_->ExpectedQueueTime() < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
+            paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs);
+        // Balanced desktops can also make use of measured tiny delta frames.
+        // The estimator reserves headroom, charges actual keyframes and stops
+        // boosting immediately when deltas grow, stale data or frame drops occur.
+        if (VideoAdaptationPolicy::AllowMeasuredDeltaCadence(
+                media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent,
+                media_config_.video_degradation_preference ==
+                    MiniRtcVideoDegradationPreferenceMaintainResolution,
+                media_config_.video_degradation_preference ==
+                    MiniRtcVideoDegradationPreferenceBalanced,
+                clean_transport)) {
+          delta_fps = context->video_rate_control.DeltaFrameRateForBudget(now_ms, media_bps);
+          if (relay_path_state_.load() != 0 || !controller_ || controller_->IsOverusing())
+            delta_fps = std::min(delta_fps, VideoAdaptationPolicy::kBalancedFrameRate);
+        }
+        context->affordable_delta_fps = delta_fps;
+        context->admission_frame_rate = resolution_adapter_->FrameRateForBudget(
+            media_bps, context->source_width, context->source_height,
+            context->admission_frame_rate.value_or(0), delta_fps);
       }
-      context->affordable_delta_fps = delta_fps;
-      context->admission_frame_rate = resolution_adapter_->FrameRateForBudget(
-          media_bps, context->source_width, context->source_height,
-          context->admission_frame_rate.value_or(0), delta_fps);
       // Fixed-resolution streams keep their normal target throughout startup.
       // Use the actual temporary size for rate updates as well as codec init.
       int width = context->target_width.value_or(context->source_width);
@@ -5170,9 +5239,16 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
             context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
       }
       const int ceiling = resolution_adapter_->MaxMediaBitrate(width, height);
+      int desired_media_bps = std::min(media_bps, ceiling);
+      if (fixed_rate_direct) {
+        desired_media_bps = resolution_adapter_->RecommendedMediaBitrate(width, height);
+        if (video_bitrate_limit_bps_ > 0)
+          desired_media_bps = std::min(desired_media_bps, video_bitrate_limit_bps_);
+      }
       const int per_video_bitrate = context->video_rate_control.SetRates(
-          std::min(media_bps, ceiling),
-          media_config_.min_bitrate, cwnd_reduce_ratio_, now_ms);
+          desired_media_bps, media_config_.min_bitrate,
+          fixed_rate_direct ? 0.0 : cwnd_reduce_ratio_,
+          fixed_rate_direct ? -1 : now_ms);
       context->desired_target_bitrate = per_video_bitrate;
       // Admission pauses at zero; avoid passing unsupported zero to codecs.
       if (per_video_bitrate <= 0 || !context->codec) continue;
@@ -5310,7 +5386,18 @@ void IceTransportController::UpdateCongestedState() {
   }
 }
 
+bool IceTransportController::IsFixedRateDirectModeLocked() const {
+  return media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
+         media_config_.video_degradation_preference ==
+             MiniRtcVideoDegradationPreferenceDisabled &&
+         relay_path_state_.load(std::memory_order_acquire) != 1;
+}
+
 std::optional<bool> IceTransportController::GetCongestedStateUpdate() const {
+  if (fixed_rate_pacing_bps_.load(std::memory_order_acquire) > 0) {
+    if (is_congested_.load()) return false;
+    return std::nullopt;
+  }
   webrtc::DataSize outstanding_data;
   {
     std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);

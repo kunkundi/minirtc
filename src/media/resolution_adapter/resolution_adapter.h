@@ -53,6 +53,7 @@ class ResolutionAdapter {
   int GetMaxPixelsForQuality() const;
   int FrameRateForBudget(int media_bps, int width, int height, int previous_fps,
                          int affordable_delta_fps = 0) const;
+  int RecommendedMediaBitrate(int width, int height) const;
   int MaxMediaBitrate(int width, int height) const;
   bool IsHighDetailBalancedHevc() const;
 

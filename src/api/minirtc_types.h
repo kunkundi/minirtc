@@ -272,6 +272,8 @@ enum {
   MiniRtcVideoDegradationPreferenceMaintainResolution = 1,
   /// Balance frame-rate and resolution adjustments.
   MiniRtcVideoDegradationPreferenceBalanced = 2,
+  /// Fixed frame rate and resolution; bypasses adaptive sender QoS on direct/LAN paths.
+  MiniRtcVideoDegradationPreferenceDisabled = 3,
 };
 
 typedef struct MiniRtcNativeVideoFrame MiniRtcNativeVideoFrame;
