@@ -312,6 +312,7 @@ MiniRtcVideoBitrateEstimate EstimateScreenVideo(void) {
 - 重连仍需本次会话的 ICE 验证，不向历史地址单独发包。强制中继、代理、可靠 ICE 和指定地址的局域网直连跳过缓存。启动前设置 `MINIRTC_ICE_PATH_HISTORY=0` 可禁用磁盘读写，保留内存缓存。设置 `MINIRTC_ICE_PATH_CACHE=0` 关闭两级缓存，保留快速就绪。关闭开关不会删除原有缓存文件。
 - Windows、Linux 和 macOS 使用设备 ID 建连时，优先发布和检查系统能够识别为有线以太网的直连候选。Wi-Fi 和介质类型未知的候选仍参与连通性检查，有线路径不可达时可通过其他可达候选建连。
 - 默认忽略若干虚拟接口前缀，包括 Docker、TUN / TAP、WireGuard、Tailscale、ZeroTier。Windows 同时匹配网卡显示名称和驱动描述，并跳过 Fake-IP 隧道常用的 `198.18.0.0/15` 地址。需要通过 VPN 或该网段收集候选时，以 `--MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES=true` 重新配置并构建。列表与补丁见 [libnice 配方](../thirdparty/libnice/xmake.lua)。
+- macOS 默认构建中，如果 STUN 域名解析到 `198.18.0.0/15` 或 `2001:2::/48`，libnice 会在 UDP 套接字绑定的网卡上异步重查该域名，最多等待一秒。查询结果仅供该网卡使用。直接配置的 IP 地址和 TURN 路由保持不变。启用虚拟网卡候选会关闭这项重查。
 
 ### TLS 与 INI 配置
 

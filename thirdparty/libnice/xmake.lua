@@ -67,6 +67,7 @@ package("libnice")
     end
     if is_plat("macosx") then
         add_frameworks("SystemConfiguration", "CoreFoundation")
+        add_configs("macos_stun_dns_revision", {description = "Resolve synthetic STUN answers on the bound interface", default = "10300801b7de", type = "string", readonly = true})
     end
     if is_plat("windows") then
         add_configs("windows_tun_filter_revision", {description = "Filter Windows ICE candidates by adapter name, driver and address", default = "1", type = "string", readonly = true})
@@ -94,7 +95,11 @@ package("libnice")
     add_configs("include_virtual_interfaces", {description = "Gather candidates from VPN/TUN interfaces", default = false, type = "boolean"})
 
     on_load(function (package)
-        if package:is_plat("windows") and not package:config("include_virtual_interfaces") then
+        if package:config("include_virtual_interfaces") then return end
+        if package:is_plat("macosx") then
+            package:add("patches", "0.1.24", path.join(os.scriptdir(), "patches", "macos_stun_dns_0.1.24.patch"),
+                "10300801b7de42974c822e03596765390d8e17a7b4e70ef8dc150e1f7ec34e4f")
+        elseif package:is_plat("windows") then
             package:add("patches", "0.1.24", path.join(os.scriptdir(), "patches", "windows_tun_filter_0.1.24.patch"),
                 "08095af9205f716f1cfcbc5cbfb8588481fdf2a9332bddc1fd7d016a53166f08")
         end

@@ -1,0 +1,273 @@
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -46,6 +46,8 @@
+ #endif
+ 
+ #include <glib.h>
++#include <glib-unix.h>
++#include <dns_sd.h>
+ #include <gobject/gvaluecollector.h>
+ 
+ #include <string.h>
+@@ -2969,56 +2971,175 @@
+   guint stream_id;
+   gchar *hostname;
+   guint port;
++  GList *addresses;
++  guint if_index;
++  DNSServiceProtocol protocol;
++  DNSServiceRef service;
++  gboolean more_coming;
+ };
++
++static void stun_resolution_done (struct StunResolverData *data);
+ 
+ static void
+-stun_server_resolved_cb (GObject *src, GAsyncResult *result,
+-    gpointer user_data)
++stun_resolver_free (gpointer user_data)
+ {
+-  GResolver *resolver = G_RESOLVER (src);
+-  GList *addresses, *item;
+-  GError *error = NULL;
+   struct StunResolverData *data = user_data;
+-  guint stream_id;
+-  NiceAgent *agent;
+-  NiceStream *stream;
+-
+-  agent = g_weak_ref_get (&data->agent_ref);
++
++  if (data->service)
++    DNSServiceRefDeallocate (data->service);
+   g_weak_ref_clear (&data->agent_ref);
++  g_list_free_full (data->addresses, g_object_unref);
++  g_free (data->hostname);
++  g_slice_free (struct StunResolverData, data);
++}
+ 
+-  stream_id = data->stream_id;
+-  if (agent == NULL) {
+-    addresses = g_resolver_lookup_by_name_finish (resolver, result, NULL);
+-    g_list_free_full (addresses, g_object_unref);
+-    g_free (data->hostname);
+-    g_slice_free (struct StunResolverData, data);
+-    return;
+-  }
++/* Some TUN resolvers synthesize answers in the IPv4 and IPv6 benchmarking
++ * prefixes (198.18.0.0/15 and 2001:2::/48). Only retry DNS names. */
++static gboolean
++stun_is_fake_ip (GInetAddress *address)
++{
++  const guint8 *bytes = g_inet_address_to_bytes (address);
++  if (g_inet_address_get_family (address) == G_SOCKET_FAMILY_IPV4)
++    return bytes[0] == 198 && (bytes[1] & 0xfe) == 18;
++  return memcmp (bytes, "\x20\x01\x00\x02\x00\x00", 6) == 0;
++}
+ 
+-  agent_lock (agent);
+-  agent->stun_resolving_list = g_slist_remove_all (agent->stun_resolving_list,
+-      data);
++static void
++scoped_stun_answer (DNSServiceRef service, DNSServiceFlags flags,
++    uint32_t index, DNSServiceErrorType error, const char *hostname,
++    const struct sockaddr *address, uint32_t ttl, void *user_data)
++{
++  struct StunResolverData *data = user_data;
++  GSocketAddress *resolved;
+ 
+-  addresses = g_resolver_lookup_by_name_finish (resolver, result, &error);
++  data->more_coming = !error && (flags & kDNSServiceFlagsMoreComing);
++  if (error || !(flags & kDNSServiceFlagsAdd) || !address ||
++      (index && index != data->if_index) || g_list_length (data->addresses) >= 4)
++    return;
+ 
+-  if (addresses == NULL) {
+-    if (!(g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))) {
+-      g_warning ("Agent: %p: s:%d: Can't resolve STUN server: %s", agent,
+-          stream_id, error->message);
+-    }
+-    g_clear_error (&error);
+-    goto done;
++  resolved = g_socket_address_new_from_native ((gpointer) address, address->sa_len);
++  if (G_IS_INET_SOCKET_ADDRESS (resolved)) {
++    GInetAddress *addr = g_inet_socket_address_get_address (
++        G_INET_SOCKET_ADDRESS (resolved));
++    if (!stun_is_fake_ip (addr))
++      data->addresses = g_list_append (data->addresses, g_object_ref (addr));
++  }
++  g_clear_object (&resolved);
++}
++
++static gboolean
++scoped_stun_ready (gint fd, GIOCondition condition, gpointer user_data)
++{
++  struct StunResolverData *data = user_data;
++
++  /* The same source also wakes on the deadline or agent cancellation. */
++  if ((condition & G_IO_IN) && !DNSServiceProcessResult (data->service) &&
++      data->more_coming && g_list_length (data->addresses) < 4 &&
++      g_get_monotonic_time () < g_source_get_ready_time (g_main_current_source ()))
++    return G_SOURCE_CONTINUE;
++  if (!data->addresses)
++    nice_debug ("No usable scoped STUN address for %s:%u on interface %u",
++        data->hostname, data->port, data->if_index);
++  stun_resolution_done (data);
++  return G_SOURCE_REMOVE;
++}
++
++static void
++resolve_scoped_stun (NiceAgent *agent, struct StunResolverData *parent,
++    guint if_index, DNSServiceProtocol protocol)
++{
++  struct StunResolverData *data;
++  GSource *source, *cancel;
++  DNSServiceErrorType error;
++  DNSServiceRef service;
++  gint fd;
++
++  /* One query per endpoint, interface and family, even for multiple
++   * components or multiple host addresses on that interface. */
++  for (GSList *i = agent->stun_resolving_list; i; i = i->next) {
++    struct StunResolverData *pending = i->data;
++    if (pending->stream_id == parent->stream_id && pending->port == parent->port &&
++        pending->if_index == if_index && pending->protocol == protocol &&
++        g_str_equal (pending->hostname, parent->hostname))
++      return;
+   }
+ 
++  data = g_slice_new0 (struct StunResolverData);
++  g_weak_ref_init (&data->agent_ref, agent);
++  data->stream_id = parent->stream_id;
++  data->hostname = g_strdup (parent->hostname);
++  data->port = parent->port;
++  data->if_index = if_index;
++  data->protocol = protocol;
++  nice_debug ("Retrying STUN DNS for %s:%u on interface %u after a fake-IP answer",
++      data->hostname, data->port, if_index);
++  error = DNSServiceGetAddrInfo (&service, 0, if_index, protocol,
++      data->hostname, scoped_stun_answer, data);
++  if (!error)
++    data->service = service;
++  fd = error ? -1 : DNSServiceRefSockFD (service);
++  if (fd < 0) {
++    nice_debug ("Scoped STUN DNS failed for %s:%u on interface %u: %d",
++        data->hostname, data->port, if_index, error);
++    stun_resolver_free (data);
++    return;
++  }
+ 
++  /* Keep host checks and TURN running while mDNSResponder queries the
++   * socket's own network. Account for this lookup until it is dispatched. */
++  source = g_unix_fd_source_new (fd, G_IO_IN);
++  g_source_set_ready_time (source, g_get_monotonic_time () + G_TIME_SPAN_SECOND);
++  g_source_set_callback (source, (GSourceFunc) G_CALLBACK (scoped_stun_ready), data,
++      stun_resolver_free);
++  cancel = g_cancellable_source_new (agent->stun_resolving_cancellable);
++  g_source_set_dummy_callback (cancel);
++  g_source_add_child_source (source, cancel);
++  g_source_unref (cancel);
++  agent->stun_resolving_list = g_slist_prepend (agent->stun_resolving_list, data);
++  g_source_attach (source, agent->main_context);
++  g_source_unref (source);
++}
++
++static void
++stun_server_resolved_cb (GObject *src, GAsyncResult *result, gpointer user_data)
++{
++  struct StunResolverData *data = user_data;
++  GError *error = NULL;
++
++  data->addresses = g_resolver_lookup_by_name_finish (G_RESOLVER (src),
++      result, &error);
++  if (error && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++    g_warning ("Stream %u: Can't resolve STUN server %s:%u: %s", data->stream_id,
++        data->hostname, data->port, error->message);
++  g_clear_error (&error);
++  stun_resolution_done (data);
++  stun_resolver_free (data);
++}
++
++static void
++stun_resolution_done (struct StunResolverData *data)
++{
++  NiceAgent *agent = g_weak_ref_get (&data->agent_ref);
++  guint stream_id = data->stream_id;
++  NiceStream *stream;
++  GList *item;
++
++  if (!agent)
++    return;
++  agent_lock (agent);
++  agent->stun_resolving_list = g_slist_remove_all (agent->stun_resolving_list,
++      data);
++
+   stream = agent_find_stream (agent, stream_id);
+   if (stream == NULL)
+     goto done;
+ 
+   /* Bound DNS fan-out as well as the configured endpoint count. */
+   guint address_count = 0;
+-  for (item = addresses; item && address_count++ < 4; item = item->next) {
++  for (item = data->addresses; item && address_count++ < 4; item = item->next) {
+     GInetAddress *addr = item->data;
++    gboolean fake = stun_is_fake_ip (addr) &&
++        !g_hostname_is_ip_address (data->hostname);
+     guint cid;
+     NiceAddress stun_server;
+     const guint8 *addr_bytes = g_inet_address_to_bytes (addr);
+@@ -3026,15 +3147,18 @@
+     if (nice_debug_is_enabled ()) {
+       char *resolved_addr = g_inet_address_to_string (addr);
+ 
+-      nice_debug ("Agent %p: s:%d: Resolved STUN server %s to %s",
+-          agent, stream_id, data->hostname, resolved_addr);
++      nice_debug ("Agent %p: s:%d: Resolved STUN server %s:%u to %s (interface %u)",
++          agent, stream_id, data->hostname, data->port, resolved_addr, data->if_index);
+       g_free (resolved_addr);
+     }
+ 
+     switch (g_inet_address_get_family (addr)) {
+-    case G_SOCKET_FAMILY_IPV4:
+-      nice_address_set_ipv4 (&stun_server, ntohl (*((guint32 *) addr_bytes)));
++    case G_SOCKET_FAMILY_IPV4: {
++      guint32 ipv4;
++      memcpy (&ipv4, addr_bytes, sizeof (ipv4));
++      nice_address_set_ipv4 (&stun_server, ntohl (ipv4));
+       break;
++    }
+     case G_SOCKET_FAMILY_IPV6:
+       nice_address_set_ipv6 (&stun_server, addr_bytes);
+       break;
+@@ -3068,6 +3192,21 @@
+             nice_address_ip_version (&stun_server))
+           continue;
+ 
++        if (fake || data->if_index) {
++          gboolean v6 = nice_address_ip_version (&stun_server) == 6;
++          gint index = 0;
++          g_socket_get_option (host_candidate->sockptr->fileno,
++              v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? IPV6_BOUND_IF : IP_BOUND_IF,
++              &index, NULL);
++          if (data->if_index && data->if_index != (guint) index)
++            continue;
++          if (fake && index > 0) {
++            resolve_scoped_stun (agent, data, index,
++                v6 ? kDNSServiceProtocol_IPv6 : kDNSServiceProtocol_IPv4);
++            continue;
++          }
++        }
++
+         priv_add_new_candidate_discovery_stun (agent,
+             host_candidate->sockptr,
+             stun_server,
+@@ -3083,10 +3222,7 @@
+     discovery_schedule (agent);
+   else
+     agent_gathering_done (agent);
+-  g_free (data->hostname);
+-  g_slice_free (struct StunResolverData, data);
+   agent_unlock_and_emit (agent);
+-  g_list_free_full (addresses, g_object_unref);
+   g_object_unref (agent);
+ }
+ 
