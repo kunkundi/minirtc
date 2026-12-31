@@ -11,7 +11,7 @@
 #include "openh264/openh264_encoder.h"
 #endif
 
-#if defined(_WIN32) || defined(_WIN64)
+#if (defined(_WIN32) || defined(_WIN64)) && !defined(MINIRTC_WIN7)
 #include "wmf/wmf_video_encoder.h"
 #elif defined(__APPLE__)
 #include "video_toolbox/video_toolbox_encoder.h"
@@ -78,7 +78,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
     if (CheckIsCudaEncodeSupported(codec_type))
       return std::make_unique<NvidiaVideoEncoder>(clock, codec_type);
 #endif
-#if defined(_WIN32) || defined(_WIN64)
+#if (defined(_WIN32) || defined(_WIN64)) && !defined(MINIRTC_WIN7)
     if (WmfVideoEncoder::IsSupported(codec_type))
       return std::make_unique<WmfVideoEncoder>(clock, codec_type);
 #elif defined(__APPLE__) && TARGET_OS_OSX
@@ -104,7 +104,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
     return nullptr;
   }
 
-#if defined(_WIN32) || defined(_WIN64)
+#if (defined(_WIN32) || defined(_WIN64)) && !defined(MINIRTC_WIN7)
   if (hardware_acceleration) {
 #if USE_CUDA
     if (CheckIsCudaEncodeSupported()) {
@@ -113,6 +113,9 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
 #endif
     return std::make_unique<WmfVideoEncoder>(clock, codec_type);
   }
+  return std::make_unique<OpenH264Encoder>(clock);
+#elif defined(_WIN32) || defined(_WIN64)
+  // MINIRTC_WIN7: software H.264 only.
   return std::make_unique<OpenH264Encoder>(clock);
 #elif defined(MINIRTC_IOS)
   if (!hardware_acceleration) {
@@ -163,8 +166,10 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
 #if defined(_WIN32) || defined(_WIN64)
   if (codec_type == VideoCodecType::H264 ||
       codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
+#if !defined(MINIRTC_WIN7)
     if (hardware_acceleration)
       return CreateWindowsCaptureEncoder(clock, config, codec_type);
+#endif
     return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
   }
 #endif
@@ -184,7 +189,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
 #endif
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(MINIRTC_WIN7)
 std::pair<std::shared_ptr<MediaCodec>, bool> VideoEncoderFactory::CreateWindowsCaptureAdapterEncoder(
     const std::shared_ptr<SystemClock>& clock, const MediaCodecConfig& config,
     VideoCodecType codec_type, ID3D11Device* device, bool try_amf) {
@@ -269,11 +274,16 @@ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
 #if MINIRTC_HAS_CUDA_ENCODER
   if (CheckIsCudaEncodeSupported(codec_type)) return true;
 #endif
+#ifndef MINIRTC_WIN7
   if (WmfVideoEncoder::IsSupported(codec_type)) return true;
 #if defined(MINIRTC_USE_AMF)
   return CreateAmfVideoEncoder(std::make_shared<SystemClock>(), codec_type, nullptr,
                                MediaCodecConfig{}) != nullptr;
 #else
+  return false;
+#endif
+#else
+  (void)codec_type;
   return false;
 #endif
 #else
