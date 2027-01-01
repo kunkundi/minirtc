@@ -106,6 +106,7 @@ class NvidiaVideoEncoder : public MediaCodec {
   int EncodeHardware(const RawFrame& frame,
                      const std::function<int(const EncodedFrame&)>& callback);
   int InitBackend(const MediaCodecConfig& config, bool use_directx);
+  void UpdateDesktopMaxQp(int requested);
   MediaCodecConfig CurrentConfig(unsigned width, unsigned height) const;
   void ReleaseEncoderResources();
   int ResetEncodeResolution(unsigned int width, unsigned int height);
@@ -144,6 +145,9 @@ class NvidiaVideoEncoder : public MediaCodec {
   uint32_t average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
   uint32_t max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   uint32_t max_fps_ = 60;
+  DesktopQpRange desktop_qp_;
+  int desktop_max_qp_ = 0;
+  int64_t qp_retry_after_ms_ = 0;
   MediaCodecConfig initial_config_;
   NvEncoder* encoder_ = nullptr;
   std::shared_ptr<MediaCodec> fallback_;  // Published to the stats thread.

@@ -57,12 +57,14 @@ class HardwareEncoder {
     frame.SetEncodedWidth(w);
     frame.SetEncodedHeight(h);
     frame.SetCapturedTimestamp(input.CapturedTimestamp());
-    if (qp > 0 && qp <= 51) frame.SetQp(qp, 0, 51, true);
+    if (qp > 0 && qp <= 51)
+      frame.SetQp(qp, 0, 51, true, !key && limit_delta_qp_ ? kDesktopMaxQp : -1);
     return frame;
   }
 
   Device device_;
   int interval_ = 0;
+  bool limit_delta_qp_ = false;
 
  private:
   template <typename T>
@@ -81,6 +83,7 @@ class HardwareEncoder {
     rc.target_percentage = device_.rate_control == VA_RC_VBR ? 90 : 100;
     rc.window_size = 500;
     rc.initial_qp = 26;
+    if (index_ && limit_delta_qp_) rc.max_qp = kDesktopMaxQp;
     rc.rc_flags.bits.disable_frame_skip = 1;
     Misc(VAEncMiscParameterTypeRateControl, rc);
     VAEncMiscParameterFrameRate fr{};
@@ -237,6 +240,7 @@ class VaEncoder final : public MediaCodec {
     auto& device = hardware_->device_;
     limits_ = device.limits;
     hardware_->interval_ = std::clamp(config.key_frame_interval, 1, 32767);
+    hardware_->limit_delta_qp_ = config.UseDesktopQualityPriority();
     const auto [w, h] =
         PrepareEncodeResolution(config.init_width, config.init_height);
     if (SetTargetBitrate(config.init_bitrate) ||

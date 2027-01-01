@@ -21,6 +21,7 @@
 #include "audio_decoder.h"
 #include "audio_encoder.h"
 #include "clock/system_clock.h"
+#include "desktop_frame_budget.h"
 #include "media_channel.h"
 #include "media_codec.h"
 #include "minirtc_types.h"
@@ -51,6 +52,7 @@ class Stream {
   std::mutex audio_encode_mutex_;
   std::mutex video_admission_mutex_;
   VideoFrameCadence video_frame_cadence_;
+  DesktopFrameBudget desktop_frame_budget_;
   int network_frame_rate_ = 0;  // Encode queue, before decoder pressure.
   std::atomic<int> adapted_frame_rate_{60};
   uint64_t audio_sample_count_ = 0;

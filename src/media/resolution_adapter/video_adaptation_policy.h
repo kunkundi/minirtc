@@ -54,6 +54,7 @@ public:
   static constexpr size_t kLowFrameRateWindowCount = 3;
   static constexpr size_t kLowFrameRateRequiredWindows = 2;
   static constexpr int kBalancedFrameRate = 30;
+  static constexpr int kQualityFrameRateFloor = 5;
 
   static int MinimumFrameRate(int configured_frame_rate,
                               bool balanced = false) {

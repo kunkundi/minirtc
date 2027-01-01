@@ -52,6 +52,11 @@ using EncodedAudioCallback =
 // An actual media format after negotiation. Peer preferences live in MiniRtcVideoCodec.
 enum class VideoCodecType : uint8_t { H264, AV1, H265 };
 
+// Quality-priority desktop deltas. H.264/HEVC use 0..51, SVT-AV1 uses
+// 0..63. Leave the encoder's lower bound and bitrate control in effect.
+inline constexpr int kDesktopMaxQp = 30;
+inline constexpr int kDesktopAv1MaxQp = 36;
+
 inline const char* VideoCodecMime(VideoCodecType type) {
   switch (type) {
     case VideoCodecType::H264: return "video/avc";
@@ -99,6 +104,12 @@ class MediaCodecConfig {
   bool UseDesktopRealtimeRateControl() const {
     return desktop_realtime_rate_control &&
            video_content_type == MiniRtcVideoContentTypeScreenContent;
+  }
+
+  bool UseDesktopQualityPriority() const {
+    return UseDesktopRealtimeRateControl() &&
+           video_degradation_preference ==
+               MiniRtcVideoDegradationPreferenceMaintainResolution;
   }
 
   bool desktop_realtime_rate_control = true;

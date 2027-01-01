@@ -500,6 +500,9 @@ std::shared_ptr<AndroidCodecState> AndroidMediaCodec::CreateCodec(int w, int h) 
     for (const auto& info : codecs) {
       if (!encoder_ && !surface && !info.color) continue;
       if (encoder_ && config_.UseDesktopRealtimeRateControl()) {
+        if (config_.UseDesktopQualityPriority() && type_ == VideoCodecType::H264) {
+          if (auto s = ConfigureCandidate(info, w, h, true, false, true)) return s;
+        }
         if (auto s = ConfigureCandidate(info, w, h, true, false)) return s;
       }
       // A vendor codec can reject CBR for a particular profile or size.
@@ -518,7 +521,7 @@ std::shared_ptr<AndroidCodecState> AndroidMediaCodec::CreateCodec(int w, int h) 
 
 std::shared_ptr<AndroidCodecState> AndroidMediaCodec::ConfigureCandidate(
     const AndroidCodecInfo& info, int w, int h, bool request_cbr,
-    bool surface_output) {
+    bool surface_output, bool limit_delta_qp) {
   auto s = std::make_shared<AndroidCodecState>();
   s->encoder = encoder_;
   s->surface_output = surface_output;
@@ -554,6 +557,9 @@ std::shared_ptr<AndroidCodecState> AndroidMediaCodec::ConfigureCandidate(
                         std::max(1, config_.max_frame_rate)));
     AMediaFormat_setInt32(f.get(), "max-bframes", 0);
     if (type_ == VideoCodecType::H264) {
+      // KEY_VIDEO_QP_P_MAX (API 31). Older components can ignore it or
+      // reject the format, in which case retry the original CBR request.
+      if (limit_delta_qp) AMediaFormat_setInt32(f.get(), "video-qp-p-max", kDesktopMaxQp);
       AMediaFormat_setInt32(f.get(), "profile", 1);  // Baseline, no B frames.
       AMediaFormat_setInt32(f.get(), "level", info.avc_level);
     }

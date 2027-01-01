@@ -42,6 +42,10 @@ class RawFrame : public VideoFrame {
   void SetDetailRepeat(bool repeat) { detail_repeat_ = repeat; }
   bool IsDetailRepeat() const { return detail_repeat_; }
 
+  // Per-picture hint from desktop admission. Zero selects the codec default.
+  void SetDesktopMaxQp(int qp) { desktop_max_qp_ = qp; }
+  int DesktopMaxQp() const { return desktop_max_qp_; }
+
   int64_t CapturedTimestamp() const { return captured_timestamp_us_; }
 
   void SetCapturedTimestamp(int64_t captured_timestamp_us) {
@@ -111,6 +115,7 @@ class RawFrame : public VideoFrame {
 
  private:
   bool detail_repeat_ = false;
+  int desktop_max_qp_ = 0;
   int64_t captured_timestamp_us_ = 0;
   NativeVideoFrameRef native_frame_;
 };

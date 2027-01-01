@@ -114,7 +114,7 @@ int OpenH264Encoder::InitEncoderParams(int width, int height) {
   encoder_params_.eSpsPpsIdStrategy = SPS_LISTING;
   encoder_params_.uiMaxNalSize = max_payload_size_;
   encoder_params_.iMinQp = 18;
-  encoder_params_.iMaxQp = 34;
+  encoder_params_.iMaxQp = max_qp_;
   // Threading model: use auto.
   //  0: auto (dynamic imp. internal encoder)
   //  1: single thread (default value)
@@ -184,6 +184,7 @@ int OpenH264Encoder::Init(const MediaCodecConfig& config) {
   max_payload_size_ = config.max_payload_size;
   expected_fps_ = max_fps_ = config.max_frame_rate;
   desktop_realtime_rate_control_ = config.UseDesktopRealtimeRateControl();
+  max_qp_ = config.UseDesktopQualityPriority() ? kDesktopMaxQp : 34;
   video_content_type_ = config.video_content_type;
   video_degradation_preference_ = config.video_degradation_preference;
 

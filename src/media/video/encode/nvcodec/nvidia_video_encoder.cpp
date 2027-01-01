@@ -1,5 +1,6 @@
 #include "nvidia_video_encoder.h"
 
+#include <algorithm>
 #include <chrono>
 
 #include "log.h"
@@ -192,9 +193,19 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     encodeConfig.rcParams.minQP.qpIntra = 18;
     encodeConfig.rcParams.minQP.qpInterP = 20;
     encodeConfig.rcParams.minQP.qpInterB = 22;
+    // Keep the existing IDR allowance for startup and loss recovery.
+    // On scrolling text HEVC stalls at 30 and loses detail rapidly above
+    // 42. AVC needs more room to sustain motion at the lowest cadence.
+    desktop_qp_ = {};
+    if (config.UseDesktopQualityPriority() && codec_ != VideoCodecType::AV1) {
+      desktop_qp_ = codec_ == VideoCodecType::H265 ? DesktopQpRange{32, 42}
+                                                  : DesktopQpRange{kDesktopMaxQp, 46};
+    }
+    desktop_max_qp_ = desktop_qp_.preferred;
+    qp_retry_after_ms_ = 0;
     encodeConfig.rcParams.maxQP.qpIntra = 35;
-    encodeConfig.rcParams.maxQP.qpInterP = 37;
-    encodeConfig.rcParams.maxQP.qpInterB = 40;
+    encodeConfig.rcParams.maxQP.qpInterP = desktop_max_qp_ ? desktop_max_qp_ : 37;
+    encodeConfig.rcParams.maxQP.qpInterB = desktop_max_qp_ ? desktop_max_qp_ : 40;
 
     encodeConfig.rcParams.averageBitRate = average_bitrate_;
     // use the default VBV buffer size
@@ -293,9 +304,7 @@ int NvidiaVideoEncoder::Encode(
   }
   if (const auto* native = raw_frame.NativeFrame();
       native && !SupportsNativeFrameInput(native->type)) {
-    RawFrame cpu(*native);
-    cpu.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
-    cpu.SetDetailRepeat(raw_frame.IsDetailRepeat());
+    RawFrame cpu(raw_frame);
     if (!cpu.MaterializeNativeFrame()) return -1;
     return Encode(cpu, std::move(on_encoded_image));
   }
@@ -381,6 +390,8 @@ int NvidiaVideoEncoder::EncodeHardware(
   }
 
   const bool key_frame = next_frame_is_key_ || seq_ % key_frame_interval_ == 0;
+  if (desktop_qp_.preferred)
+    UpdateDesktopMaxQp(key_frame || raw_frame.IsDetailRepeat() ? 0 : raw_frame.DesktopMaxQp());
   const VideoFrameType frame_type =
       key_frame ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta;
 
@@ -478,8 +489,10 @@ int NvidiaVideoEncoder::EncodeHardware(
       encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
       encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
       if (codec_ != VideoCodecType::AV1 && packet_index < encoded_packet_qps_.size()) {
+        const bool limited = packet_type == kVideoFrameDelta && desktop_max_qp_ > 0;
         encoded_frame.SetQp(static_cast<int>(encoded_packet_qps_[packet_index]),
-                            0, 51, true);
+                            0, 51, true, limited ? desktop_max_qp_ : -1,
+                            limited && !qp_retry_after_ms_ ? desktop_qp_ : DesktopQpRange{});
       }
       on_encoded_image(encoded_frame);
 #ifdef SAVE_ENCODED_H264_STREAM
@@ -503,6 +516,36 @@ int NvidiaVideoEncoder::ForceIdr() {
   next_frame_is_key_ = true;
 
   return 0;
+}
+
+void NvidiaVideoEncoder::UpdateDesktopMaxQp(int requested) {
+  // After a failed change, only retry restoring a previously relaxed cap.
+  if (qp_retry_after_ms_) {
+    if (desktop_max_qp_ == desktop_qp_.preferred ||
+        clock_->CurrentTimeMs() < qp_retry_after_ms_) return;
+    requested = desktop_qp_.preferred;
+  }
+  const int qp = std::clamp(requested, desktop_qp_.preferred, desktop_qp_.maximum);
+  if (qp == desktop_max_qp_) return;
+
+  // This is optional, independent of bitrate updates. Keep the existing
+  // session (including its references) if the driver rejects the change.
+  NV_ENC_RECONFIGURE_PARAMS params{};
+  params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+  NV_ENC_CONFIG config{NV_ENC_CONFIG_VER};
+  params.reInitEncodeParams.encodeConfig = &config;
+  try {
+    encoder_->GetInitializeParams(&params.reInitEncodeParams);
+    config.rcParams.maxQP.qpInterP = qp;
+    config.rcParams.maxQP.qpInterB = qp;
+    if (encoder_->Reconfigure(&params)) {
+      desktop_max_qp_ = qp;
+      return;
+    }
+  } catch (const NVENCException& error) {
+    LOG_WARN("NVENC desktop MaxQP update failed: {}", error.what());
+  }
+  qp_retry_after_ms_ = clock_->CurrentTimeMs() + 2000;
 }
 
 int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {

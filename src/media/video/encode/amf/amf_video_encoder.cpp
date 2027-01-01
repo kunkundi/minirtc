@@ -272,12 +272,14 @@ class AmfVideoEncoder final : public MediaCodec {
     encoded.SetFrameType(key_frame ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta);
     if (codec_ == VideoCodecType::H264) {
       h264_parser_.ParseBitstream(bytes, buffer->GetSize());
-      if (const auto qp = h264_parser_.GetLastSliceQp()) encoded.SetQp(*qp, 0, 51, false);
+      if (const auto qp = h264_parser_.GetLastSliceQp())
+        encoded.SetQp(*qp, 0, 51, false, qp_limit_applied_ ? kDesktopMaxQp : -1);
     } else if (request_qp) {
       amf_int64 qp = -1;
       if (buffer->GetProperty(AMF_VIDEO_ENCODER_HEVC_STATISTIC_AVERAGE_QP, &qp) == AMF_OK &&
           qp >= 0 && qp <= 51)
-        encoded.SetQp(static_cast<int>(qp), 0, 51, true);
+        encoded.SetQp(static_cast<int>(qp), 0, 51, true,
+                      !key_frame && qp_limit_applied_ ? kDesktopMaxQp : -1);
     }
     consecutive_failures_ = 0;
     force_idr_ = false;
@@ -359,17 +361,16 @@ class AmfVideoEncoder final : public MediaCodec {
   }
 
   bool Configure(int width, int height, bool fit_initial_size = false) {
-    bool preset_applied = false;
-    if (ConfigureComponent(width, height, fit_initial_size, &preset_applied)) return true;
-    // Some drivers accept the quality preset but cannot start it at the
-    // requested size/rate. Retry once with the original usage defaults.
-    if (!preset_applied) return false;
-    LOG_WARN("AMD AMF HEVC could not start with the quality preset at {}x{}; retrying with defaults",
-             width, height);
+    bool tuning_applied = false;
+    if (ConfigureComponent(width, height, fit_initial_size, &tuning_applied)) return true;
+    // Some drivers accept the optional properties but reject Init.
+    if (!tuning_applied) return false;
+    LOG_WARN("{} could not start with quality settings at {}x{}, retrying with defaults",
+             properties_.name, width, height);
     return ConfigureComponent(width, height, fit_initial_size, nullptr);
   }
 
-  bool ConfigureComponent(int width, int height, bool fit_initial_size, bool* preset_applied) {
+  bool ConfigureComponent(int width, int height, bool fit_initial_size, bool* tuning_applied) {
     if (!context_ || width < 2 || height < 2 || config_.key_frame_interval <= 0 ||
         config_.max_frame_rate <= 0 || config_.max_frame_rate > 240) return false;
     ResetComponent();
@@ -399,8 +400,8 @@ class AmfVideoEncoder final : public MediaCodec {
       return false;
     const int fps = config_.av1_level.FrameRate(width, height, config_.max_frame_rate);
     const int bitrate = ClampEncoderTargetBitrate(config_.init_bitrate, config_.max_bitrate);
-    if (preset_applied && PrioritizesHevcDetail()) {
-      *preset_applied = SetProperty(component, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
+    if (tuning_applied && PrioritizesHevcDetail()) {
+      *tuning_applied = SetProperty(component, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
                                     amf_int64(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_QUALITY));
     }
     // AVC and HEVC document a maximum automatic period of 1000. For longer
@@ -416,6 +417,12 @@ class AmfVideoEncoder final : public MediaCodec {
       return false;
     if (config_.video_content_type == MiniRtcVideoContentTypeScreenContent)
       SetProperty(component, properties_.filler_data, false);
+    if (tuning_applied && config_.UseDesktopQualityPriority() && codec_ != VideoCodecType::AV1) {
+      const auto property = codec_ == VideoCodecType::H265
+                                ? AMF_VIDEO_ENCODER_HEVC_MAX_QP_P : AMF_VIDEO_ENCODER_MAX_QP;
+      qp_limit_applied_ = SetProperty(component, property, amf_int64(kDesktopMaxQp));
+      if (qp_limit_applied_) *tuning_applied = true;
+    }
     // The capture GPU converter and libyuv's CPU path produce studio-range BT.601.
     const amf_int64 bt601 = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
     if (!SetProperty(component, properties_.input_color, bt601) ||
@@ -476,6 +483,7 @@ class AmfVideoEncoder final : public MediaCodec {
   void ResetComponent() {
     if (component_) component_->Terminate();
     component_.Release();
+    qp_limit_applied_ = false;
     size_ = {};
     frame_number_ = 0;
     av1_sequence_ = {};
@@ -609,6 +617,7 @@ class AmfVideoEncoder final : public MediaCodec {
   std::atomic<unsigned> consecutive_failures_{0};
   uint64_t frame_number_ = 0;
   int frame_rate_ = 60;
+  bool qp_limit_applied_ = false;
   bool force_idr_ = true;
 };
 }  // namespace

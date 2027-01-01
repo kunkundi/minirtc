@@ -151,6 +151,7 @@ int DataChannelTransport::UpdateVideoSettings(
             stream->adapted_width_ = stream->adapted_height_ = 0;
             std::lock_guard admission_lock(stream->video_admission_mutex_);
             stream->video_frame_cadence_ = VideoFrameCadence();
+            stream->desktop_frame_budget_.Reset();
           }
           self->video_frame_rate_limit_ = frame_rate;
           lock.unlock();
@@ -215,6 +216,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   std::shared_ptr<MediaCodec> codec;
   std::shared_ptr<::rtc::Track> track;
 
+  bool quality_priority = false;
   {
     std::shared_lock lock(video_streams_mutex_);
     auto it_stream = video_streams_.find(stream_id);
@@ -231,6 +233,11 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
 
     codec = stream->codec_;
     track = stream->track_;
+    quality_priority = media_config_.UseDesktopQualityPriority();
+    if (quality_priority) {
+      std::lock_guard admission_lock(stream->video_admission_mutex_);
+      stream->desktop_frame_budget_.OnCapture(clock_->CurrentTimeMs());
+    }
   }
 
   if (!codec) return -1;  // The browser may have declined this video track.
@@ -257,7 +264,8 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     if (!stream->video_frame_cadence_.Accept(
             clock_->CurrentTimeUs(),
             std::min({video_frame_rate_limit_.load(), budget.max_fps,
-                      stream->adapted_frame_rate_.load()}))) {
+                      stream->adapted_frame_rate_.load()}),
+            quality_priority && budget.decode_scale >= 1 && budget.max_fps >= 15)) {
       return 0;
     }
   }
@@ -291,7 +299,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
       media_handler_->TakeKeyFrameRequest(stream->ssrc_) || force_i_frame ||
       force_stream_i_frame;
 
-  task_queue_encode_->PostTask([weak_self, weak_track, codec,
+  task_queue_encode_->PostTask([weak_self, weak_track, codec, quality_priority,
                                 raw_frame = std::move(raw_frame), stream_id,
                                 stream, should_force_i_frame]() mutable {
     stream->video_encode_pending_ = false;
@@ -326,13 +334,25 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     const auto budget_size = stream->video_limits_.Resolution(
         raw_frame.Width(), raw_frame.Height(), 1, codec->GetEncoderResolutionLimits(),
         self->resolution_adapter_->GetMaxPixelsForQuality());
-    const int network_fps = self->resolution_adapter_->FrameRateForBudget(
+    int64_t delta_bits = 0;
+    int max_qp = 0;
+    int cadence_limit = fps_limit;
+    if (quality_priority) {
+      std::lock_guard lock(stream->video_admission_mutex_);
+      if (budget.video_bps <= 0 || budget_size.first != stream->source_width_ ||
+          budget_size.second != stream->source_height_)
+        stream->desktop_frame_budget_.Reset();
+      delta_bits = stream->desktop_frame_budget_.BitsPerFrame(now_ms);
+      max_qp = stream->desktop_frame_budget_.MaxQp();
+      cadence_limit = stream->desktop_frame_budget_.LimitFrameRate(fps_limit);
+    }
+    const int network_fps = std::min(cadence_limit, self->resolution_adapter_->FrameRateForBudget(
         budget.video_bps, budget_size.first, budget_size.second,
-        stream->network_frame_rate_);
+        stream->network_frame_rate_, 0, delta_bits));
     stream->network_frame_rate_ = network_fps;
-    const int effective_fps = keep_resolution
-        ? std::min(network_fps, std::max(1, static_cast<int>(fps_limit * budget.decode_scale)))
-        : network_fps;
+    const int decode_fps =
+        std::clamp(static_cast<int>(fps_limit * budget.decode_scale), 1, fps_limit);
+    const int effective_fps = keep_resolution ? std::min(network_fps, decode_fps) : network_fps;
     stream->adapted_frame_rate_ = effective_fps;
     if (stream->requested_frame_rate_ != effective_fps) {
       // Optional encoder hint: unsupported/failed settings must not be retried
@@ -340,11 +360,10 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
       stream->requested_frame_rate_ = effective_fps;
       codec->SetTargetFrameRate(effective_fps);
     }
-    // Estimate bandwidth for the frames admitted to this stream.
-    // Keep the negotiated preference intact. MaintainResolution already maps
-    // to the source dimensions, bounded by the selected quality tier.
+    // A measured cadence cut should leave more bits per frame. Keep the
+    // negotiated bitrate ceiling, respecting independent decoder pressure.
     self->resolution_adapter_->SetPreferences(
-        self->video_quality_, effective_fps, preference);
+        self->video_quality_, delta_bits ? decode_fps : effective_fps, preference);
     const auto [source_width, source_height] = stream->video_limits_.Resolution(
         raw_frame.Width(), raw_frame.Height(), effective_fps,
         codec->GetEncoderResolutionLimits(),
@@ -467,16 +486,21 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
       raw_frame = std::move(scaled);
     }
 
+    raw_frame.SetDesktopMaxQp(max_qp);
     std::shared_ptr<::rtc::Track> track_shared = track_ptr;
 
     if (should_force_i_frame) {
       if (codec->ForceIdr() != 0) self->RequestVideoKeyFrame(stream_id);
     }
 
+    // Decoder pressure alone must not trigger a quality reduction.
+    const int budget_fps = network_fps <= VideoAdaptationPolicy::kQualityFrameRateFloor
+                               ? effective_fps : network_fps;
     const int encoded = codec->Encode(
         std::move(raw_frame),
-        [weak_self, track_shared,
-         stream_id](const EncodedFrame& encoded_frame) -> int {
+        [weak_self, track_shared, quality_priority, weak_codec = std::weak_ptr(codec),
+         stream_id, budget_fps, media_bps = budget.video_bps](
+            const EncodedFrame& encoded_frame) -> int {
           auto self_track = weak_self.lock();
           if (!self_track) return -1;
           // A late encoder callback must never use a recycled track's packetizer.
@@ -484,6 +508,11 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
           auto current = self_track->video_streams_.find(stream_id);
           if (current == self_track->video_streams_.end() ||
               current->second->track_ != track_shared) return -1;
+          if (quality_priority && current->second->codec_ == weak_codec.lock()) {
+            std::lock_guard admission_lock(current->second->video_admission_mutex_);
+            current->second->desktop_frame_budget_.Observe(
+                encoded_frame, self_track->clock_->CurrentTimeMs(), budget_fps, media_bps);
+          }
 
           if (!track_shared || !track_shared->isOpen()) {
             LOG_WARN("[{}] Track closed, drop encoded frame size {}", stream_id,

@@ -31,6 +31,7 @@
 #include "congestion_control_feedback.h"
 #include "data_channel_receive.h"
 #include "data_channel_send.h"
+#include "desktop_frame_budget.h"
 #include "desktop_startup.h"
 #include "encoder_input_timing.h"
 #include "fir_request_filter.h"
@@ -336,6 +337,7 @@ class IceTransportController
     bool bitrate_update_queued = false;
     int64_t bitrate_retry_after_ms = 0;
     VideoEncoderRateControl video_rate_control;
+    DesktopFrameBudget desktop_frame_budget;
     VideoSendDiagnostics video_send_diagnostics;
     uint64_t video_frame_id = 0;
     EncoderInputCadence encoder_input_cadence;
@@ -634,6 +636,7 @@ class IceTransportController
     }
 
     void ResetEncoderQualityTracking() {
+      desktop_frame_budget.Reset();
       last_encoder_quality_stats = {};
       normalized_qp_ewma = -1.0f;
     }

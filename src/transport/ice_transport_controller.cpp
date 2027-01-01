@@ -1007,6 +1007,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   const bool detail_candidate = gap_ms >= 45 && gap_ms <= 250 &&
       media_config_.UseDesktopRealtimeRateControl();
   context->last_capture_time = capture_ms;
+  if (media_config_.UseDesktopQualityPriority())
+    context->desktop_frame_budget.OnCapture(capture_ms);
   // Encoder minimum rates must not defeat an exhausted transport allocation.
   if (context->desired_target_bitrate && *context->desired_target_bitrate <= 0)
     return 0;
@@ -1034,7 +1036,11 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         0, 0, context->fec_protection.media_bitrate_bps, admission_fps,
         context->affordable_delta_fps,
         video_network_estimate_ && video_network_estimate_->in_alr};
-    if (!video_frame_cadences_[channel_name].Accept(clock_->CurrentTimeUs(), admission_fps)) {
+    const bool allow_idle_update = media_config_.UseDesktopQualityPriority() &&
+        !startup.pending && now_ms >= startup.settle_until_ms &&
+        !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01;
+    if (!video_frame_cadences_[channel_name].Accept(
+            clock_->CurrentTimeUs(), admission_fps, allow_idle_update)) {
       context->video_send_diagnostics.OnSkipped(
           now_ms, VideoSendDiagnostics::SkipReason::kCadence, sample);
       return 0;
@@ -1412,6 +1418,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
               frame, capture_ms + 100, 2});
         }
         context->video_rate_control.OnEncoderInput(input_time_ms);
+        if (self->media_config_.UseDesktopQualityPriority() && !context->startup.pixel_limit)
+          frame.SetDesktopMaxQp(context->desktop_frame_budget.MaxQp());
         // Publish a new budget ceiling before its first encode, including an
         // IDR. Waiting for a measured cadence leaves rate control at the old FPS.
         input_frame_rate = context->encoder_input_cadence.Observe(
@@ -2814,9 +2822,8 @@ int IceTransportController::OnVideoEncoded(
       } else {
         detail->bytes = encoded_frame.Size();
         detail->quality = encoded_frame.QualityStats();
-        // OpenH264 and AOM cap QP at or below the usual detail threshold.
-        // At that ceiling use the single, size-gated attempt for uncertain
-        // samples. Keep the real QP for normal rate control and diagnostics.
+        // A configured QP ceiling can hide demand for more detail. Allow a
+        // single size-gated attempt without losing the real rate-control sample.
         if (detail->quality.at_qp_limit) detail->quality = {};
         if (!detail->quality.HasQp() || !detail->quality.is_average_qp) {
           detail->remaining = 1;
@@ -2825,6 +2832,14 @@ int IceTransportController::OnVideoEncoded(
       }
     }
     context->video_rate_control.Fill(encoded_frame.Size(), keyframe, now_ms);
+    // Charge detail repeats to the dropper above, but never extrapolate
+    // their small output or temporary startup sizes to live motion.
+    if (media_config_.UseDesktopQualityPriority() &&
+        (keyframe || (measure_encode_delay && !startup.pixel_limit))) {
+      context->desktop_frame_budget.Observe(
+          encoded_frame, now_ms, context->admission_frame_rate.value_or(0),
+          context->video_rate_control.target_bitrate_bps());
+    }
   }
 
   if (measure_encode_delay) {
@@ -3687,6 +3702,7 @@ int IceTransportController::UpdateVideoResolution(int width, int height) {
       context->detail_refresh.reset();
       ++context->video_settings_generation;
       context->video_rate_control.Reset();
+      context->desktop_frame_budget.Reset();
       context->source_width = context->source_height = 0;
       context->target_width.reset();
       context->target_height.reset();
@@ -3826,6 +3842,7 @@ int IceTransportController::UpdateVideoSettings(
       auto& context = prepared.context;
       context->detail_refresh.reset();
       context->admission_frame_rate.reset();
+      context->desktop_frame_budget.Reset();
       context->affordable_delta_fps = 0;
       // Frames already admitted remain valid on the same encoder. Preserve
       // its reference pictures, bitrate budget and pending recovery requests.
@@ -4857,6 +4874,7 @@ void IceTransportController::ResetFecAdaptation(bool reset_feedback) {
     if (!item.second)
       continue;
     item.second->fec_controller.Reset();
+    item.second->desktop_frame_budget.Reset();
     item.second->audio_red_until_ms.store(0);
     if (item.second->type == StreamType::kAudio && item.second->transceiver)
       std::static_pointer_cast<AudioChannelSend>(item.second->transceiver)
@@ -5224,9 +5242,9 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
   };
 
   std::vector<PendingBitrateTask> pending_tasks;
-  const int64_t now_ms = clock_->CurrentTimeMs();
   {
     std::unique_lock lock(stream_senders_mutex_);
+    const int64_t now_ms = clock_->CurrentTimeMs();
 
     for (const auto& [channel_name, context] : stream_senders_) {
       if (!context || context->type != StreamType::kVideo || !IsStreamActive(*context, now_ms)) {
@@ -5257,9 +5275,15 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
           delta_fps = std::min(delta_fps, VideoAdaptationPolicy::kBalancedFrameRate);
       }
       context->affordable_delta_fps = delta_fps;
-      context->admission_frame_rate = resolution_adapter_->FrameRateForBudget(
+      if (media_bps <= 0) context->desktop_frame_budget.Reset();
+      // Price frames against the stream's media allocation. CWND pushback
+      // and encoder overshoot are already handled separately by SetRates.
+      const int64_t delta_bits = media_config_.UseDesktopQualityPriority()
+          ? context->desktop_frame_budget.BitsPerFrame(now_ms) : 0;
+      const int network_fps = resolution_adapter_->FrameRateForBudget(
           media_bps, context->source_width, context->source_height,
-          context->admission_frame_rate.value_or(0), delta_fps);
+          context->admission_frame_rate.value_or(0), delta_fps, delta_bits);
+      context->admission_frame_rate = context->desktop_frame_budget.LimitFrameRate(network_fps);
       // Fixed-resolution streams keep their normal target throughout startup.
       // Use the actual temporary size for rate updates as well as codec init.
       int width = context->target_width.value_or(context->source_width);

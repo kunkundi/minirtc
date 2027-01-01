@@ -191,7 +191,8 @@ int ResolutionAdapter::ScreenMotionBudget(double recommended_kbps_60, int pixels
 
 int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
                                           int previous_fps,
-                                          int affordable_delta_fps) const {
+                                          int affordable_delta_fps,
+                                          int64_t measured_delta_bits) const {
   if (video_content_type_ != MiniRtcVideoContentTypeScreenContent ||
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
       width <= 0 || height <= 0) {
@@ -203,7 +204,8 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
   const double fraction = IsHighDetailBalancedHevc() ? 1.0 : kStartRatio;
   const int floor = std::min(video_frame_rate_,
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced
-          ? VideoAdaptationPolicy::kBalancedFrameRate : 5);
+          ? VideoAdaptationPolicy::kBalancedFrameRate
+          : VideoAdaptationPolicy::kQualityFrameRateFloor);
   // Small desktop updates can sustain 60 fps well below the full-motion
   // budget. Higher refresh rates still require the normal motion budget.
   const int delta_fps = std::min(affordable_delta_fps, 60);
@@ -212,9 +214,13 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
     const int fps = std::min(rung, video_frame_rate_);
     if (fps > floor) {
       // Require the full budget to move up. Allow 10% jitter before moving down.
-      const double threshold = fraction * ScreenMotionBudget(recommended_kbps, pixels, fps);
-      if (fps > delta_fps &&
-          media_bps < threshold * (fps <= previous_fps ? 0.9 : 1.0)) break;
+      double threshold = fps > delta_fps
+          ? fraction * ScreenMotionBudget(recommended_kbps, pixels, fps) : 0;
+      // A quality floor can make even the nominal motion rate unaffordable.
+      // Apply the actual cost on the same ladder, including small-update boosts.
+      if (video_degradation_preference_ == MiniRtcVideoDegradationPreferenceMaintainResolution)
+        threshold = std::max(threshold, double(measured_delta_bits) * fps);
+      if (media_bps < threshold * (fps <= previous_fps ? 0.9 : 1.0)) break;
       accepted = fps;
     }
     if (fps == video_frame_rate_) break;

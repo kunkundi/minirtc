@@ -7,6 +7,7 @@
 #ifndef _RESOLUTION_ADAPTER_H_
 #define _RESOLUTION_ADAPTER_H_
 
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -52,7 +53,8 @@ class ResolutionAdapter {
   std::vector<ResolutionBitrateLimits> GetBitrateLimits() const;
   int GetMaxPixelsForQuality() const;
   int FrameRateForBudget(int media_bps, int width, int height, int previous_fps,
-                         int affordable_delta_fps = 0) const;
+                         int affordable_delta_fps = 0,
+                         int64_t measured_delta_bits = 0) const;
   int MaxMediaBitrate(int width, int height) const;
   bool IsHighDetailBalancedHevc() const;
 

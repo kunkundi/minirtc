@@ -11,6 +11,13 @@
 
 namespace minirtc {
 
+// Encoders that support live updates advertise both bounds of their
+// desktop QP ceiling. A zero range leaves rate control with the encoder.
+struct DesktopQpRange {
+  int preferred = 0;
+  int maximum = 0;
+};
+
 struct EncoderQualityStats {
   int qp = -1;
   int min_qp = 0;
@@ -18,6 +25,7 @@ struct EncoderQualityStats {
   bool is_average_qp = false;
   // A configured ceiling can be lower than the codec's full QP range.
   bool at_qp_limit = false;
+  DesktopQpRange desktop_qp;
 
   bool HasQp() const { return qp >= 0 && max_qp > min_qp; }
 
@@ -72,12 +80,13 @@ class EncodedFrame : public VideoFrame {
   const EncoderQualityStats &QualityStats() const { return quality_stats_; }
 
   void SetQp(int qp, int min_qp, int max_qp, bool is_average_qp,
-             int configured_max_qp = -1) {
+             int configured_max_qp = -1, DesktopQpRange desktop_qp = {}) {
     quality_stats_.qp = qp;
     quality_stats_.min_qp = min_qp;
     quality_stats_.max_qp = max_qp;
     quality_stats_.is_average_qp = is_average_qp;
     quality_stats_.at_qp_limit = configured_max_qp >= 0 && qp >= configured_max_qp;
+    quality_stats_.desktop_qp = desktop_qp;
   }
 
  private:

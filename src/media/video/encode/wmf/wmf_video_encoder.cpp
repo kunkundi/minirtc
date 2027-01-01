@@ -161,6 +161,7 @@ struct WmfTransform {
   unsigned input_credit_ = 0;
   bool buffer_initialization_write_attempted_ = false;
   bool sample_qp_disabled_ = false;
+  bool qp_limit_applied_ = false;
 };
 }  // namespace
 
@@ -199,6 +200,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     opening_bitrate_ = config_.init_bitrate;
     buffer_initialization_write_attempted_ = false;
     sample_qp_disabled_ = false;
+    qp_limit_applied_ = false;
     buffer_control_requested_ = false;
     force_idr_ = true;
     sample_clock_.Reset();
@@ -527,6 +529,18 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       aq.boolVal = VARIANT_FALSE;
       *applied_tuning = SUCCEEDED(api_->SetValue(
           &CODECAPI_AVEncVideoEnableSpatialAdaptiveQuantization, &aq));
+    }
+#endif
+    // MaxQP is a static MFT option. Retry without optional tuning if a
+    // driver accepts the property but rejects the subsequent media type.
+#ifdef CODECAPI_AVEncVideoMaxQP
+    // Quick Sync can accept a low MaxQP but truncate the first AVC picture.
+    if (applied_tuning && !quick_sync_desktop_ && config_.UseDesktopQualityPriority() &&
+        codec_ != VideoCodecType::AV1 &&
+        api_->IsSupported(&CODECAPI_AVEncVideoMaxQP) == S_OK &&
+        SetUint(api_.Get(), CODECAPI_AVEncVideoMaxQP, kDesktopMaxQp) == S_OK) {
+      qp_limit_applied_ = true;
+      *applied_tuning = true;
     }
 #endif
     VARIANT low_latency{};
@@ -1002,7 +1016,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       else if (!quick_sync_desktop_)
         qp = ReadSampleQp(sample);
     }
-    if (qp) frame.SetQp(*qp, 0, 51, false);
+    if (qp) frame.SetQp(*qp, 0, 51, false, qp_limit_applied_ ? kDesktopMaxQp : -1);
     frames.push_back(std::move(frame));
     if (key) {
       last_keyframe_ms_ = clock_->CurrentTimeMs();

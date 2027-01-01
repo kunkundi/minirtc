@@ -54,7 +54,7 @@ class AndroidMediaCodec final {
   std::shared_ptr<AndroidCodecState> CreateCodec(int width, int height);
   std::shared_ptr<AndroidCodecState> ConfigureCandidate(
       const AndroidCodecInfo& info, int width, int height, bool request_cbr,
-      bool surface_output);
+      bool surface_output, bool limit_delta_qp = false);
   void DrainLoop();
   std::shared_ptr<SystemClock> clock_;
   VideoCodecType type_;

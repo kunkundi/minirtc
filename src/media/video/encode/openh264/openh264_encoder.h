@@ -76,6 +76,7 @@ class OpenH264Encoder : public MediaCodec {
   int max_payload_size_ = 1150;
   int max_fps_ = 30;
   int expected_fps_ = 30;
+  int max_qp_ = 34;
   bool desktop_realtime_rate_control_ = false;
   MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentTypeScreenContent;
   MiniRtcVideoDegradationPreference video_degradation_preference_ =

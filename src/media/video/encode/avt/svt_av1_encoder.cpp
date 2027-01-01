@@ -61,6 +61,7 @@ int SvtAv1Encoder::Init(const MediaCodecConfig& config) {
   target_bitrate_ =
       ClampEncoderTargetBitrate(config.average_bitrate, max_bitrate_);
   max_fps_ = config.max_frame_rate;
+  max_qp_ = config.UseDesktopQualityPriority() ? kDesktopAv1MaxQp : 60;
   level_ = config.av1_level;
   key_frame_interval_ = config.key_frame_interval;
   max_payload_size_ = config.max_payload_size;
@@ -112,7 +113,7 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   config.target_bit_rate = target_bitrate_;
   config.over_shoot_pct =
       EncoderOvershootPercent(target_bitrate_, max_bitrate_);
-  config.max_qp_allowed = 60;
+  config.max_qp_allowed = max_qp_;
   config.min_qp_allowed = 10;
   config.intra_period_length = key_frame_interval_;
   config.screen_content_mode =
@@ -299,7 +300,7 @@ int SvtAv1Encoder::Encode(
       encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
       encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
       encoded_frame.SetQp(static_cast<int>(output_packet->avg_qp), 0, 63,
-                          true);
+                          true, max_qp_ == kDesktopAv1MaxQp ? max_qp_ : -1);
       on_encoded_image(encoded_frame);
 #ifdef SAVE_ENCODED_AV1_STREAM
       fwrite(encoded_frame.Buffer(), 1, encoded_frame.Size(), file_av1_);
