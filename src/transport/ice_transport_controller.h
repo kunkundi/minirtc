@@ -34,6 +34,7 @@
 #include "data_channel_send.h"
 #include "desktop_startup.h"
 #include "encoder_input_timing.h"
+#include "fir_request_filter.h"
 #include "ice_agent.h"
 #include "media_channel.h"
 #include "media_codec.h"
@@ -157,7 +158,8 @@ class IceTransportController
     std::lock_guard<std::mutex> lock(force_i_frame_streams_mutex_);
     force_i_frame_streams_.insert(channel_name);
   }
-  void FullIntraRequest(uint32_t media_ssrc);
+  void FullIntraRequest(uint32_t media_ssrc, uint32_t sender_ssrc,
+                        uint8_t sequence);
   void FullIntraRequestAllVideoStreams();
 
   void UpdateNetworkAvaliablity(bool network_available);
@@ -348,6 +350,7 @@ class IceTransportController
     FecProtectionConfig fec_protection;
     int64_t fec_last_active_ms = -1;
     DesktopStartup startup;
+    FirRequestFilter fir_requests;
     // Late encoder output may still reference a rejected frame.
     bool awaiting_keyframe = false;
     int64_t oversized_frame_retry_after_ms = 0;

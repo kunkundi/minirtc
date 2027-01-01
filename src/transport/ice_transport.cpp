@@ -1003,7 +1003,8 @@ bool IceTransport::HandleFir(const RtcpCommonHeader& rtcp_block,
 
   if (ice_transport_controller_) {
     for (const auto& request : fir.requests()) {
-      ice_transport_controller_->FullIntraRequest(request.ssrc);
+      ice_transport_controller_->FullIntraRequest(
+          request.ssrc, fir.sender_ssrc(), request.seq_nr);
     }
     return true;
   }
