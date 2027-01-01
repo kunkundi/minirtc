@@ -668,8 +668,15 @@ std::vector<ProbeClusterConfig> ProbeController::Process(
   // Leave both timers untouched so feedback can release a due probe.
   if (RelayFeedbackStalled(at_time)) return {};
   if (TimeForAlrProbe(at_time)) {
-    return InitiateProbing(
+    auto probes = InitiateProbing(
         at_time, {estimated_bitrate_ * config_.alr_probe_scale}, true);
+    // Both probes can become due during a feedback gap. Count a scheduled
+    // ALR probe toward the pending drop even if a cap disables continuation.
+    if (relay_path_ && relay_config_.probe_settle_ms > 0 &&
+        !probes.empty() && HasPendingDropProbe(at_time)) {
+      last_bwe_drop_probing_time_ = at_time;
+    }
+    return probes;
   }
   // A normal-state transition can arrive just before the cooldown expires.
   // Keep that one recovery opportunity within GCC's original five-second
