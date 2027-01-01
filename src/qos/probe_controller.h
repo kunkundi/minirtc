@@ -81,7 +81,7 @@ class ProbeController {
   // application, never throughput measured while the application is idle.
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
   void SetRelayPath(bool relay_path);
-  void OnVideoPacketSent();
+  void OnVideoPacketSent(Timestamp at_time);
   void HoldProbesUntil(Timestamp until);
   void OnVideoSendPaused(bool paused);
   void OnProbeSent(int id, Timestamp at_time);
@@ -141,6 +141,7 @@ class ProbeController {
                                bool direct_recovery) const;
   bool HasPendingDropProbe(Timestamp at_time) const;
   bool TimeForAlrProbe(Timestamp at_time) const;
+  bool RelayFeedbackStalled(Timestamp at_time) const;
   std::vector<ProbeClusterConfig> ContinueProbing(Timestamp at_time);
   const char* ProbeResultBlockReason(Timestamp at_time,
                                      bool require_settled) const;
@@ -179,6 +180,8 @@ class ProbeController {
   const bool require_video_;
   const RelayQosConfig relay_config_;
   bool video_started_ = false;
+  Timestamp video_run_start_ = Timestamp::MinusInfinity();
+  Timestamp last_video_send_ = Timestamp::MinusInfinity();
   bool video_paused_ = false;
   Timestamp probe_hold_until_ = Timestamp::MinusInfinity();
   int min_valid_probe_id_ = 1;

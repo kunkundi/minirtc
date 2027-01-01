@@ -37,6 +37,8 @@ constexpr TimeDelta kBitrateDropTimeout = TimeDelta::Seconds(5);
 constexpr double kProbeFractionAfterDrop = 0.85;
 constexpr TimeDelta kAlrEndedTimeout = TimeDelta::Seconds(3);
 constexpr TimeDelta kMinTimeBetweenAlrProbes = TimeDelta::Seconds(5);
+constexpr TimeDelta kRelayVideoIdle = TimeDelta::Millis(1200);
+constexpr TimeDelta kRelayFeedbackTimeout = TimeDelta::Seconds(2);
 constexpr double kProbeUncertainty = 0.05;
 }  // namespace
 
@@ -90,6 +92,7 @@ std::vector<ProbeClusterConfig> ProbeController::OnNetworkAvailability(
     NetworkAvailability msg) {
   network_available_ = msg.network_available;
   if (!network_available_) {
+    video_run_start_ = last_video_send_ = Timestamp::MinusInfinity();
     initial_retry_deadline_ = Timestamp::MinusInfinity();
     next_clean_relay_probe_ = Timestamp::MinusInfinity();
     probe_episode_.reset();
@@ -477,6 +480,7 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
 }
 
 void ProbeController::Reset(Timestamp at_time) {
+  video_run_start_ = last_video_send_ = Timestamp::MinusInfinity();
   probe_hold_until_ = Timestamp::MinusInfinity();
   rate_before_allocation_limit_ = DataRate::Zero();
   probe_after_allocation_increase_ = false;
@@ -516,6 +520,17 @@ void ProbeController::Reset(Timestamp at_time) {
   time_of_last_large_drop_ = now;
   bitrate_before_last_large_drop_ = DataRate::Zero();
   last_drop_in_alr_ = false;
+}
+
+bool ProbeController::RelayFeedbackStalled(Timestamp at_time) const {
+  if (!relay_path_ || relay_config_.probe_settle_ms <= 0 ||
+      !last_video_send_.IsFinite() || at_time < last_video_send_ ||
+      at_time - last_video_send_ > kRelayVideoIdle)
+    return false;
+  // A quiet desktop need not generate feedback. Count only the current
+  // run of video sends, including the case where no report has arrived.
+  return at_time - std::max(video_run_start_, last_feedback_time_) >=
+         kRelayFeedbackTimeout;
 }
 
 bool ProbeController::TimeForAlrProbe(Timestamp at_time) const {
@@ -649,6 +664,9 @@ std::vector<ProbeClusterConfig> ProbeController::Process(
       return probes;
     }
   }
+  // Periodic ALR and deferred drop probes can run without a fresh report.
+  // Leave both timers untouched so feedback can release a due probe.
+  if (RelayFeedbackStalled(at_time)) return {};
   if (TimeForAlrProbe(at_time)) {
     return InitiateProbing(
         at_time, {estimated_bitrate_ * config_.alr_probe_scale}, true);
@@ -767,6 +785,8 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
 }
 
 void ProbeController::SetRelayPath(bool relay_path) {
+  if (relay_path_ != relay_path)
+    video_run_start_ = last_video_send_ = Timestamp::MinusInfinity();
   relay_path_ = relay_path;
   config_ = ProbeControllerConfig();
   if (relay_path) {
@@ -786,10 +806,18 @@ void ProbeController::HoldProbesUntil(Timestamp until) {
   probe_hold_until_ = std::max(probe_hold_until_, until);
 }
 
-void ProbeController::OnVideoPacketSent() { video_started_ = true; }
+void ProbeController::OnVideoPacketSent(Timestamp at_time) {
+  video_started_ = true;
+  if (!relay_path_) return;
+  if (!last_video_send_.IsFinite() || at_time < last_video_send_ ||
+      at_time - last_video_send_ > kRelayVideoIdle)
+    video_run_start_ = at_time;
+  last_video_send_ = at_time;
+}
 
 void ProbeController::OnVideoSendPaused(bool paused) {
   if (video_paused_ == paused) return;
+  video_run_start_ = last_video_send_ = Timestamp::MinusInfinity();
   video_paused_ = paused;
   next_clean_relay_probe_ = Timestamp::MinusInfinity();
   probe_episode_.reset();
@@ -881,7 +909,8 @@ void ProbeController::LogState(Timestamp at_time) const {
   LOG_DEBUG("Probe state: state={} latest_id={} result_id={} received_fraction={} "
             "continuation={} startup_retries={} startup_window_ms={} "
             "allocation_limit_bps={} failure_ceiling_bps={} failure_hold_ms={} "
-            "probe_failures={} recovery_wait_ms={} recovery_risk_bps={}",
+            "probe_failures={} recovery_wait_ms={} recovery_risk_bps={} "
+            "relay_feedback_stalled={}",
             static_cast<int>(state_), next_probe_cluster_id_ - 1,
             last_probe_result_id_, last_probe_received_fraction_,
             reason ? reason : "ready", initial_retry_count_,
@@ -896,7 +925,7 @@ void ProbeController::LogState(Timestamp at_time) const {
                 ? (failed_probe_ceiling_expires_ - at_time).ms() : 0,
             probe_failure_count_, at_time < next_recovery_probe_time_
                 ? (next_recovery_probe_time_ - at_time).ms() : 0,
-            recovery_risk_bitrate_.bps());
+            recovery_risk_bitrate_.bps(), RelayFeedbackStalled(at_time));
 }
 
 }  // namespace webrtc
