@@ -2559,7 +2559,9 @@ void IceTransportController::FullIntraRequestAllVideoStreams() {
   }
 }
 
-void IceTransportController::FullIntraRequest(uint32_t media_ssrc) {
+void IceTransportController::FullIntraRequest(uint32_t media_ssrc,
+                                              uint32_t sender_ssrc,
+                                              uint8_t sequence) {
   if (!media_ssrc) {
     FullIntraRequestAllVideoStreams();
     return;
@@ -2580,6 +2582,11 @@ void IceTransportController::FullIntraRequest(uint32_t media_ssrc) {
       if (now_ms < startup.recovery_until_ms ||
           age_ms < video_recovery::SoftFrameRecoveryDeadlineMs(0)) return;
     }
+    // Pause, reconfiguration and reference invalidation advance the generation.
+    if (!context->fir_requests.Accept(sender_ssrc, media_ssrc, sequence,
+                                      context->video_settings_generation,
+                                      now_ms, startup_rtt_ms_.load()))
+      return;
     startup.RequestRetry(now_ms);
     FullIntraRequest(name);
     return;
