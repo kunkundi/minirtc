@@ -279,7 +279,7 @@ void CongestionControl::OnSentPacket(size_t bytes_sent, Timestamp at_time,
   }
   if (is_video) {
     last_video_send_ = at_time;
-    probe_controller_->OnVideoPacketSent();
+    probe_controller_->OnVideoPacketSent(at_time);
   }
   alr_detector_->OnBytesSent(bytes_sent, at_time.ms());
   acknowledged_bitrate_estimator_->SetAlr(
