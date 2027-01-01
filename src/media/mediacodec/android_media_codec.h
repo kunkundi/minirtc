@@ -48,11 +48,14 @@ class AndroidMediaCodec final {
   static bool IsValidSize(int width, int height);
 
  private:
-  bool Configure(int width, int height);
-  bool ConfigureCandidate(const AndroidCodecInfo& info, int width, int height,
-                          bool request_cbr, bool surface_output);
+  std::unique_lock<std::mutex> LockInput();
+  bool Configure(std::unique_lock<std::mutex>& lock, int width, int height);
+  void ReplaceCodec(std::unique_lock<std::mutex>& lock, bool start);
+  std::shared_ptr<AndroidCodecState> CreateCodec(int width, int height);
+  std::shared_ptr<AndroidCodecState> ConfigureCandidate(
+      const AndroidCodecInfo& info, int width, int height, bool request_cbr,
+      bool surface_output);
   void DrainLoop();
-  void StopCodec();
   std::shared_ptr<SystemClock> clock_;
   VideoCodecType type_;
   const bool encoder_, native_output_;
@@ -60,6 +63,7 @@ class AndroidMediaCodec final {
   MediaCodecConfig config_;
   mutable std::mutex mutex_;
   std::condition_variable wake_;
+  bool changing_codec_ = false;
   bool stopping_ = false;
   std::thread drain_thread_;
   std::shared_ptr<AndroidCodecState> state_;
