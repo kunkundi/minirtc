@@ -63,7 +63,19 @@ class VideoSendDiagnostics {
     }
   };
 
-  void OnEncoded(int64_t capture_us, int64_t now_ms, bool keyframe) {
+  enum class Trigger {
+    kEncoder, kStartup, kRefresh, kRemoteFir, kResume, kViewport,
+    kSettings, kRetry, kDetail
+  };
+  // Durations from the start of local packetization, independent of the
+  // encoded-to-socket aggregates. A failed send may have no first packet.
+  struct KeyframeEvent {
+    Trigger trigger;
+    int64_t first_ms = -1, last_ms = -1;
+  };
+
+  void OnEncoded(int64_t capture_us, int64_t now_ms, bool keyframe,
+                 int64_t enqueue_ms = -1, Trigger trigger = Trigger::kEncoder) {
     std::lock_guard lock(mutex_);
     BeginWindow(now_ms);
     Expire(now_ms);
@@ -77,36 +89,44 @@ class VideoSendDiagnostics {
       pending_.erase(pending_.begin());
       ++window_.untracked;
     }
-    pending_.emplace(capture_us, Frame{now_ms, std::nullopt, keyframe});
+    pending_.emplace(capture_us, Frame{now_ms, std::nullopt, keyframe, enqueue_ms, trigger});
   }
 
   // Call only after successful original-media sends, never for RTX/FEC.
   // The RTP marker identifies the last packet. A locally discarded packet
   // removes the association, so a partial frame cannot count as fully sent.
-  void OnPacketSent(int64_t capture_us, int64_t now_ms, bool first, bool last) {
+  std::optional<KeyframeEvent> OnPacketSent(int64_t capture_us, int64_t now_ms,
+                                            bool first, bool last) {
     std::lock_guard lock(mutex_);
     auto it = pending_.find(capture_us);
-    if (it == pending_.end()) return;
+    if (it == pending_.end()) return {};
     auto& frame = it->second;
     auto& timing = window_.frames[frame.keyframe ? 1 : 0];
     if (first && !frame.first_ms && now_ms >= frame.encoded_ms) {
       frame.first_ms = now_ms;
       timing.first_packet.Add(now_ms - frame.encoded_ms);
     }
-    if (last) {
-      if (frame.first_ms && now_ms >= *frame.first_ms) {
-        timing.last_packet.Add(now_ms - frame.encoded_ms);
-        timing.serialization.Add(now_ms - *frame.first_ms);
-      } else {
-        ++window_.untracked;
-      }
-      pending_.erase(it);
+    if (!last) return {};
+    std::optional<KeyframeEvent> event;
+    if (frame.first_ms && now_ms >= *frame.first_ms) {
+      timing.last_packet.Add(now_ms - frame.encoded_ms);
+      timing.serialization.Add(now_ms - *frame.first_ms);
+      event = frame.KeyframeTiming(now_ms);
+    } else {
+      ++window_.untracked;
     }
+    pending_.erase(it);
+    return event;
   }
 
-  void OnPacketDiscarded(int64_t capture_us) {
+  std::optional<KeyframeEvent> OnPacketDiscarded(int64_t capture_us) {
     std::lock_guard lock(mutex_);
-    if (pending_.erase(capture_us)) ++window_.discarded;
+    auto it = pending_.find(capture_us);
+    if (it == pending_.end()) return {};
+    auto event = it->second.KeyframeTiming();
+    pending_.erase(it);
+    ++window_.discarded;
+    return event;
   }
 
   enum class SkipReason { kCadence, kRate };
@@ -182,6 +202,20 @@ class VideoSendDiagnostics {
     int64_t encoded_ms;
     std::optional<int64_t> first_ms;
     bool keyframe;
+    int64_t enqueue_ms;
+    Trigger trigger;
+    std::optional<KeyframeEvent> KeyframeTiming(
+        std::optional<int64_t> last_ms = std::nullopt) const {
+      if (!keyframe || enqueue_ms < 0) return {};
+      KeyframeEvent event{trigger};
+      if (first_ms && *first_ms >= enqueue_ms)
+        event.first_ms = *first_ms - enqueue_ms;
+      if (last_ms) {
+        if (event.first_ms < 0) return {};
+        event.last_ms = *last_ms - enqueue_ms;
+      }
+      return event;
+    }
   };
   static size_t QueueBucket(int64_t ms) {
     return ms < 80 ? 0 : ms < 150 ? 1 : ms < 300 ? 2 : 3;
