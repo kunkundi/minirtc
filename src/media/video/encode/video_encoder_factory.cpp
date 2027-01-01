@@ -61,6 +61,15 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::TryInitEncoder(
 std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
     std::shared_ptr<SystemClock> clock, bool hardware_acceleration,
     VideoCodecType codec_type) {
+#if MINIRTC_HAS_CUDA_ENCODER
+  if (hardware_acceleration &&
+      (codec_type == VideoCodecType::H264 ||
+       codec_type == VideoCodecType::H265 ||
+       codec_type == VideoCodecType::AV1) &&
+      CheckIsCudaEncodeSupported(codec_type)) {
+    return std::make_unique<NvidiaVideoEncoder>(clock, codec_type);
+  }
+#endif
 #ifdef MINIRTC_USE_VAAPI
   if (hardware_acceleration) {
     if (auto codec = vaapi::Encoder(clock, codec_type)) return codec;
@@ -148,6 +157,18 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
 std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
     std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config,
     bool hardware_acceleration, VideoCodecType codec_type) {
+#if MINIRTC_HAS_CUDA_ENCODER
+  if (hardware_acceleration &&
+      (codec_type == VideoCodecType::H264 ||
+       codec_type == VideoCodecType::H265 ||
+       codec_type == VideoCodecType::AV1) &&
+      CheckIsCudaEncodeSupported(codec_type)) {
+    if (auto codec = TryInitEncoder(
+            std::make_unique<NvidiaVideoEncoder>(clock, codec_type), config)) {
+      return codec;
+    }
+  }
+#endif
 #ifdef MINIRTC_USE_VAAPI
   if (hardware_acceleration && (codec_type == VideoCodecType::H264 ||
                                 codec_type == VideoCodecType::H265)) {
