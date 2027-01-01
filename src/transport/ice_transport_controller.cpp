@@ -2585,7 +2585,7 @@ void IceTransportController::FullIntraRequest(uint32_t media_ssrc,
     // Pause, reconfiguration and reference invalidation advance the generation.
     if (!context->fir_requests.Accept(sender_ssrc, media_ssrc, sequence,
                                       context->video_settings_generation,
-                                      now_ms, startup_rtt_ms_.load()))
+                                      now_ms, fir_rtt_ms_.load()))
       return;
     startup.RequestRetry(now_ms);
     FullIntraRequest(name);
@@ -2883,7 +2883,9 @@ void IceTransportController::SetRelayPath(bool relay_path, bool host_direct_path
   if (data_only_)
     bulk_pacer_->UseDataOnly(network_overhead_bytes +
                              (enable_srtp_ && audio_data_srtp_enabled_ ? 16 : 0));
-  startup_rtt_ms_.store(std::clamp<int64_t>(rtt_ms, 0, 2000));
+  const auto path_rtt_ms = std::clamp<int64_t>(rtt_ms, 0, 2000);
+  startup_rtt_ms_.store(path_rtt_ms);
+  fir_rtt_ms_.store(path_rtt_ms);
   const bool normalized_host_direct = host_direct_path && !relay_path;
   host_direct_path_state_.store(normalized_host_direct ? 1 : 0,
                                 std::memory_order_release);
@@ -4033,6 +4035,8 @@ void IceTransportController::OnSenderReport(const SenderReport& sender_report) {
 
 void IceTransportController::OnTransportRtt(double rtt_ms) {
   if (!std::isfinite(rtt_ms) || rtt_ms < 0 || rtt_ms > 2000) return;
+  // Round down so the FIR window never exceeds two measured round trips.
+  fir_rtt_ms_.store(static_cast<int64_t>(rtt_ms));
   if (ice_io_statistics_) ice_io_statistics_->RecordRtt(rtt_ms);
   const int64_t receiver_rtt_ms = std::llround(rtt_ms);
   if (receiver_rtt_ms > 0) startup_rtt_ms_.store(receiver_rtt_ms);
@@ -4069,6 +4073,7 @@ void IceTransportController::OnReceiverReport(
   // lowest valid sample with video receivers because all streams use this ICE
   // path. This gives NACK a transport RTT before it has to bootstrap from RTX.
   std::optional<int64_t> transport_rtt_ms;
+  bool has_zero_rtt = false;
   {
     std::unique_lock lock(stream_senders_mutex_);
     for (const RtcpReportBlock& report_block : report_block_datas) {
@@ -4095,8 +4100,12 @@ void IceTransportController::OnReceiverReport(
             report_block.ProfileExtension(), report_block.ExtendedHighSeqNum(),
             clock_->CurrentTimeMs());
       }
-      if (!report_block.HasRtt() || report_block.LastRtt() <= 0 ||
+      if (!report_block.HasRtt() || report_block.LastRtt() < 0 ||
           report_block.LastRtt() > 2000) {
+        continue;
+      }
+      if (report_block.LastRtt() == 0) {
+        has_zero_rtt = true;
         continue;
       }
 
@@ -4113,7 +4122,9 @@ void IceTransportController::OnReceiverReport(
   }
 
   if (transport_rtt_ms.has_value()) OnTransportRtt(*transport_rtt_ms);
-
+  // A measured zero takes precedence for FIR only. RTX and startup still
+  // use the lowest positive sample from the report.
+  if (has_zero_rtt) fir_rtt_ms_.store(0);
 }
 
 void IceTransportController::OnCongestionControlFeedback(

@@ -772,6 +772,8 @@ class IceTransportController
   std::atomic<bool> dtls_ready_{false};
   std::atomic<bool> media_transport_ready_{false};
   std::atomic<int64_t> startup_rtt_ms_{0};
+  // A sub-millisecond sample disables FIR suppression without resetting startup.
+  std::atomic<int64_t> fir_rtt_ms_{0};
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
   std::atomic<int> host_direct_path_state_{-1};

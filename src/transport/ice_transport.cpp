@@ -847,6 +847,7 @@ bool IceTransport::ParseRtcpPacket(const uint8_t* buffer, size_t size,
 
   const uint8_t* next_block = buffer;
   size_t remaining = size;
+  std::vector<webrtc::rtcp::Fir> pending_firs;
   bool valid = true;
   while (remaining > 0) {
     RtcpCommonHeader rtcp_block;
@@ -884,7 +885,8 @@ bool IceTransport::ParseRtcpPacket(const uint8_t* buffer, size_t size,
       case webrtc::rtcp::Fir::kPacketType:
         if (rtcp_block.fmt() ==
             webrtc::rtcp::Fir::kFeedbackMessageType) {
-          block_valid = HandleFir(rtcp_block, rtcp_packet_info);
+          block_valid = ice_transport_controller_ &&
+                        pending_firs.emplace_back().Parse(rtcp_block);
         }
         break;
       default:
@@ -895,10 +897,18 @@ bool IceTransport::ParseRtcpPacket(const uint8_t* buffer, size_t size,
     remaining -= block_size;
   }
 
-  if (valid && ice_transport_controller_ &&
-      !rtcp_packet_info->report_block_datas.empty()) {
-    ice_transport_controller_->OnReceiverReport(
-        rtcp_packet_info->report_block_datas);
+  if (valid && ice_transport_controller_) {
+    // Apply the compound packet's RTT before filtering any of its FIRs.
+    if (!rtcp_packet_info->report_block_datas.empty()) {
+      ice_transport_controller_->OnReceiverReport(
+          rtcp_packet_info->report_block_datas);
+    }
+    for (const auto& fir : pending_firs) {
+      for (const auto& request : fir.requests()) {
+        ice_transport_controller_->FullIntraRequest(
+            request.ssrc, fir.sender_ssrc(), request.seq_nr);
+      }
+    }
   }
   return valid;
 }
@@ -988,24 +998,6 @@ bool IceTransport::HandleNack(const RtcpCommonHeader& rtcp_block,
   if (ice_transport_controller_) {
     ice_transport_controller_->OnReceiveNack(nack.media_ssrc(),
                                              nack.packet_ids());
-    return true;
-  }
-
-  return false;
-}
-
-bool IceTransport::HandleFir(const RtcpCommonHeader& rtcp_block,
-                             RtcpPacketInfo* rtcp_packet_info) {
-  webrtc::rtcp::Fir fir;
-  if (!fir.Parse(rtcp_block)) {
-    return false;
-  }
-
-  if (ice_transport_controller_) {
-    for (const auto& request : fir.requests()) {
-      ice_transport_controller_->FullIntraRequest(
-          request.ssrc, fir.sender_ssrc(), request.seq_nr);
-    }
     return true;
   }
 

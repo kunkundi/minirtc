@@ -1,5 +1,11 @@
-#ifndef MINIRTC_TRANSPORT_FIR_REQUEST_FILTER_H_
-#define MINIRTC_TRANSPORT_FIR_REQUEST_FILTER_H_
+/*
+ * @Author: DI JUNKUN
+ * @Date: 2027-01-01
+ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ */
+
+#ifndef _FIR_REQUEST_FILTER_H_
+#define _FIR_REQUEST_FILTER_H_
 
 #include <algorithm>
 #include <cstdint>
@@ -51,4 +57,4 @@ class FirRequestFilter {
 
 }  // namespace minirtc
 
-#endif  // MINIRTC_TRANSPORT_FIR_REQUEST_FILTER_H_
+#endif
