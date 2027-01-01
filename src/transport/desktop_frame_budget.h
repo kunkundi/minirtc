@@ -11,7 +11,7 @@
 #include <cstdint>
 
 #include "encoded_frame.h"
-#include "video_adaptation_policy.h"
+#include "resolution_adapter/video_adaptation_policy.h"
 
 namespace minirtc {
 
