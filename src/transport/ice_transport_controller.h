@@ -14,7 +14,6 @@
 #include <optional>
 #include <shared_mutex>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -151,12 +150,7 @@ class IceTransportController
   int RequestRemoteVideoKeyFrame(const std::string& channel_name);
   void FullIntraRequest();
   void FullIntraRequest(const std::string& channel_name) {
-    if (channel_name.empty()) {
-      FullIntraRequest();
-      return;
-    }
-    std::lock_guard<std::mutex> lock(force_i_frame_streams_mutex_);
-    force_i_frame_streams_.insert(channel_name);
+    RequestRefresh(channel_name, VideoSendDiagnostics::Trigger::kRefresh);
   }
   void FullIntraRequest(uint32_t media_ssrc, uint32_t sender_ssrc,
                         uint8_t sequence);
@@ -698,7 +692,8 @@ class IceTransportController
                      const std::shared_ptr<StreamContext>& context,
                      int queue_delay_ms, bool measure_encode_delay,
                      const EncodedFrame& encoded_frame,
-                     uint64_t settings_generation);
+                     uint64_t settings_generation,
+                     VideoSendDiagnostics::Trigger trigger);
 
   using ChannelTable = std::map<std::string, std::shared_ptr<StreamContext>>;
   using SrtpTable = std::map<uint32_t, std::shared_ptr<SrtpEngine::SrtpSession>>;
@@ -820,8 +815,10 @@ class IceTransportController
  private:
   std::unique_ptr<ResolutionAdapter> resolution_adapter_;
   std::atomic<bool> b_force_i_frame_;
+  void RequestRefresh(const std::string& channel_name, VideoSendDiagnostics::Trigger trigger);
   std::mutex force_i_frame_streams_mutex_;
-  std::unordered_set<std::string> force_i_frame_streams_;
+  // Keep the first reason when several requests coalesce before admission.
+  std::unordered_map<std::string, VideoSendDiagnostics::Trigger> force_i_frame_streams_;
   bool video_codec_configured_;
   bool hardware_acceleration_;
   VideoCodecType video_codec_type_ = VideoCodecType::H264;
