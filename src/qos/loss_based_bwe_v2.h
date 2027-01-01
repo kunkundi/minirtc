@@ -130,6 +130,8 @@ class LossBasedBweV2 {
     double second = 0.0;
   };
 
+  friend struct LossBasedBweV2TestPeer;
+
   struct Observation {
     bool IsInitialized() const { return id != -1; }
 
@@ -139,6 +141,8 @@ class LossBasedBweV2 {
     DataRate sending_rate = DataRate::MinusInfinity();
     DataSize size = DataSize::Zero();
     DataSize lost_size = DataSize::Zero();
+    // Keep only unresolved losses. Replacing this slot evicts its history.
+    std::unordered_map<int64_t, DataSize> lost_packets;
     int id = -1;
   };
 
@@ -183,6 +187,8 @@ class LossBasedBweV2 {
 
   void CalculateTemporalWeights();
   void NewtonsMethodUpdate(ChannelParameters& channel_parameters) const;
+
+  bool RecoverLostPacket(int64_t sequence_number);
 
   // Returns false if no observation was created.
   bool PushBackObservation(const std::vector<PacketResult>& packet_results);
