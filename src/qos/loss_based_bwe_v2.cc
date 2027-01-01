@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "api/transport/network_types.h"
@@ -697,24 +698,44 @@ void LossBasedBweV2::NewtonsMethodUpdate(
   }
 }
 
+// Return true only if a completed observation needs its cached loss refreshed.
+bool LossBasedBweV2::RecoverLostPacket(int64_t sequence_number) {
+  if (partial_observation_.lost_packets.erase(sequence_number)) return false;
+  for (auto& observation : observations_) {
+    auto it = observation.lost_packets.find(sequence_number);
+    if (it == observation.lost_packets.end()) continue;
+    observation.lost_size -= it->second;
+    --observation.num_lost_packets;
+    ++observation.num_received_packets;
+    observation.lost_packets.erase(it);
+    return true;
+  }
+  return false;
+}
+
 bool LossBasedBweV2::PushBackObservation(
     const std::vector<PacketResult>& packet_results) {
   if (packet_results.empty()) {
     return false;
   }
 
+  bool corrected = false;
   Timestamp last_send_time = Timestamp::MinusInfinity();
   Timestamp first_send_time = Timestamp::PlusInfinity();
   for (const PacketResult& packet : packet_results) {
-    if (packet.IsReceived()) {
-      partial_observation_.lost_packets.erase(
-          packet.sent_packet.sequence_number);
-    } else {
-      partial_observation_.lost_packets.emplace(
-          packet.sent_packet.sequence_number, packet.sent_packet.size);
+    const auto sequence_number = packet.sent_packet.sequence_number;
+    if (packet.previously_reported_lost) {
+      // This packet already contributed to the byte count and sending rate.
+      if (packet.IsReceived() && RecoverLostPacket(sequence_number))
+        corrected = true;
+      continue;
     }
-    // A late receipt corrects loss above; its bytes were already counted.
-    if (packet.previously_reported_lost) continue;
+    if (packet.IsReceived()) {
+      partial_observation_.lost_packets.erase(sequence_number);
+    } else {
+      partial_observation_.lost_packets.emplace(sequence_number,
+                                                 packet.sent_packet.size);
+    }
     ++partial_observation_.num_packets;
     partial_observation_.size += packet.sent_packet.size;
     last_send_time = std::max(last_send_time, packet.sent_packet.send_time);
@@ -726,13 +747,20 @@ bool LossBasedBweV2::PushBackObservation(
     last_send_time_most_recent_observation_ = first_send_time;
   }
 
+  // A report containing only late receipts has no new send interval.
   const TimeDelta observation_duration =
-      last_send_time - last_send_time_most_recent_observation_;
+      last_send_time.IsFinite()
+          ? last_send_time - last_send_time_most_recent_observation_
+          : TimeDelta::Zero();
   // Too small to be meaningful.
   // To consider: what if it is too long?, i.e. we did not receive any packets
   // for a long time, then all the packets we received are too old.
   if (observation_duration <= TimeDelta::Zero() ||
       observation_duration < config_.observation_duration_lower_bound) {
+    if (corrected) {
+      UpdateAverageReportedLossRatio();
+      CalculateInstantUpperBound();
+    }
     return false;
   }
 
@@ -750,7 +778,9 @@ bool LossBasedBweV2::PushBackObservation(
   }
   observation.size = partial_observation_.size;
   observation.id = num_observations_++;
-  observations_[observation.id % config_.observation_window_size] = observation;
+  observation.lost_packets = std::move(partial_observation_.lost_packets);
+  observations_[observation.id % config_.observation_window_size] =
+      std::move(observation);
 
   partial_observation_ = PartialObservation();
   UpdateAverageReportedLossRatio();
