@@ -14,11 +14,14 @@ struct Env {
   JNIEnv* e = nullptr;
   bool attached = false;
   bool frame = false;
+  bool pending_on_entry = false;
   Env() {
     if (!vm) return;
     if (vm->GetEnv(reinterpret_cast<void**>(&e), JNI_VERSION_1_6) != JNI_OK)
       attached = vm->AttachCurrentThread(&e, nullptr) == JNI_OK;
-    if (e) frame = e->PushLocalFrame(128) == JNI_OK;
+    if (!e) return;
+    pending_on_entry = e->ExceptionCheck();
+    if (!pending_on_entry) frame = e->PushLocalFrame(128) == JNI_OK;
   }
   bool Ok() {
     if (!e || !frame) return false;
@@ -26,8 +29,17 @@ struct Env {
     e->ExceptionClear();
     return false;
   }
+  void Release(jobject object) {
+    if (!Ok()) return;
+    auto cls = e->GetObjectClass(object);
+    if (!Ok() || !cls) return;
+    auto release = e->GetMethodID(cls, "release", "()V");
+    if (!Ok() || !release) return;
+    e->CallVoidMethod(object, release);
+    Ok();
+  }
   ~Env() {
-    if (e && e->ExceptionCheck()) e->ExceptionClear();
+    if (e && !pending_on_entry && e->ExceptionCheck()) e->ExceptionClear();
     if (frame) e->PopLocalFrame(nullptr);
     if (attached) vm->DetachCurrentThread();
   }
@@ -228,21 +240,22 @@ AndroidSurface::AndroidSurface() {
   auto texture = e->NewObject(tc, ctor, JNI_FALSE);
   if (!env.Ok() || !texture) return;
   texture_ = e->NewGlobalRef(texture);
+  if (!env.Ok() || !texture_) return;
   auto surface = e->NewObject(sc, surface_ctor, texture);
   if (!env.Ok() || !surface) return;
   surface_ = e->NewGlobalRef(surface);
+  if (!env.Ok() || !surface_) return;
   window = ANativeWindow_fromSurface(e, surface);
 }
 AndroidSurface::~AndroidSurface() {
   if (window) ANativeWindow_release(window);
   Env env;
-  if (!env.Ok()) return;
+  if (!env.e) return;
   for (auto object : {surface_, texture_}) {
     if (!object) continue;
-    auto cls = env.e->GetObjectClass(object);
-    auto release = env.e->GetMethodID(cls, "release", "()V");
-    if (release) env.e->CallVoidMethod(object, release);
-    env.Ok();
+    // DeleteGlobalRef is valid even with a pending Java exception or if
+    // PushLocalFrame failed. Only the Java release call needs a clean frame.
+    env.Release(object);
     env.e->DeleteGlobalRef(object);
   }
 }
