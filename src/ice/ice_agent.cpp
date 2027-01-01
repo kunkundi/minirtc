@@ -238,6 +238,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   punch_stable_pair_supported_ = false;
   late_check_supported_ = false;
   late_check_slot_ = 0;
+  late_check_started_ = false;
   punch_negotiated_once_ = false;
   punch_mapping_updated_ = false;
   punch_attempted_ = false;
@@ -2126,7 +2127,7 @@ gboolean IceAgent::LateCheckStatic(gpointer data) {
   const auto due = g_source_get_ready_time(self->late_check_source_);
   g_source_unref(self->late_check_source_);
   self->late_check_source_ = nullptr;
-  const unsigned slot = ++self->late_check_slot_;
+  ++self->late_check_slot_;
   if (!self->late_check_supported_ || !self->dtls_peer_verified_ ||
       self->dtls_failed_ || self->destroyed_ || self->send_disabled_)
     return G_SOURCE_REMOVE;
@@ -2134,15 +2135,22 @@ gboolean IceAgent::LateCheckStatic(gpointer data) {
   // deadline, punch runtime, TURN allocation and media path untouched.
   const auto now = g_get_monotonic_time();
   const auto session = self->punch_log_id_.load();
-  if (now - due <= 5 * G_USEC_PER_SEC &&
-      PunchProcessBudget::Shared().ReserveDirectCheck(session, now / 1000)) {
-    const auto pairs =
-        nice_agent_recheck_direct(self->agent_, self->stream_id_, 1, slot > 1);
-    LOG_DEBUG("ICE late check session={:016x} slot={} pairs={}",
-              session, slot, pairs);
+  if (now - due > 5 * G_USEC_PER_SEC) {
+    LOG_DEBUG("ICE late check session={:016x} slot={} skipped=late", session,
+              self->late_check_slot_);
+  } else if (!PunchProcessBudget::Shared().ReserveDirectCheck(session,
+                                                              now / 1000)) {
+    LOG_DEBUG("ICE late check session={:016x} slot={} skipped=busy", session,
+              self->late_check_slot_);
   } else {
-    LOG_DEBUG("ICE late check session={:016x} slot={} skipped=late-or-busy",
-              session, slot);
+    // Only a round that scheduled at least one pair consumes the first attempt.
+    const bool require_progress = self->late_check_started_;
+    const auto pairs = nice_agent_recheck_direct(self->agent_, self->stream_id_,
+                                                 1, require_progress);
+    if (pairs > 0) self->late_check_started_ = true;
+    LOG_DEBUG(
+        "ICE late check session={:016x} slot={} pairs={} require_progress={}",
+        session, self->late_check_slot_, pairs, require_progress);
   }
   self->ScheduleLateCheck();
   return G_SOURCE_REMOVE;

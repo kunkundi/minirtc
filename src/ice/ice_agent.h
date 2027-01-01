@@ -244,6 +244,7 @@ class IceAgent {
   std::atomic<bool> late_check_supported_{false};
   GSource* late_check_source_ = nullptr;
   unsigned late_check_slot_ = 0;
+  bool late_check_started_ = false;
   void ScheduleLateCheck();
   void CancelLateCheck();
   static gboolean LateCheckStatic(gpointer data);
