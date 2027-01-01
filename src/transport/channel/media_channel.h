@@ -64,7 +64,7 @@ class MediaChannel {
   }
 
   virtual int SendVideo(const EncodedFrame& encoded_frame,
-                        uint32_t* timestamp = nullptr) {
+                        uint32_t* timestamp = nullptr, uint64_t frame_id = 0) {
     LOG_INFO("SendVideo() default implementation");
     return 0;
   }

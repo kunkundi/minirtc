@@ -78,7 +78,7 @@ class VideoChannelSend : public MediaChannel {
 
   static constexpr int kFrameTooLarge = -2;
   int SendVideo(const EncodedFrame& encoded_frame,
-                uint32_t* timestamp = nullptr) override;
+                uint32_t* timestamp = nullptr, uint64_t frame_id = 0) override;
 
   void OnReceiverReport(const ReceiverReport& receiver_report) override {
     std::vector<RtcpReportBlock> reports = receiver_report.GetReportBlocks();

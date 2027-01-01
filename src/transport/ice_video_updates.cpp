@@ -158,7 +158,8 @@ void IceTransportController::FinishVideoUpdate(bool sending, bool commit) {
     if (!sending)
       ssrc_to_name_.merge(change.routes);
     else
-      for (const auto& item : change.additions) FullIntraRequest(item.first);
+      for (const auto& item : change.additions)
+        RequestRefresh(item.first, VideoSendDiagnostics::Trigger::kStartup);
     channels.merge(change.additions);
   } else {
     retired.swap(change.additions);

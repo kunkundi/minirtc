@@ -74,31 +74,32 @@ class VideoSendDiagnostics {
     int64_t first_ms = -1, last_ms = -1;
   };
 
-  void OnEncoded(int64_t capture_us, int64_t now_ms, bool keyframe,
+  // Capture timestamps can repeat while earlier packets are still in the pacer.
+  // Match callbacks by the local frame ID shared by all original fragments.
+  void OnEncoded(uint64_t frame_id, int64_t now_ms, bool keyframe,
                  int64_t enqueue_ms = -1, Trigger trigger = Trigger::kEncoder) {
     std::lock_guard lock(mutex_);
     BeginWindow(now_ms);
     Expire(now_ms);
     ++window_.frames[keyframe ? 1 : 0].encoded;
-    if (capture_us <= 0) {
+    if (!frame_id) {
       ++window_.untracked;
       return;
     }
-    if (pending_.erase(capture_us)) ++window_.untracked;
     if (pending_.size() >= 256) {
       pending_.erase(pending_.begin());
       ++window_.untracked;
     }
-    pending_.emplace(capture_us, Frame{now_ms, std::nullopt, keyframe, enqueue_ms, trigger});
+    pending_.emplace(frame_id, Frame{now_ms, std::nullopt, keyframe, enqueue_ms, trigger});
   }
 
   // Call only after successful original-media sends, never for RTX/FEC.
   // The RTP marker identifies the last packet. A locally discarded packet
   // removes the association, so a partial frame cannot count as fully sent.
-  std::optional<KeyframeEvent> OnPacketSent(int64_t capture_us, int64_t now_ms,
+  std::optional<KeyframeEvent> OnPacketSent(uint64_t frame_id, int64_t now_ms,
                                             bool first, bool last) {
     std::lock_guard lock(mutex_);
-    auto it = pending_.find(capture_us);
+    auto it = pending_.find(frame_id);
     if (it == pending_.end()) return {};
     auto& frame = it->second;
     auto& timing = window_.frames[frame.keyframe ? 1 : 0];
@@ -119,9 +120,9 @@ class VideoSendDiagnostics {
     return event;
   }
 
-  std::optional<KeyframeEvent> OnPacketDiscarded(int64_t capture_us) {
+  std::optional<KeyframeEvent> OnPacketDiscarded(uint64_t frame_id) {
     std::lock_guard lock(mutex_);
-    auto it = pending_.find(capture_us);
+    auto it = pending_.find(frame_id);
     if (it == pending_.end()) return {};
     auto event = it->second.KeyframeTiming();
     pending_.erase(it);
@@ -235,7 +236,7 @@ class VideoSendDiagnostics {
   }
 
   std::mutex mutex_;
-  std::map<int64_t, Frame> pending_;
+  std::map<uint64_t, Frame> pending_;
   std::optional<int64_t> window_started_ms_, reject_started_ms_;
   int64_t reject_last_ms_ = 0;
   Snapshot window_;

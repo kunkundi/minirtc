@@ -420,7 +420,7 @@ void VideoChannelSend::Destroy() {
 }
 
 int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
-                                uint32_t* timestamp) {
+                                uint32_t* timestamp, uint64_t frame_id) {
   if (!rtp_packetizer_ || !paced_sender_) return -1;
   // Bound packetization work before accounting for smaller FEC payloads
   // and codec headers. Check the exact number of packets below.
@@ -444,6 +444,7 @@ int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
     packet_to_send->set_is_key_frame(is_key_frame);
     packet_to_send->set_first_packet_of_frame(index == 0);
     packet_to_send->set_frame_packet_count(packet_count);
+    packet_to_send->set_video_frame_id(frame_id);
   }
 
 #ifdef SAVE_RTP_SENT_STREAM

@@ -154,7 +154,8 @@ class IceTransportController
   }
   void FullIntraRequest(uint32_t media_ssrc, uint32_t sender_ssrc,
                         uint8_t sequence);
-  void FullIntraRequestAllVideoStreams();
+  void FullIntraRequestAllVideoStreams(
+      VideoSendDiagnostics::Trigger trigger = VideoSendDiagnostics::Trigger::kRefresh);
 
   void UpdateNetworkAvaliablity(bool network_available);
   void SetRelayPath(bool relay_path, bool host_direct_path = false,
@@ -336,6 +337,7 @@ class IceTransportController
     int64_t bitrate_retry_after_ms = 0;
     VideoEncoderRateControl video_rate_control;
     VideoSendDiagnostics video_send_diagnostics;
+    uint64_t video_frame_id = 0;
     EncoderInputCadence encoder_input_cadence;
     std::optional<int> admission_frame_rate;
     int affordable_delta_fps = 0;

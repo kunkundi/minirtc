@@ -56,6 +56,14 @@ constexpr int64_t kDecodeStallRequestIntervalMs = 1000;
 
 using KeyframeTrigger = VideoSendDiagnostics::Trigger;
 
+// Keep the original request until an input can actually satisfy it. A failed
+// unforced input has no pending request to restore.
+KeyframeTrigger RetryTrigger(KeyframeTrigger trigger) {
+  return trigger == KeyframeTrigger::kEncoder || trigger == KeyframeTrigger::kDetail
+             ? KeyframeTrigger::kRetry
+             : trigger;
+}
+
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
 const char* TriggerName(KeyframeTrigger trigger) {
   switch (trigger) {
@@ -394,10 +402,12 @@ void IceTransportController::CreateMediaPipeline(
               // A queue discard has no assigned media sequence number. Only
               // actual socket failures can put originals into RTX history.
               if (packet.capture_time().IsFinite() &&
-                  it->second->ssrc == packet.Ssrc())
-                LogKeyframeSend(it->second->video_send_diagnostics.OnPacketDiscarded(
-                                    packet.capture_time().us()),
-                                packet.Ssrc(), packet.capture_time().us(), "pacer_discard");
+                  it->second->ssrc == packet.Ssrc()) {
+                const auto event = it->second->video_send_diagnostics.OnPacketDiscarded(
+                    packet.video_frame_id());
+                LogKeyframeSend(event, packet.Ssrc(), packet.capture_time().us(),
+                                "pacer_discard");
+              }
             } else if (packet.packet_type() ==
                        webrtc::RtpPacketMediaType::kRetransmission &&
                        !packet.rtx_cancelled()) {
@@ -426,10 +436,11 @@ void IceTransportController::CreateMediaPipeline(
             if (sender_it != self->stream_senders_.end() &&
                 sender_it->second && sender_it->second->transceiver) {
               if (packet->packet_type() == webrtc::RtpPacketMediaType::kVideo &&
+                  sender_it->second->ssrc == packet->Ssrc() &&
                   packet->capture_time().IsFinite()) {
-                LogKeyframeSend(sender_it->second->video_send_diagnostics.OnPacketDiscarded(
-                                    packet->capture_time().us()),
-                                packet->Ssrc(), packet->capture_time().us(), outcome);
+                const auto event = sender_it->second->video_send_diagnostics.OnPacketDiscarded(
+                    packet->video_frame_id());
+                LogKeyframeSend(event, packet->Ssrc(), packet->capture_time().us(), outcome);
               }
               sender_it->second->transceiver->OnRtpPacketSendFailed(*packet);
             }
@@ -494,6 +505,11 @@ void IceTransportController::CreateMediaPipeline(
             notify_send_failure("socket_failure");
             return false;
           }
+          // Feedback bookkeeping and waiting for the sender lock can take
+          // longer than the send itself. Timestamp the submission here.
+          const bool original_video =
+              packet->packet_type() == webrtc::RtpPacketMediaType::kVideo;
+          const int64_t submitted_ms = original_video ? self->clock_->CurrentTimeMs() : 0;
 
           // Keepalives still need transport feedback, but must not restart
           // the bulk idle timer. Probe and loss-recovery padding still count.
@@ -514,12 +530,11 @@ void IceTransportController::CreateMediaPipeline(
                     self->stream_senders_.find(self->last_active_stream_);
                 if (sender_it != self->stream_senders_.end() &&
                     sender_it->second && sender_it->second->transceiver) {
-                  if (packet->packet_type() ==
-                          webrtc::RtpPacketMediaType::kVideo &&
+                  if (original_video && sender_it->second->ssrc == packet->Ssrc() &&
                       packet->capture_time().IsFinite()) {
                     // Successful local socket submission, not remote receipt.
                     const auto event = sender_it->second->video_send_diagnostics.OnPacketSent(
-                        packet->capture_time().us(), self->clock_->CurrentTimeMs(),
+                        packet->video_frame_id(), submitted_ms,
                         packet->is_first_packet_of_frame(), packet->Marker());
                     LogKeyframeSend(event, packet->Ssrc(), packet->capture_time().us(),
                                     "socket_submitted");
@@ -1282,14 +1297,17 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
       // The transport may have become unavailable after frame admission.
       // Restore the request consumed above so the next frame can resync.
+      auto restore_refresh = [&] {
+        self->RequestRefresh(channel_name, RetryTrigger(trigger));
+      };
       if (!self->media_transport_ready_.load()) {
-        self->FullIntraRequest(channel_name);
+        restore_refresh();
         return;
       }
 
       if (!context->codec && !self->CreateVideoCodec(
               context, target_resolution.first, target_resolution.second)) {
-        if (force_i_frame) self->FullIntraRequest(channel_name);
+        if (force_i_frame) restore_refresh();
         return;
       }
       // The first admitted frame predates codec creation. A runtime backend
@@ -1328,7 +1346,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
             }
           }
         }
-        if (force_i_frame) self->FullIntraRequest(channel_name);
+        if (force_i_frame) restore_refresh();
         return;
       }
       bool needs_scaling =
@@ -1344,7 +1362,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           (needs_scaling ||
            !context->codec->SupportsNativeFrameInput(native_frame->type))) {
         if (!frame.MaterializeNativeFrame()) {
-          if (force_i_frame) self->FullIntraRequest(channel_name);
+          if (force_i_frame) restore_refresh();
           LOG_ERROR("Failed to materialize native video frame for stream [{}]",
                     channel_name);
           return;
@@ -1356,7 +1374,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         scaled_frame.SetCapturedTimestamp(frame.CapturedTimestamp());
         if (self->resolution_adapter_->ResolutionDowngrade(
                 frame, target_width, target_height, scaled_frame) != 0) {
-          if (force_i_frame) self->FullIntraRequest(channel_name);
+          if (force_i_frame) restore_refresh();
           LOG_ERROR("Failed to scale video frame from [{}x{}] to [{}x{}]",
                     frame.Width(), frame.Height(), target_width,
                     target_height);
@@ -1368,9 +1386,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         if (context->codec->ForceIdr() != 0) {
           // Keep the request pending so a transient encoder failure cannot
           // turn a recoverable loss into a long wait for the periodic IDR.
-          std::lock_guard<std::mutex> lock(
-              self->force_i_frame_streams_mutex_);
-          self->force_i_frame_streams_.emplace(channel_name, trigger);
+          restore_refresh();
           trigger = KeyframeTrigger::kEncoder;
           LOG_ERROR("Failed to force I frame for stream [{}]", channel_name);
         } else {
@@ -1442,9 +1458,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
             return self->OnVideoEncoded(
                 channel_name, context, static_cast<int>(queue_delay_ms),
                 measure_encode_delay, encoded_frame, settings_generation,
-                encoded_frame.CapturedTimestamp() == input_us ? trigger : KeyframeTrigger::kEncoder);
+                encoded_frame.CapturedTimestamp() == input_us
+                    ? trigger : KeyframeTrigger::kEncoder);
           });
-      if (encode_result < 0 && force_i_frame) self->FullIntraRequest(channel_name);
+      if (encode_result < 0 && force_i_frame) restore_refresh();
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
       if (!sample_timings) return;
       // Attribute the synchronous encode cost. The health log is emitted from
@@ -1565,12 +1582,14 @@ void IceTransportController::EncodeDesktopDetail(
   lock.unlock();
   codec->Encode(detail.frame,
       [weak_self = weak_from_this(), weak_context = std::weak_ptr(context),
-       name, generation](const EncodedFrame& encoded) {
+       name, generation, now_us](const EncodedFrame& encoded) {
         auto self = weak_self.lock();
         auto stream = weak_context.lock();
         if (!self || !stream) return -1;
-        return self->OnVideoEncoded(name, stream, 0, false, encoded, generation,
-                                    KeyframeTrigger::kDetail);
+        return self->OnVideoEncoded(
+            name, stream, 0, false, encoded, generation,
+            encoded.CapturedTimestamp() == now_us ? KeyframeTrigger::kDetail
+                                                  : KeyframeTrigger::kEncoder);
       });
 }
 
@@ -2582,14 +2601,14 @@ void IceTransportController::FullIntraRequest() {
 void IceTransportController::RequestRefresh(const std::string& channel_name,
                                             KeyframeTrigger trigger) {
   if (channel_name.empty()) {
-    FullIntraRequest();
+    FullIntraRequestAllVideoStreams(trigger);
     return;
   }
   std::lock_guard<std::mutex> lock(force_i_frame_streams_mutex_);
   force_i_frame_streams_.emplace(channel_name, trigger);
 }
 
-void IceTransportController::FullIntraRequestAllVideoStreams() {
+void IceTransportController::FullIntraRequestAllVideoStreams(KeyframeTrigger trigger) {
   std::vector<std::string> channel_names;
   {
     std::shared_lock lock(stream_senders_mutex_);
@@ -2609,7 +2628,7 @@ void IceTransportController::FullIntraRequestAllVideoStreams() {
 
   std::lock_guard<std::mutex> lock(force_i_frame_streams_mutex_);
   for (const auto& channel_name : channel_names) {
-    force_i_frame_streams_.emplace(channel_name, KeyframeTrigger::kRefresh);
+    force_i_frame_streams_.emplace(channel_name, trigger);
   }
 }
 
@@ -2617,7 +2636,7 @@ void IceTransportController::FullIntraRequest(uint32_t media_ssrc,
                                               uint32_t sender_ssrc,
                                               uint8_t sequence) {
   if (!media_ssrc) {
-    FullIntraRequestAllVideoStreams();
+    FullIntraRequestAllVideoStreams(KeyframeTrigger::kRemoteFir);
     return;
   }
 
@@ -2660,24 +2679,24 @@ int IceTransportController::OnVideoEncoded(
   // Asynchronous encoders can finish after the transport has stopped. Avoid
   // putting their output into a paused pacer or continuing its reference chain.
   if (!media_transport_ready_.load()) {
-    FullIntraRequest(channel_name);
+    RequestRefresh(channel_name, RetryTrigger(trigger));
     return 0;
   }
 
   const bool keyframe = encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey;
+  uint64_t frame_id = 0;
   // Both callers hold the sender lock. Keep ordinary delta packetization
   // concurrent across streams; a keyframe commits its reference state atomically.
   auto enqueue = [&](uint32_t* rtp_timestamp) {
     const int64_t now_ms = clock_->CurrentTimeMs();
     const int64_t encoded_ms = encoded_frame.EncodedTimestamp() / 1000;
     context->video_send_diagnostics.OnEncoded(
-        encoded_frame.CapturedTimestamp(),
+        frame_id,
         encoded_ms > 0 && encoded_ms <= now_ms ? encoded_ms : now_ms,
         keyframe, now_ms, trigger);
-    const int result = context->transceiver->SendVideo(encoded_frame, rtp_timestamp);
+    const int result = context->transceiver->SendVideo(encoded_frame, rtp_timestamp, frame_id);
     if (result < 0) {
-      LogKeyframeSend(context->video_send_diagnostics.OnPacketDiscarded(
-                          encoded_frame.CapturedTimestamp()),
+      LogKeyframeSend(context->video_send_diagnostics.OnPacketDiscarded(frame_id),
                       context->ssrc.value_or(0), encoded_frame.CapturedTimestamp(),
                       "enqueue_failure");
       LOG_WARN("Video enqueue failed: channel={} ssrc={} capture_us={} bytes={} result={}",
@@ -2705,9 +2724,12 @@ int IceTransportController::OnVideoEncoded(
     if (context->awaiting_keyframe && !keyframe) {
       // These frames may reference the key frame we discarded, including
       // output already in flight in an asynchronous hardware encoder.
-      FullIntraRequest(channel_name);
+      RequestRefresh(channel_name, RetryTrigger(trigger));
       return 0;
     }
+    // Allocate once under the exclusive lock, before delta packetization can
+    // run concurrently. Keep frames without a valid capture time untracked.
+    if (encoded_frame.CapturedTimestamp() > 0) frame_id = ++context->video_frame_id;
     if (keyframe) {
       // Hold both pending pacer clusters and new GCC probes. Arm this
       // before packetization can report the first video packet to GCC.
@@ -2993,7 +3015,8 @@ void IceTransportController::UpdateMediaTransportState() {
   if (transport_ready && !media_transport_ready_.load()) {
     // Arm every video stream before publishing readiness to capture threads.
     // Repeated ICE READY notifications must not request extra key frames.
-    FullIntraRequestAllVideoStreams();
+    FullIntraRequestAllVideoStreams(b_force_i_frame_.load() ? KeyframeTrigger::kStartup
+                                                           : KeyframeTrigger::kRefresh);
   }
   const bool was_transport_ready =
       media_transport_ready_.exchange(transport_ready);
