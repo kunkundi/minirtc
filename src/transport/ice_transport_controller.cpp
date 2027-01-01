@@ -77,6 +77,12 @@ bool AdaptsDesktopResolution(const MediaCodecConfig& config) {
              MiniRtcVideoDegradationPreferenceMaintainResolution;
 }
 
+bool PrioritizesDesktopQuality(const MediaCodecConfig& config) {
+  return config.UseDesktopRealtimeRateControl() &&
+         config.video_degradation_preference ==
+             MiniRtcVideoDegradationPreferenceMaintainResolution;
+}
+
 }  // namespace
 
 IceTransportController::IceTransportController(
@@ -952,11 +958,14 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   const auto capture_serial = ++context->capture_serial;
   if (video_send_paused_) return 0;
   const int64_t capture_ms = clock_->CurrentTimeMs();
-  // Windows offers the final desktop change again after 67 ms. Ignore
-  // both continuous high-rate motion and the one-second idle keepalive.
+  // Windows offers the final desktop change again after 67 ms.
   const auto gap_ms = capture_ms - context->last_capture_time.value_or(capture_ms);
-  const bool detail_candidate = gap_ms >= 45 && gap_ms <= 250 &&
-      media_config_.UseDesktopRealtimeRateControl();
+  const auto detail_candidate = media_config_.UseDesktopRealtimeRateControl()
+      ? DesktopQualityPolicy::PlanDetail(
+            context->admission_frame_rate.value_or(media_config_.max_frame_rate),
+            gap_ms, context->recent_desktop_motion, PrioritizesDesktopQuality(media_config_))
+      : std::nullopt;
+  context->recent_desktop_motion = gap_ms > 0 && gap_ms <= 250;
   context->last_capture_time = capture_ms;
   // Encoder minimum rates must not defeat an exhausted transport allocation.
   if (context->desired_target_bitrate && *context->desired_target_bitrate <= 0)
@@ -1352,7 +1361,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
             !context->startup.pending && !context->resolution_upgrade_probe_active &&
             context->codec->SupportsDetailRepeat()) {
           context->detail_refresh.emplace(StreamContext::DetailRefresh{
-              frame, capture_ms + 100, 2});
+              frame, capture_ms + detail_candidate->delay_ms,
+              detail_candidate->attempts, detail_candidate->delay_ms});
         }
         context->video_rate_control.OnEncoderInput(input_time_ms);
         // Publish a new budget ceiling before its first encode, including an
@@ -1496,7 +1506,11 @@ void IceTransportController::EncodeDesktopDetail(
   // whole-frame QP, allow only one attempt and ignore tiny keepalives.
   const int budget = context->desired_target_bitrate.value_or(0);
   const int fps = context->admission_frame_rate.value_or(media_config_.max_frame_rate);
-  if (fps < 10 || budget <= 0 || !detail.bytes ||
+  if (!DesktopQualityPolicy::DetailStillValid(
+          fps, detail.delay_ms,
+          DesktopQualityPolicy::FreshFeedback(now_ms, context->last_video_feedback_ms)))
+    return;
+  if (budget <= 0 || !detail.bytes ||
       detail.bytes > static_cast<size_t>(budget / (8 * 15)) ||
       context->video_rate_control.encoded_bitrate_bps(now_ms) +
           int64_t(detail.bytes) * 8 > budget) return;
@@ -1511,6 +1525,7 @@ void IceTransportController::EncodeDesktopDetail(
   // Charge the normal dropper and pacer, but do not consume a capture
   // cadence slot or use the synthetic input to estimate capture FPS.
   if (context->video_rate_control.DropFrame(now_us, fps, false)) return;
+  if (fps < 10) context->recent_desktop_motion = false;
   context->video_rate_control.OnEncoderInput(now_ms);
   detail.frame.SetDetailRepeat(true);
   detail.frame.SetCapturedTimestamp(now_us);
@@ -1726,6 +1741,15 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   const bool hevc = video_codec_type_ == VideoCodecType::H265;
   const bool usable_qp = context->last_encoder_quality_stats.HasQp() &&
                          (!hevc || context->last_encoder_quality_stats.is_average_qp);
+  if (PrioritizesDesktopQuality(media_config_) &&
+      encoded_frame.FrameType() == VideoFrameType::kVideoFrameDelta &&
+      !context->startup.pending && !context->awaiting_keyframe) {
+    const auto& quality = context->last_encoder_quality_stats;
+    const bool high_qp = usable_qp &&
+        (quality.at_qp_limit || quality.NormalizedQp() >
+            DetailQpThreshold(video_codec_type_, quality.is_average_qp));
+    context->desktop_quality.OnDelta(now_ms, encoded_frame.Size(), high_qp);
+  }
   if (usable_qp) {
     const float normalized_qp = std::clamp(
         context->last_encoder_quality_stats.NormalizedQp(), 0.0f, 1.0f);
@@ -3555,6 +3579,7 @@ int IceTransportController::SetVideoSendPaused(bool paused) {
     context->detail_refresh.reset();
     ++context->video_settings_generation;
     context->video_rate_control.Reset();
+    context->ResetDesktopQuality();
     context->ResetStartup();
     context->video_send_diagnostics.EndAdmissionRun();
     if (!paused) {
@@ -3597,6 +3622,7 @@ int IceTransportController::UpdateVideoResolution(int width, int height) {
       context->detail_refresh.reset();
       ++context->video_settings_generation;
       context->video_rate_control.Reset();
+      context->ResetDesktopQuality();
       context->source_width = context->source_height = 0;
       context->target_width.reset();
       context->target_height.reset();
@@ -3736,6 +3762,7 @@ int IceTransportController::UpdateVideoSettings(
       auto& context = prepared.context;
       context->detail_refresh.reset();
       context->admission_frame_rate.reset();
+      context->ResetDesktopQuality();
       context->affordable_delta_fps = 0;
       // Frames already admitted remain valid on the same encoder. Preserve
       // its reference pictures, bitrate budget and pending recovery requests.
@@ -4758,6 +4785,7 @@ void IceTransportController::ResetFecAdaptation(bool reset_feedback) {
     if (!item.second)
       continue;
     item.second->fec_controller.Reset();
+    item.second->ResetDesktopQuality();
     item.second->audio_red_until_ms.store(0);
     if (item.second->type == StreamType::kAudio && item.second->transceiver)
       std::static_pointer_cast<AudioChannelSend>(item.second->transceiver)
@@ -5125,9 +5153,9 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
   };
 
   std::vector<PendingBitrateTask> pending_tasks;
-  const int64_t now_ms = clock_->CurrentTimeMs();
   {
     std::unique_lock lock(stream_senders_mutex_);
+    const int64_t now_ms = clock_->CurrentTimeMs();
 
     for (const auto& [channel_name, context] : stream_senders_) {
       if (!context || context->type != StreamType::kVideo || !IsStreamActive(*context, now_ms)) {
@@ -5174,6 +5202,21 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
           std::min(media_bps, ceiling),
           media_config_.min_bitrate, cwnd_reduce_ratio_, now_ms);
       context->desired_target_bitrate = per_video_bitrate;
+      if (PrioritizesDesktopQuality(media_config_)) {
+        const auto feedback = fec_feedback_snapshots_.find(context->ssrc.value_or(0));
+        context->last_video_feedback_ms = feedback == fec_feedback_snapshots_.end()
+            ? -1 : feedback->second.last_feedback_ms;
+        const bool fresh = DesktopQualityPolicy::FreshFeedback(
+            now_ms, context->last_video_feedback_ms);
+        const bool loss = feedback != fec_feedback_snapshots_.end() &&
+                          fresh && feedback->second.samples >= 20 &&
+                          feedback->second.loss_rate() >= 0.08;
+        const bool pressure = is_congested_.load() || cwnd_reduce_ratio_ > 0.01 ||
+            loss || (paced_sender_ && paced_sender_->ExpectedQueueTime() >=
+                        TimeDelta::Millis(kDesktopFrameAdmissionQueueMs));
+        context->admission_frame_rate = context->desktop_quality.LimitFrameRate(
+            now_ms, per_video_bitrate, *context->admission_frame_rate, pressure);
+      }
       // Admission pauses at zero; avoid passing unsupported zero to codecs.
       if (per_video_bitrate <= 0 || !context->codec) continue;
       if (context->bitrate_update_queued || now_ms < context->bitrate_retry_after_ms) {

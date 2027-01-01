@@ -32,6 +32,7 @@
 #include "congestion_control_feedback.h"
 #include "data_channel_receive.h"
 #include "data_channel_send.h"
+#include "desktop_quality_policy.h"
 #include "desktop_startup.h"
 #include "encoder_input_timing.h"
 #include "ice_agent.h"
@@ -339,6 +340,9 @@ class IceTransportController
     bool bitrate_update_queued = false;
     int64_t bitrate_retry_after_ms = 0;
     VideoEncoderRateControl video_rate_control;
+    DesktopQualityPolicy desktop_quality;
+    int64_t last_video_feedback_ms = -1;
+    bool recent_desktop_motion = false;
     VideoSendDiagnostics video_send_diagnostics;
     EncoderInputCadence encoder_input_cadence;
     std::optional<int> admission_frame_rate;
@@ -426,6 +430,7 @@ class IceTransportController
       RawFrame frame;
       int64_t due_ms;
       int remaining;
+      int delay_ms = 100;
       size_t bytes = 0;
       EncoderQualityStats quality{};
       bool queued = false;
@@ -634,7 +639,14 @@ class IceTransportController
       ResetFrameAdmissionTracking();
     }
 
+    void ResetDesktopQuality() {
+      desktop_quality.Reset();
+      recent_desktop_motion = false;
+      last_video_feedback_ms = -1;
+    }
+
     void ResetEncoderQualityTracking() {
+      ResetDesktopQuality();
       last_encoder_quality_stats = {};
       normalized_qp_ewma = -1.0f;
     }
