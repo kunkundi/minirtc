@@ -339,6 +339,15 @@ target("media")
         "src/media/video/decode/openh264/*.cpp",
         "src/media/video/encode/avt/*.cpp",
         "src/media/video/decode/dav1d/*.cpp")
+        if is_config("CROSSDESK_WIN7", true) then
+            -- Media Foundation hardware paths depend on Win8+ MF exports
+            -- (e.g. MFCreateDXGIDeviceManager). Exclude WMF/D3D11VA sources
+            -- and link only software codecs (OpenH264) on Windows 7.
+            add_defines("MINIRTC_WIN7=1")
+            remove_files("src/media/wmf/*.cpp",
+            "src/media/video/encode/wmf/*.cpp",
+            "src/media/video/decode/wmf/*.cpp")
+        end
         add_includedirs("src/media/video/encode",
         "src/media/video/decode",
         "src/media/video/decode/wmf",
@@ -346,8 +355,12 @@ target("media")
         "src/media/video/decode/openh264",
         "src/media/video/encode/avt",
         "src/media/video/decode/dav1d", {public = true})
-        add_syslinks("d3d11", "dxgi", "dxguid", "gdi32", "cfgmgr32", "mfplat", "mf", "mfuuid",
-            "wmcodecdspuuid", "ole32", "oleaut32", "strmiids", {public = true})
+        add_syslinks("d3d11", "dxgi", "dxguid", "gdi32", "cfgmgr32",
+            "ole32", "oleaut32", {public = true})
+        if not is_config("CROSSDESK_WIN7", true) then
+            add_syslinks("mfplat", "mf", "mfuuid", "wmcodecdspuuid", "strmiids",
+                {public = true})
+        end
         if is_config("USE_CUDA", true) then
             add_files("src/media/video/encode/nvcodec/*.cpp",
             "src/media/video/decode/nvcodec/*.cpp",
@@ -461,9 +474,11 @@ target("minirtc")
             add_linkdirs("thirdparty/nvcodec/lib/x64")
             add_linkdirs(path.join(get_cuda_dir(), "lib/x64"))
         end
-        add_links("Shell32", "Advapi32", "Dnsapi", "Shlwapi", "Crypt32", 
-        "ws2_32", "User32", "Strmiids", "Mfuuid", "Mfplat", "Mf",
-        "Secur32", "Bcrypt")
+        add_links("Shell32", "Advapi32", "Dnsapi", "Shlwapi", "Crypt32",
+        "ws2_32", "User32", "Secur32", "Bcrypt")
+        if not is_config("CROSSDESK_WIN7", true) then
+            add_links("Strmiids", "Mfuuid", "Mfplat", "Mf")
+        end
         -- add_links("cuda", "nvencodeapi", "nvcuvid")
     elseif is_os("linux") then
         if is_arch("x86_64") and is_config("USE_CUDA", true) then
